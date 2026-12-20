@@ -1,0 +1,162 @@
+diff --git a/core/jni/Android.bp b/core/jni/Android.bp
+index 0ccbfb62f..a62a449f5 100644
+--- a/core/jni/Android.bp
++++ b/core/jni/Android.bp
+@@ -471,7 +471,6 @@ cc_defaults_for_libandroid_runtime {
+             static_libs: [
+                 "libandroidfw",
+                 "libhostgraphics",
+-                "libnativehelper_jvm",
+                 "libui-types",
+             ],
+             header_libs: [
+@@ -479,7 +478,6 @@ cc_defaults_for_libandroid_runtime {
+                 "tensorflow_headers",
+             ],
+             export_static_lib_headers: [
+-                "libnativehelper_jvm",
+                 "libui-types",
+             ],
+         },
+@@ -513,6 +511,7 @@ cc_library_shared {
+         host: {
+             static_libs: [
+                 "aconfig_text_flags_c_lib",
++                "libnativehelper_jvm",
+                 "aconfig_view_accessibility_flags_c_lib",
+                 "libaconfig_storage_read_api_cc",
+                 "libbase",
+@@ -551,6 +550,7 @@ cc_library_shared {
+                 "libz",
+                 "server_configurable_flags",
+             ],
++            export_static_lib_headers: ["libnativehelper_jvm"],
+             stl: "libc++_static",
+         },
+         host_linux: {
+@@ -619,6 +619,43 @@ cc_library_host_shared {
+         "libz",
+         "server_configurable_flags",
+     ],
++    static_libs: [
++        "libicuuc_stubdata",
++        "libnativehelper_jvm",
++    ],
++    export_static_lib_headers: ["libnativehelper_jvm"],
++}
++
++cc_library_host_shared {
++    name: "libandroid_runtime_artlet",
++    defaults: ["libandroid_runtime_defaults"],
++    cflags: ["-DARTLET_HOST_ART"],
++    shared_libs: [
++        "libaconfig_storage_read_api_cc",
++        "libbase",
++        "libbinder",
++        "libbinder_ndk",
++        "libcore_jni_flags_c",
++        "libcutils",
++        "libharfbuzz_ng",
++        "libhidlbase",
++        "libhwui_artlet",
++        "libicui18n",
++        "libicuuc",
++        "libimage_io",
++        "libinput",
++        "libjpeg",
++        "liblog",
++        "libminikin",
++        "libnativehelper",
++        "libperfetto_c",
++        "libsqlite",
++        "libtracing_perfetto",
++        "libultrahdr",
++        "libutils",
++        "libz",
++        "server_configurable_flags",
++    ],
+     static_libs: [
+         "libicuuc_stubdata",
+     ],
+diff --git a/libs/hwui/Android.bp b/libs/hwui/Android.bp
+index 72511e845..b235f5190 100644
+--- a/libs/hwui/Android.bp
++++ b/libs/hwui/Android.bp
+@@ -581,11 +581,9 @@ cc_library_headers {
+ }
+ 
+ cc_defaults {
+-    name: "libhwui_defaults",
++    name: "libhwui_common_defaults",
+     defaults: ["hwui_defaults"],
+ 
+-    whole_static_libs: ["libskia"],
+-
+     srcs: [
+         "canvas/CanvasFrontend.cpp",
+         "canvas/CanvasOpBuffer.cpp",
+@@ -735,13 +733,10 @@ cc_defaults {
+                 "libnativedisplay_headers",
+             ],
+ 
+-            local_include_dirs: ["platform/host"],
+-
+             srcs: [
+                 "platform/host/renderthread/CacheManager.cpp",
+                 "platform/host/renderthread/HintSessionWrapper.cpp",
+                 "platform/host/renderthread/ReliableSurface.cpp",
+-                "platform/host/renderthread/RenderThread.cpp",
+                 "platform/host/ProfileDataContainer.cpp",
+                 "platform/host/Readback.cpp",
+                 "platform/host/WebViewFunctorManager.cpp",
+@@ -756,6 +751,18 @@ cc_defaults {
+     },
+ }
+ 
++cc_defaults {
++    name: "libhwui_defaults",
++    defaults: ["libhwui_common_defaults"],
++    whole_static_libs: ["libskia"],
++    target: {
++        host: {
++            local_include_dirs: ["platform/host"],
++            srcs: ["platform/host/renderthread/RenderThread.cpp"],
++        },
++    },
++}
++
+ cc_library {
+     name: "libhwui",
+     host_supported: true,
+@@ -774,6 +781,31 @@ cc_library {
+     afdo: true,
+ }
+ 
++cc_library_host_shared {
++    name: "libhwui_artlet",
++    defaults: [
++        "libhwui_common_defaults",
++        "android_graphics_apex",
++        "android_graphics_jni",
++    ],
++    whole_static_libs: ["libskia_artlet_gl"],
++    header_libs: ["gl_headers"],
++    local_include_dirs: [
++        "platform/artlet",
++        "platform/host",
++    ],
++    srcs: [
++        "platform/artlet/HostEglManager.cpp",
++        "platform/artlet/HostGraphicsBridge.cpp",
++        "platform/artlet/HostSkiaOpenGLPipeline.cpp",
++        "platform/artlet/renderthread/RenderThread.cpp",
++    ],
++    cflags: ["-DARTLET_HOST_ART"],
++    exclude_static_libs: ["libnativehelper_jvm"],
++    shared_libs: ["libnativehelper"],
++    export_header_lib_headers: ["android_graphics_apex_headers"],
++}
++
+ cc_library_static {
+     name: "libhwui_static",
+     defaults: [

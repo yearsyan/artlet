@@ -1,0 +1,23 @@
+diff --git a/runtime/gc/space/image_space.cc b/runtime/gc/space/image_space.cc
+--- a/runtime/gc/space/image_space.cc
++++ b/runtime/gc/space/image_space.cc
+@@ -2831,6 +2831,19 @@
+       } else if (dependencies.empty()) {
+         std::string expected_boot_class_path = Join(ArrayRef<const std::string>(
+               boot_class_path_locations_).SubArray(0u, component_count), ':');
++        // A host pack may move after dex2oat. For a basename-only image,
++        // match the ordered JAR names here. OatFileBase::Setup resolves the
++        // actual files and the usual DEX checksums are still required. Keep
++        // full runtime locations for resources and imageless fallback.
++        if (!kIsTargetBuild && std::string_view(oat_boot_class_path).find('/') ==
++                                   std::string_view::npos) {
++          std::vector<std::string> names;
++          for (const std::string& path : boot_class_path_locations_.SubArray(0u, component_count)) {
++            size_t slash = path.rfind('/');
++            names.push_back(slash == std::string::npos ? path : path.substr(slash + 1u));
++          }
++          expected_boot_class_path = Join(names, ':');
++        }
+         if (expected_boot_class_path != oat_boot_class_path) {
+           *error_msg = StringPrintf("Failed to match oat boot class path %s to expected "
+                                     "boot class path %s in image %s",

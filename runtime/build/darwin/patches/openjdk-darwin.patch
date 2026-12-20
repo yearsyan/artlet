@@ -1,0 +1,159 @@
+Artlet changes to Android libcore (OpenJDK)
+Base revision ede156937d5b3214b33b6089dcf908d3003262ad
+SPDX-License-Identifier: GPL-2.0-only WITH Classpath-exception-2.0
+
+Copyright (c) 2026 yearsyan (modifications)
+The Classpath exception extends to these modifications. The full GPLv2
+and exception are in runtime/patches/LICENSES/OpenJDK.txt. Upstream file
+headers remain intact.
+
+diff --git a/libcore/ojluni/src/main/native/FileDescriptor_md.c b/libcore/ojluni/src/main/native/FileDescriptor_md.c
+index a838507..73c5c69 100644
+--- a/libcore/ojluni/src/main/native/FileDescriptor_md.c
++++ b/libcore/ojluni/src/main/native/FileDescriptor_md.c
+@@ -22,6 +22,8 @@
+  * or visit www.oracle.com if you need additional information or have any
+  * questions.
+  */
++/* Modified by Artlet on 2026-12-18. Use Darwin socket options for the descriptor type.
++ * The Classpath exception also applies to these changes. */
+ #include <sys/socket.h>
+ #include <sys/types.h>
+
+@@ -62,9 +64,15 @@ FileDescriptor_sync(JNIEnv *env, jobject this) {
+
+ JNIEXPORT jboolean JNICALL FileDescriptor_isSocket(jint fd) {
+     // BEGIN Android-changed: isSocket - do not clear socket error code
++#if defined(__APPLE__)
++    int type;
++    socklen_t size = sizeof(type);
++    return TEMP_FAILURE_RETRY(getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) == 0;
++#else
+     int domain;
+     socklen_t domain_length = sizeof(domain);
+     return TEMP_FAILURE_RETRY(getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &domain_length)) == 0;
++#endif
+     // END Android-changed: isSocket - do not clear socket error code
+ }
+
+diff --git a/libcore/ojluni/src/main/native/UNIXProcess_md.c b/libcore/ojluni/src/main/native/UNIXProcess_md.c
+index 9ffc0ed..3275208 100644
+--- a/libcore/ojluni/src/main/native/UNIXProcess_md.c
++++ b/libcore/ojluni/src/main/native/UNIXProcess_md.c
+@@ -22,6 +22,8 @@
+  * or visit www.oracle.com if you need additional information or have any
+  * questions.
+  */
++/* Modified by Artlet on 2026-12-18, 2026-12-19. Handle unsupported subprocesses on Darwin.
++ * The Classpath exception also applies to these changes. */
+
+ #undef  _LARGEFILE64_SOURCE
+ #define _LARGEFILE64_SOURCE 1
+@@ -36,6 +38,31 @@
+ #define NATIVE_METHOD(className, functionName, signature) \
+ { #functionName, signature, (void*)(className ## _ ## functionName) }
+
++#if defined(__APPLE__)
++JNIEXPORT void JNICALL UNIXProcess_initIDs(JNIEnv *env, jclass clazz) {
++    // The unsupported backend caches no fields. Fail individual launches, not class initialization.
++}
++JNIEXPORT jint JNICALL UNIXProcess_waitForProcessExit(JNIEnv* env,
++                                              jobject junk,
++                                              jint pid) {
++    jniThrowException(env, "java/lang/UnsupportedOperationException", "Darwin ART: process creation/control is outside the single-VM contract");
++    return -1;
++}
++JNIEXPORT jint JNICALL UNIXProcess_forkAndExec(JNIEnv *env,
++                                       jobject process,
++                                       jbyteArray prog,
++                                       jbyteArray argBlock, jint argc,
++                                       jbyteArray envBlock, jint envc,
++                                       jbyteArray dir,
++                                       jintArray std_fds,
++                                       jboolean redirectErrorStream) {
++    jniThrowException(env, "java/io/IOException", "Subprocesses are unavailable in the Darwin runtime");
++    return -1;
++}
++JNIEXPORT void JNICALL UNIXProcess_destroyProcess(JNIEnv *env, jobject junk, jint pid) {
++    jniThrowException(env, "java/lang/UnsupportedOperationException", "Darwin ART: process creation/control is outside the single-VM contract");
++}
++#else
+ /*
+  * Platform-specific support for java.lang.Process
+  */
+@@ -46,7 +73,7 @@
+ #include <ctype.h>
+ // Android-changed: Fuchsia: Point to correct location of header. http://b/119426171
+ // #ifdef _ALLBSD_SOURCE
+-#if defined(_ALLBSD_SOURCE) && !defined(__Fuchsia__)
++#if defined(_ALLBSD_SOURCE) && !defined(__Fuchsia__) && !defined(__APPLE__)
+ #include <wait.h>
+ #else
+ #include <sys/wait.h>
+@@ -1054,6 +1081,8 @@ UNIXProcess_destroyProcess(JNIEnv *env, jobject junk, jint pid)
+     kill(pid, SIGTERM);
+ }
+
++#endif
++
+ static JNINativeMethod gMethods[] = {
+   NATIVE_METHOD(UNIXProcess, destroyProcess, "(I)V"),
+   NATIVE_METHOD(UNIXProcess, forkAndExec, "([B[BI[BI[B[IZ)I"),
+diff --git a/libcore/ojluni/src/main/native/linux_close.cpp b/libcore/ojluni/src/main/native/linux_close.cpp
+index f588d63..a93ccef 100644
+--- a/libcore/ojluni/src/main/native/linux_close.cpp
++++ b/libcore/ojluni/src/main/native/linux_close.cpp
+@@ -22,6 +22,8 @@
+  * or visit www.oracle.com if you need additional information or have any
+  * questions.
+  */
++/* Modified by Artlet on 2026-12-18. Use the Darwin wake-up signal.
++ * The Classpath exception also applies to these changes. */
+
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -49,7 +51,9 @@ extern "C" {
+ // Android-changed: Bionic (and AsynchronousCloseMonitor) expects libcore to use
+ // __SIGRTMIN + 2, not __SIGRTMAX - 2
+ // Also use SIGRTMAX instead of __SIGRTMAX, which is not defined by musl.
+-#if !defined (__BIONIC__)
++#if defined(__APPLE__)
++static int sigWakeup = SIGIO;
++#elif !defined (__BIONIC__)
+ static int sigWakeup = (SIGRTMAX - 2);
+ #else
+ static int sigWakeup = (__SIGRTMIN + 2);
+diff --git a/libcore/ojluni/src/main/native/System.c b/libcore/ojluni/src/main/native/System.c
+index 39332ce..64f63de 100644
+--- a/libcore/ojluni/src/main/native/System.c
++++ b/libcore/ojluni/src/main/native/System.c
+@@ -22,6 +22,8 @@
+  * or visit www.oracle.com if you need additional information or have any
+  * questions.
+  */
++/* Modified by Artlet on 2026-12-18. Keep the Android shared library suffix on Darwin.
++ * The Classpath exception also applies to these changes. */
+ #define LOG_TAG "libcore"
+
+ #include <stdlib.h>
+@@ -148,8 +150,9 @@ System_mapLibraryName(JNIEnv *env, jclass ign, jstring libname)
+ {
+     int len;
+     int prefix_len = (int) strlen(JNI_LIB_PREFIX);
+-    int suffix_len = (int) strlen(JNI_LIB_SUFFIX);
+-
++    // Android applications and APK entries use .so on every host.
++    char suffix[] = ".so";
++    int suffix_len = sizeof(suffix) - 1;
+     jchar chars[256];
+     if (libname == NULL) {
+         JNU_ThrowNullPointerException(env, 0);
+@@ -163,7 +166,7 @@ System_mapLibraryName(JNIEnv *env, jclass ign, jstring libname)
+     cpchars(chars, JNI_LIB_PREFIX, prefix_len);
+     (*env)->GetStringRegion(env, libname, 0, len, chars + prefix_len);
+     len += prefix_len;
+-    cpchars(chars + len, JNI_LIB_SUFFIX, suffix_len);
++    cpchars(chars + len, suffix, suffix_len);
+     len += suffix_len;
+
+     return (*env)->NewString(env, chars, len);

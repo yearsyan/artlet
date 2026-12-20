@@ -1,0 +1,76 @@
+# Build directories & clangd index/database
+build/
+# Runtime Pack recipes and the pinned assembler helper are source files.
+!/runtime/build/
+!/runtime/build/darwin/ref/tools/build/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+compile_commands.json
+.cache/
+
+# IDE & editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Compiled objects & artifacts
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.class
+*.dex
+*.jar
+*.apk
+*.apks
+*.xapk
+*.aab
+*.aar
+*.obb
+*.so.*
+*.oat
+*.vdex
+*.art
+*.tar.xz
+*.tar.bz2
+*.zip
+*.tar
+*.tgz
+*.png
+
+# Private signing material and machine-local Android configuration
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pk8
+*.p8
+*.key
+*.mobileprovision
+local.properties
+.env
+.env.*
+!.env.example
+
+# Runtime packs & local state
+runtime/work/
+runtime-packs/
+.artlet/
+.artlet-secure/
+.artlet-webview/
+code_cache/
+*.tar.zst
+*.tar.gz
+*.log
+
+# OS & Python cache files
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

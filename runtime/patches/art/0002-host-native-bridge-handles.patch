@@ -1,0 +1,55 @@
+Artlet modifications to Android source files
+SPDX-License-Identifier: Apache-2.0
+
+diff --git a/runtime/runtime.cc b/runtime/runtime.cc
+--- a/runtime/runtime.cc
++++ b/runtime/runtime.cc
+@@ -396,3 +396,3 @@
+   ScopedTrace trace("Runtime shutdown");
+-  if (is_native_bridge_loaded_) {
++  if (kIsTargetBuild && is_native_bridge_loaded_) {
+     UnloadNativeBridge();
+@@ -598,2 +598,6 @@
+   java_vm_.reset();
++  // Host SharedLibrary destructors use NativeBridgeUnloadLibrary during VM teardown.
++  if (!kIsTargetBuild && is_native_bridge_loaded_) {
++    UnloadNativeBridge();
++  }
+   linear_alloc_.reset();
+diff --git a/libnativeloader/native_loader.cpp b/libnativeloader/native_loader.cpp
+--- a/libnativeloader/native_loader.cpp
++++ b/libnativeloader/native_loader.cpp
+@@ -50,3 +50,12 @@
+ namespace android {
+-
++
++#if !defined(ART_TARGET_ANDROID)
++// Installed once before JNI_CreateJavaVM. The pinned bridge owns these
++// handles for the process lifetime, including after the last ART close.
++static bool (*gIsArtletBridgeHandle)(void*) = nullptr;
++extern "C" __attribute__((visibility("default")))
++void ArtletSetNativeBridgeHandleCheck(bool (*check)(void*)) {
++  gIsArtletBridgeHandle = check;
++}
++#endif
+ namespace {
+@@ -550,4 +559,9 @@
+ #else
+   UNUSED(ns);
++  if (gIsArtletBridgeHandle != nullptr) {
++    // A missing guest export must never fall through to host dlsym.
++    if (!gIsArtletBridgeHandle(handle)) return dlsym(handle, name);
++    return android::NativeBridgeGetTrampoline2(handle, name, shorty, len, jni_call_type);
++  }
+   // If the library is not in a namespace (e.g. on host), but native bridge
+   // is initialized, use it to get the trampoline.
+@@ -573,4 +587,9 @@
+ #else
+   UNUSED(ns);
++  if (gIsArtletBridgeHandle != nullptr) {
++    // A missing guest export must never fall through to host dlsym.
++    if (!gIsArtletBridgeHandle(handle)) return dlsym(handle, name);
++    return android::NativeBridgeGetTrampolineGeneric(handle, name, signature);
++  }
+   // If the library is not in a namespace (e.g. on host), but native bridge
+   // is initialized, use it to get the trampoline.

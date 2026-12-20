@@ -1,0 +1,176 @@
+diff --git a/libs/hwui/platform/artlet/HostEglManager.h b/libs/hwui/platform/artlet/HostEglManager.h
+--- a/libs/hwui/platform/artlet/HostEglManager.h
++++ b/libs/hwui/platform/artlet/HostEglManager.h
+@@ -7,6 +7,7 @@
+ #include <include/gpu/ganesh/gl/GrGLInterface.h>
+
+ #include <cstdint>
++#include <cstring>
+ #include <string>
+
+ namespace android::uirenderer::artlet {
+@@ -43,6 +44,12 @@
+
+     bool isInitialized() const { return mContext != EGL_NO_CONTEXT; }
+     bool isCurrent() const;
++    EGLDisplay display() const { return mDisplay; }
++    GrGLFuncPtr resolve(const char* name) { return resolveProc(this, name); }
++    bool hasExtension(const char* name) const {
++        const auto* extensions = mEglQueryString(mDisplay, EGL_EXTENSIONS);
++        return extensions && std::strstr(extensions, name);
++    }
+     const HostGlInfo& info() const { return mInfo; }
+
+ private:
+diff --git a/libs/hwui/platform/artlet/pipeline/skia/SkiaOpenGLPipeline.h b/libs/hwui/platform/artlet/pipeline/skia/SkiaOpenGLPipeline.h
+--- a/libs/hwui/platform/artlet/pipeline/skia/SkiaOpenGLPipeline.h
++++ b/libs/hwui/platform/artlet/pipeline/skia/SkiaOpenGLPipeline.h
+@@ -1,4 +1,6 @@
+ #pragma once
++
++#include "MetalTarget.h"
+
+ #include <SkSurface.h>
+ #include <include/gpu/ganesh/GrDirectContext.h>
+@@ -54,6 +56,7 @@
+
+     sp<ANativeWindow> mNativeWindow;
+     sk_sp<SkSurface> mRenderTarget;
++    artlet::MetalTarget mMetalTarget;
+     GrDirectContext::DirectContextID mTargetContextId;
+     int mTargetWidth = 0;
+     int mTargetHeight = 0;
+diff --git a/libs/hwui/platform/artlet/HostSkiaOpenGLPipeline.cpp b/libs/hwui/platform/artlet/HostSkiaOpenGLPipeline.cpp
+--- a/libs/hwui/platform/artlet/HostSkiaOpenGLPipeline.cpp
++++ b/libs/hwui/platform/artlet/HostSkiaOpenGLPipeline.cpp
+@@ -213,6 +213,12 @@
+         return false;
+     }
+
++    if (mTargetWidth == frame.width() && mTargetHeight == frame.height() &&
++        mMetalTarget.publish(mNativeWindow.get(), mRenderThread.getGrContext(), mRenderTarget.get())) {
++        artlet::recordFrameCompleted(-1);
++        return true;
++    }
++
+     ANativeWindowBuffer* buffer = nullptr;
+     int fenceFd = -1;
+     if (mNativeWindow->dequeueBuffer(mNativeWindow.get(), &buffer, &fenceFd) != OK || !buffer) {
+@@ -281,6 +287,7 @@
+     mTargetContextId.makeInvalid();
+     mTargetWidth = 0;
+     mTargetHeight = 0;
++    mMetalTarget.reset();
+     mNativeWindow = surface;
+     if (surface && mRenderThread.getGrContext()) {
+         int w = 0;
+@@ -295,6 +302,7 @@
+ }
+
+ void SkiaOpenGLPipeline::onStop() {
++    mMetalTarget.reset();
+     auto* egl = artlet::getRenderThreadEglManager();
+     if (egl && egl->isInitialized()) {
+         egl->makeCurrent(nullptr);
+diff --git a/libs/hwui/platform/artlet/HostGraphicsBridge.cpp b/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
+--- a/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
++++ b/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
+@@ -42,6 +42,7 @@
+ #include <vector>
+
+ #include "HostEglManager.h"
++#include "MetalTarget.h"
+ #include "HostRuntimeState.h"
+ #include "Properties.h"
+ #include "jni/Bitmap.h"
+@@ -179,6 +180,31 @@
+         }
+         mLockedSlot = -1;
+         mCv.wait(lock, [this]() { return mCallbacksInFlight == 0; });
++    }
++
++    void setMetalCallback(MetalFrameCallback callback) {
++        std::lock_guard<std::mutex> lock(mMu);
++        mMetalCallback = callback;
++    }
++
++    bool wantsMetal() const {
++        std::lock_guard<std::mutex> lock(mMu);
++        return mMetalCallback && !mAbandoned;
++    }
++
++    bool publishMetal(int width, int height, void* texture, void* ready) {
++        std::unique_lock<std::mutex> lock(mMu);
++        if (mAbandoned || !mMetalCallback || width != mWidth || height != mHeight) return false;
++        auto callback = mMetalCallback;
++        auto* data = mUserdata;
++        const uint64_t frame = ++mFrameNumber;
++        ++mCallbacksInFlight;
++        mLastPublishedW = mLastPublishedH = 0;
++        lock.unlock();
++        callback(texture, ready, frame, data);
++        lock.lock();
++        if (--mCallbacksInFlight == 0) mCv.notify_all();
++        return true;
+     }
+
+     int32_t publishRgba(const uint8_t* rgbaPixels,
+@@ -583,6 +609,7 @@
+     uint64_t mFrameNumber = 0;
+     bool mAbandoned = false;
+     int mCallbacksInFlight = 0;
++    MetalFrameCallback mMetalCallback = nullptr;
+     ArtletFrameCallback mCallback = nullptr;
+     void* mUserdata = nullptr;
+ };
+@@ -808,6 +835,25 @@
+     gStats.gl_initialized = 0;
+ }
+
++static sp<ArtletHostSurface> findMetalSurface(ANativeWindow* window) {
++    std::lock_guard<std::mutex> lock(gSurfaceMu);
++    auto it = gWindowToSurfaceId.find(window);
++    if (it == gWindowToSurfaceId.end()) return nullptr;
++    auto entry = gSurfaces.find(it->second);
++    if (entry == gSurfaces.end()) return nullptr;
++    return entry->second;
++}
++
++bool wantsMetalFrame(ANativeWindow* window) {
++    auto surface = findMetalSurface(window);
++    return surface && surface->wantsMetal();
++}
++
++bool publishMetalFrame(ANativeWindow* window, int width, int height, void* texture, void* ready) {
++    auto surface = findMetalSurface(window);
++    return surface && surface->publishMetal(width, height, texture, ready);
++}
++
+ void recordFrameSubmitted() {
+     std::lock_guard<std::mutex> lock(gStatsMu);
+     gStats.submitted_frames++;
+@@ -816,6 +862,7 @@
+ void recordFrameCompleted(double readbackMs) {
+     std::lock_guard<std::mutex> lock(gStatsMu);
+     gStats.completed_frames++;
++    if (readbackMs < 0) return;  // Shared texture, no readPixels sample.
+     gStats.readback_ms_last = readbackMs;
+     gReadbackSamples.push_back(readbackMs);
+     if (gReadbackSamples.size() > kMaxReadbackSamples) {
+@@ -977,5 +1024,16 @@
+         *out_java_surface = jsurf;
+     }
+     *out_surface_id = id;
++    return 1;
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_set_metal_frame_callback(
++        uint64_t id, android::uirenderer::artlet::MetalFrameCallback callback) {
++    using namespace android::uirenderer::artlet;
++    std::lock_guard<std::mutex> lock(gSurfaceMu);
++    auto it = gSurfaces.find(id);
++    if (it == gSurfaces.end()) return 0;
++    it->second->setMetalCallback(callback);
+     return 1;
+ }

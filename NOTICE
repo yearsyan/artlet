@@ -1,0 +1,31 @@
+Artlet
+Copyright (c) 2026 yearsyan
+
+The MIT license in LICENSE covers original Artlet code and documentation
+unless a file or directory carries different terms. Third-party material
+and patches to upstream works retain the licenses identified below.
+
+Android Open Source Project
+Artlet modifies Android build rules, ART, libcore, framework JNI, HWUI and
+platform services to run Android applications on desktop hosts.
+Apache-2.0 terms are in runtime/patches/LICENSES/Apache-2.0.txt.
+
+ART on Apple laboratory
+Copyright 2026 ART on Apple contributors
+https://github.com/tiann/art-darwin/tree/763fab2da2e8609485bc877d2f5c88183a5e1b79
+Artlet includes reference files and adapts the Darwin port for Android 17.
+See runtime/build/darwin/NOTICE and runtime/build/darwin/ref/{LICENSE,NOTICE}.
+
+OpenJDK
+Portions copyright Oracle and/or its affiliates. Artlet's changes to four
+OpenJDK native files in openjdk-darwin.patch are distributed under GPL
+version 2 only with the Classpath exception. See runtime/patches/LICENSES/OpenJDK.txt.
+
+Skia
+Copyright (c) 2011 Google Inc. All rights reserved.
+Artlet changes the Android build configuration and Darwin graphics code.
+See runtime/patches/LICENSES/Skia.txt.
+
+Dynarmic
+Copyright (C) 2017 merryhime <git@mary.rs> (0BSD)
+Artlet includes a direct-host-memory patch for Dynarmic 6.7.0.

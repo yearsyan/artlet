@@ -1,0 +1,348 @@
+Artlet modifications to Android source files
+SPDX-License-Identifier: Apache-2.0
+
+diff --git a/frameworks/base/libs/hwui/FeatureFlags.h b/frameworks/base/libs/hwui/FeatureFlags.h
+index ddf043b..15cde17 100644
+--- a/frameworks/base/libs/hwui/FeatureFlags.h
++++ b/frameworks/base/libs/hwui/FeatureFlags.h
+@@ -24,7 +24,7 @@ namespace android {
+ namespace text_feature {
+
+ inline bool letter_spacing_justification() {
+-    return com_android_text_flags_letter_spacing_justification();
++    return true;  // API 37 host default, omitted by force-read-only aconfig.
+ }
+
+ inline bool use_fontation_by_default() {
+diff --git a/frameworks/base/libs/hwui/VectorDrawable.cpp b/frameworks/base/libs/hwui/VectorDrawable.cpp
+index 159ce7e..6f77732 100644
+--- a/frameworks/base/libs/hwui/VectorDrawable.cpp
++++ b/frameworks/base/libs/hwui/VectorDrawable.cpp
+@@ -29,7 +29,6 @@
+ #include "SkSamplingOptions.h"
+ #include "SkScalar.h"
+ #include "hwui/Paint.h"
+-#include "renderthread/RenderThread.h"
+ #include "utils/Macros.h"
+ #include "utils/VectorDrawableUtils.h"
+
+diff --git a/frameworks/base/libs/hwui/effects/GainmapRenderer.cpp b/frameworks/base/libs/hwui/effects/GainmapRenderer.cpp
+index 47da16c..04b677f 100644
+--- a/frameworks/base/libs/hwui/effects/GainmapRenderer.cpp
++++ b/frameworks/base/libs/hwui/effects/GainmapRenderer.cpp
+@@ -27,7 +27,6 @@
+ #include "include/core/SkShader.h"
+ #include "include/effects/SkRuntimeEffect.h"
+ #include "include/private/SkGainmapInfo.h"
+-#include "renderthread/CanvasContext.h"
+ #include "src/core/SkColorFilterPriv.h"
+ #include "src/core/SkImageInfoPriv.h"
+ #include "src/core/SkRuntimeEffectPriv.h"
+@@ -35,8 +34,6 @@
+
+ namespace android::uirenderer {
+
+-using namespace renderthread;
+-
+ float getTargetHdrSdrRatio(const SkColorSpace* destColorspace) {
+     // We should always have a known destination colorspace. If we don't we must be in some
+     // legacy mode where we're lost and also definitely not going to HDR
+@@ -53,9 +50,6 @@ float getTargetHdrSdrRatio(const SkColorSpace* destColorspace) {
+         return maxPQLux / GenericSdrWhiteNits;
+     } else if (skcms_TransferFunction_isHLGish(&destTF)) {
+         return maxHLGLux / GenericSdrWhiteNits;
+-    } else if (RenderThread::isCurrent()) {
+-        CanvasContext* context = CanvasContext::getActiveContext();
+-        return context ? context->targetSdrHdrRatio() : 1.f;
+     }
+     return 1.f;
+ }
+diff --git a/frameworks/base/libs/hwui/hwui/CodecRegistration.cpp b/frameworks/base/libs/hwui/hwui/CodecRegistration.cpp
+index 254295f..464448d 100644
+--- a/frameworks/base/libs/hwui/hwui/CodecRegistration.cpp
++++ b/frameworks/base/libs/hwui/hwui/CodecRegistration.cpp
+@@ -17,8 +17,7 @@
+ #include "CodecRegistration.h"
+
+ #include <SkCodec.h>
+-#include <SkPngRustDecoder.h>
+-#include <com_android_graphics_hwui_flags.h>
++#include <SkPngDecoder.h>
+
+ #include <mutex>
+
+@@ -27,9 +26,7 @@ namespace android {
+ __attribute__((visibility("default"))) void EnsureDecodersRegistered() {
+     static std::once_flag gRegisterOnce;
+     std::call_once(gRegisterOnce, []() {
+-        if (com::android::graphics::hwui::flags::enable_rust_png()) {
+-            SkCodecs::Register(SkPngRustDecoder::Decoder());
+-        }
++        SkCodecs::Register(SkPngDecoder::Decoder());
+     });
+ }
+
+diff --git a/frameworks/base/libs/hwui/jni/Bitmap.cpp b/frameworks/base/libs/hwui/jni/Bitmap.cpp
+index f625d2c..6c1a9c8 100644
+--- a/frameworks/base/libs/hwui/jni/Bitmap.cpp
++++ b/frameworks/base/libs/hwui/jni/Bitmap.cpp
+@@ -41,13 +41,8 @@
+ #include <cutils/ashmem.h>
+ #endif
+ #include "android_nio_utils.h"
+-#include "perfetto/public/abi/track_event_abi.h"
+-#include "perfetto/public/producer.h"
+-#include "perfetto/public/protos/trace/track_event/track_event.pzc.h"
+-#include "perfetto/public/te_category_macros.h"
+-#include "perfetto/public/te_macros.h"
+-#include "perfetto/public/track_event.h"
+-#include "trace_categories.h"
++// This standalone raster build has no Perfetto producer.
++#define PERFETTO_TE(...) ((void)0)
+
+ #define DEBUG_PARCEL 0
+
+@@ -1324,7 +1319,7 @@ static jboolean Bitmap_sameAs(JNIEnv* env, jobject, jlong bm0Handle, jlong bm1Ha
+ static void Bitmap_prepareToDraw(JNIEnv* env, jobject, jlong bitmapPtr) {
+     LocalScopedBitmap bitmapHandle(bitmapPtr);
+     if (!bitmapHandle.valid()) return;
+-    android::uirenderer::renderthread::RenderProxy::prepareToDraw(bitmapHandle->bitmap());
++    // Pixels are already resident on the CPU. No texture upload is needed.
+ }
+
+ static jint Bitmap_getAllocationByteCount(JNIEnv* env, jobject, jlong bitmapPtr) {
+diff --git a/frameworks/base/libs/hwui/jni/PathIterator.cpp b/frameworks/base/libs/hwui/jni/PathIterator.cpp
+index 5d77c15..35221ff 100644
+--- a/frameworks/base/libs/hwui/jni/PathIterator.cpp
++++ b/frameworks/base/libs/hwui/jni/PathIterator.cpp
+@@ -41,7 +41,7 @@ public:
+     // A variant of 'next' (below) that is compatible with the host JVM.
+     static jint nextHost(JNIEnv* env, jclass clazz, jlong iteratorHandle, jfloatArray pointsArray) {
+         jfloat* points = env->GetFloatArrayElements(pointsArray, 0);
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(ARTLET_HOST_ART)
+         jint result = next(iteratorHandle, reinterpret_cast<jlong>(points));
+ #else
+         jint result = next(env, clazz, iteratorHandle, reinterpret_cast<jlong>(points));
+diff --git a/frameworks/base/libs/hwui/jni/graphics_jni_helpers.h b/frameworks/base/libs/hwui/jni/graphics_jni_helpers.h
+index ff26ec1..3d59a51 100644
+--- a/frameworks/base/libs/hwui/jni/graphics_jni_helpers.h
++++ b/frameworks/base/libs/hwui/jni/graphics_jni_helpers.h
+@@ -28,7 +28,7 @@
+ // and they need all the JNI methods to have JNIEnv* and jclass/jobject as their first two arguments.
+ // The following macro allows to have those arguments when compiling for host while omitting them when
+ // compiling for Android.
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(ARTLET_HOST_ART)
+ #define CRITICAL_JNI_PARAMS
+ #define CRITICAL_JNI_PARAMS_COMMA
+ #else
+diff --git a/frameworks/base/libs/hwui/utils/PngEncoder.h b/frameworks/base/libs/hwui/utils/PngEncoder.h
+index d7d939c..6b69d2c 100644
+--- a/frameworks/base/libs/hwui/utils/PngEncoder.h
++++ b/frameworks/base/libs/hwui/utils/PngEncoder.h
+@@ -19,44 +19,17 @@
+ #include <SkImage.h>
+ #include <SkPixmap.h>
+ #include <SkPngEncoder.h>
+-#include <SkPngRustEncoder.h>
+ #include <SkStream.h>
+-#include <com_android_graphics_hwui_flags.h>
+
+ namespace android {
+ namespace uirenderer {
+
+-inline SkPngRustEncoder::Options MapOptions(const SkPngEncoder::Options& options) {
+-    SkPngRustEncoder::Options rustOptions;
+-    rustOptions.fComments = options.fComments;
+-    rustOptions.fGainmap = options.fGainmap;
+-    rustOptions.fGainmapInfo = options.fGainmapInfo;
+-
+-    // Map zlib compression level (0-9) to Rust compression level (Low, Medium, High)
+-    if (options.fZLibLevel <= 3) {
+-        rustOptions.fCompressionLevel = SkPngRustEncoder::CompressionLevel::kLow;
+-    } else if (options.fZLibLevel <= 6) {
+-        rustOptions.fCompressionLevel = SkPngRustEncoder::CompressionLevel::kMedium;
+-    } else {
+-        rustOptions.fCompressionLevel = SkPngRustEncoder::CompressionLevel::kHigh;
+-    }
+-
+-    // Note: fFilterFlags and fHdrMetadata are not supported by SkPngRustEncoder and are ignored.
+-    return rustOptions;
+-}
+-
+ inline bool EncodePng(SkWStream* dst, const SkPixmap& src, const SkPngEncoder::Options& options) {
+-    if (com::android::graphics::hwui::flags::enable_rust_png()) {
+-        return SkPngRustEncoder::Encode(dst, src, MapOptions(options));
+-    }
+     return SkPngEncoder::Encode(dst, src, options);
+ }
+
+ inline sk_sp<SkData> EncodePng(GrDirectContext* ctx, const SkImage* img,
+                                const SkPngEncoder::Options& options) {
+-    if (com::android::graphics::hwui::flags::enable_rust_png()) {
+-        return SkPngRustEncoder::Encode(ctx, img, MapOptions(options));
+-    }
+     return SkPngEncoder::Encode(ctx, img, options);
+ }
+
+diff --git a/frameworks/base/libs/hwui/utils/TypefaceUtils.cpp b/frameworks/base/libs/hwui/utils/TypefaceUtils.cpp
+index 932b2c5..5234d57 100644
+--- a/frameworks/base/libs/hwui/utils/TypefaceUtils.cpp
++++ b/frameworks/base/libs/hwui/utils/TypefaceUtils.cpp
+@@ -22,56 +22,12 @@
+ #include "FeatureFlags.h"
+ #include "Properties.h"
+ #include "SkStream.h"
+-#include "SkTypeface_fontations.h"
++#include "SkTypeface.h"
+ #include "include/ports/SkFontMgr_empty.h"
+
+ namespace android {
+
+ namespace {
+-const char* GetPropName(uirenderer::SkTypefaceBackend prop) {
+-    switch (prop) {
+-        case uirenderer::SkTypefaceBackend::kAuto:
+-            return "Auto";
+-        case uirenderer::SkTypefaceBackend::kFreeType:
+-            return "FreeType";
+-        case uirenderer::SkTypefaceBackend::kFontation:
+-            return "Fontation";
+-        default:
+-            return "Unknown";
+-    }
+-}
+-
+-uirenderer::SkTypefaceBackend GetSkTypefaceBackendProp() {
+-    using T = std::underlying_type_t<uirenderer::SkTypefaceBackend>;
+-    return static_cast<uirenderer::SkTypefaceBackend>(base::GetIntProperty<T>(
+-            PROPERTY_SKTYPEFACE_BACKEND, static_cast<T>(uirenderer::SkTypefaceBackend::kAuto)));
+-}
+-
+-bool useFontationSkTypeface(std::optional<uirenderer::SkTypefaceBackend> local_override) {
+-    static bool useFontation;
+-    static std::once_flag once;
+-    // We don't support runtime switch between FreeType and Fontation. Once we decided, use the same
+-    // backend forever.
+-    std::call_once(once, [&]() {
+-        auto textBackendProp = local_override ? local_override.value() : GetSkTypefaceBackendProp();
+-        switch (textBackendProp) {
+-            case uirenderer::SkTypefaceBackend::kFreeType:
+-                useFontation = false;
+-                break;
+-            case uirenderer::SkTypefaceBackend::kFontation:
+-                useFontation = true;
+-                break;
+-            case uirenderer::SkTypefaceBackend::kAuto:
+-            default:
+-                useFontation = text_feature::use_fontation_by_default();
+-                break;
+-        }
+-        const char* prop = local_override ? "Override" : GetPropName(textBackendProp);
+-        ALOGI("Using %s backend (prop=%s)", useFontation ? "Fontation" : "FreeType", prop);
+-    });
+-    return useFontation;
+-}
+-
+ // Return an SkFontMgr which is capable of turning bytes into a SkTypeface using Freetype.
+ // There are no other fonts inside this SkFontMgr (e.g. no system fonts).
+ sk_sp<SkFontMgr> FreeTypeFontMgr() {
+@@ -83,16 +39,11 @@ sk_sp<SkFontMgr> FreeTypeFontMgr() {
+
+ sk_sp<SkTypeface> makeSkTypeface(std::unique_ptr<SkStreamAsset> fontData,
+                                  const SkFontArguments& args) {
+-    if (useFontationSkTypeface(std::nullopt)) {
+-        return SkTypeface_Make_Fontations(std::move(fontData), args);
+-    } else {
+-        sk_sp<SkFontMgr> fm = android::FreeTypeFontMgr();
+-        return fm->makeFromStream(std::move(fontData), args);
+-    }
++    return FreeTypeFontMgr()->makeFromStream(std::move(fontData), args);
+ }
+
+-bool setFontRenderingBackend(uirenderer::SkTypefaceBackend backend) {
+-    return useFontationSkTypeface(backend);
++bool setFontRenderingBackend(uirenderer::SkTypefaceBackend) {
++    return false;  // This host build always uses FreeType.
+ }
+
+ }  // namespace android
+diff --git a/frameworks/minikin/libs/minikin/Hyphenator.cpp b/frameworks/minikin/libs/minikin/Hyphenator.cpp
+index d9dd348..b7052fc 100644
+--- a/frameworks/minikin/libs/minikin/Hyphenator.cpp
++++ b/frameworks/minikin/libs/minikin/Hyphenator.cpp
+@@ -27,7 +27,6 @@
+ #include "FeatureFlags.h"
+ #include "MinikinInternal.h"
+ #include "minikin/Characters.h"
+-#include "minikin_cxx_bridge.rs.h"
+
+ namespace minikin {
+
+@@ -99,51 +98,12 @@ struct Header {
+     }
+ };
+
+-class HyphenatorRust : public Hyphenator {
+-public:
+-    HyphenatorRust(const uint8_t* patternData, size_t dataSize, size_t minPrefix, size_t minSuffix,
+-                   const std::string& locale)
+-            : mHyphenator(rust::load_hyphenator(::rust::cxxbridge1::Slice(patternData, dataSize),
+-                                                minPrefix, minSuffix, locale)) {}
+-
+-    HyphenatorRust(const std::string& path, size_t minPrefix, size_t minSuffix,
+-                   const std::string& locale)
+-            : mHyphenator(rust::load_hyphenator_from_path(path.c_str(), minPrefix, minSuffix,
+-                                                          locale)) {}
+-
+-    virtual void hyphenate(const U16StringPiece& word, HyphenationType* out) const override {
+-        static_assert(sizeof(HyphenationType) == sizeof(uint8_t),
+-                      "HyphnationType must be uint8_t.");
+-        rust::hyphenate(*mHyphenator, ::rust::cxxbridge1::Slice(word.data(), word.size()),
+-                        ::rust::cxxbridge1::Slice(reinterpret_cast<uint8_t*>(out), word.size()));
+-    }
+-
+-    bool ensure_initialized() const override { return rust::ensure_initialized(*mHyphenator); }
+-
+-private:
+-    ::rust::Box<rust::Hyphenator> mHyphenator;
+-};
+-
+ // static
+ Hyphenator* Hyphenator::loadBinary(const uint8_t* patternData, size_t dataSize, size_t minPrefix,
+                                    size_t minSuffix, const std::string& locale) {
+-    if (features::rust_hyphenator()) {
+-        return new HyphenatorRust(patternData, dataSize, minPrefix, minSuffix, locale);
+-    }
+     return HyphenatorCXX::loadBinary(patternData, dataSize, minPrefix, minSuffix, locale);
+ }
+
+-Hyphenator* Hyphenator::loadBinaryForRust(const uint8_t* patternData, size_t dataSize,
+-                                          size_t minPrefix, size_t minSuffix,
+-                                          const std::string& locale) {
+-    return new HyphenatorRust(patternData, dataSize, minPrefix, minSuffix, locale);
+-}
+-
+-Hyphenator* Hyphenator::loadBinaryFromPath(const std::string& path, size_t minPrefix,
+-                                           size_t minSuffix, const std::string& locale) {
+-    return new HyphenatorRust(path, minPrefix, minSuffix, locale);
+-}
+-
+ // static
+ Hyphenator* HyphenatorCXX::loadBinary(const uint8_t* patternData, size_t, size_t minPrefix,
+                                       size_t minSuffix, const std::string& locale) {
+diff --git a/frameworks/native/libs/math/include/math/half.h b/frameworks/native/libs/math/include/math/half.h
+index 821eb1b..dddb23d 100644
+--- a/frameworks/native/libs/math/include/math/half.h
++++ b/frameworks/native/libs/math/include/math/half.h
+@@ -165,9 +165,6 @@ inline CONSTEXPR android::half operator""_hf(long double v) {
+
+ namespace std {
+
+-template <>
+-struct is_floating_point<android::half> : public std::true_type {};
+-
+ template <>
+ class numeric_limits<android::half> {
+ public:

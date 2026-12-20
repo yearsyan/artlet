@@ -1,0 +1,105 @@
+# Artlet Compatibility Matrix
+
+This document summarizes Artlet's current compatibility across **native libraries (`.so` / NDK ABI)**, **Android Framework JNI**, and **Android system services**, against the Android 17 (`android-17.0.0_r2`, API 37) runtime baseline and Android NDK r28 (API 35) sysroot.
+
+---
+
+## 1. Native Libraries (`.so` / NDK ABI)
+
+Coverage is audited by `scripts/audit_ndk_abi.py` across all **26** public `.so` libraries in the Android NDK r28 (API 35) ARM64 sysroot. Both **Linux ARM64 (Dynarmic)** and **macOS ARM64 (Rewriter)** statically register **2,747** symbols with **zero cross-backend drift**, while `libGLESv2.so` and `libGLESv3.so` dispatch dynamically through `HostGlesDispatch`. Linux x86_64 (`GuestLoader`) shares the same Bionic and NDK adaptation layer.
+
+Of the 26 public NDK libraries, **11 are complete or symbol-complete**, **5 are functional**, **2 are partial**, **1 is app-bundled**, **2 are unimplemented**, and **5 are out of scope / deprecated**.
+
+| Library | ARM64 Symbol Coverage | Status | Notes |
+| --- | ---: | --- | --- |
+| `libm.so` | 286 / 286 (100.0%) | Complete | Full single, double, extended-precision, and complex math routines |
+| `liblog.so` | 18 / 18 (100.0%) | Complete | Full Android logging API |
+| `libdl.so` | 12 / 12 (100.0%) | Complete | FD offsets, reserved address ranges, shared RELRO, linker namespaces, `dlvsym`, cross-DSO CFI, and physical `dlclose` |
+| `libz.so` | 85 / 85 (100.0%) | Complete | All public exports including `inflateBack` callbacks, `gz*` I/O, and VFS path mapping |
+| `libstdc++.so` | 13 / 13 (100.0%) | Complete | Legacy Android system C++ runtime stub (`operator new/delete`, `std::nothrow`, thread-safe `__cxa_guard_*`) |
+| `libnativehelper.so` | 6 / 6 (100.0%) | Complete | `AFileDescriptor_*` and `JNI_{GetDefaultJavaVMInitArgs,CreateJavaVM,GetCreatedJavaVMs}` |
+| `libsync.so` | 3 / 3 (100.0%) | Complete | `sync_merge`, `sync_file_info`, `sync_file_info_free` (native `SYNC_IOC_*` on Linux; signaled-fence fallback on macOS) |
+| `libicu.so` | 306 / 306 (100.0%) | Complete | Android 12+ stable NDK ICU C ABI backed by Runtime Pack `libicu` (including callback bridges) |
+| `libaaudio.so` | 70 / 70 (100.0%) | Complete | SDL3 shared PCM playback/capture, data & error callbacks (no exclusive MMAP or spatial audio) |
+| `libOpenSLES.so` | 56 / 56 (100.0%) | Symbol-complete | PCM playback/capture, `AndroidConfiguration`, Java routing, URI/AndroidFD playback, compressed decoding, and ADTS queues |
+| `libandroid.so` | 352 / 352 (100.0%) | Symbol-complete | `AAsset*`/`AConfiguration*`, `ALooper`, `AChoreographer`, input events & `AInputReceiver`, `AHardwareBuffer`, `ASurfaceTexture`, `ANativeWindow`, `ASurfaceControl`/`ASurfaceTransaction` (41 APIs), `ANativeActivity`, `ASensor*`, `ASharedMemory`, `ATrace`, `AThermal`, `APerformanceHint`, `AFont*`, `APermissionManager`, network/DNS handles, and OBB mounting |
+| `libc.so` | 1,379 / 1,434 (96.2%) | Functional | POSIX & Bionic ABI, pthreads/C11 threads, fortified `*_chk` wrappers, sockets & DNS resolver (`res_*`), `splice`/`tee`/`vmsplice`, named semaphores, timers, directory traversal, `stdio`/wide-char/`funopen` cookie streams, guest frame-pointer `backtrace`, Android `tzdata` (`tzalloc`/`localtime_rz`), virtual process groups/sessions, PTYs (`/dev/ptmx`), and `RLIMIT_NOFILE`/`RLIMIT_FSIZE`. Excludes multi-process `fork`/`exec` job control, System V IPC, per-network DNS cache, and DWARF C++ exception unwinding across host boundaries |
+| `libnativewindow.so` | 27 / 31 (87.1%) | Functional | `ANativeWindow` (transforms, dataspace, frame rate, `tryAllocateBuffers`) and `AHardwareBuffer`; omits 4 cross-process `Parcel` helpers |
+| `libEGL.so` | 49 / 73 (67.1%) | Functional | EGL 1.4/1.5 contexts, surfaces, `EGLImageKHR`, and sync fences |
+| `libGLESv2.so` | Dynamic (204 symbols) | Functional | Forwarded by name via `HostGlesDispatch` to host EGL/GLES or ANGLE Metal |
+| `libGLESv3.so` | Dynamic (418 symbols) | Functional | Forwarded by name via `HostGlesDispatch` to host EGL/GLES or ANGLE Metal |
+| `libmediandk.so` | 71 / 304 (23.4%) | Partial | `AMediaFormat` typed accessors and synchronous `AMediaCodec` AVC/HEVC encode/decode + `Surface` output; `AMediaDrm` reports no DRM schemes; omits `AMediaExtractor`/`AMediaMuxer` and async codec callbacks |
+| `libjnigraphics.so` | 6 / 39 (15.4%) | Partial | Full `AndroidBitmap_*` family (6/6, including `getHardwareBuffer` and PNG `compress`); omits `AImageDecoder_*` (33) |
+| `libc++.so` | App-bundled | App-bundled | Linker script (`INPUT(-lc++_shared)`) in the NDK; apps ship `libc++_shared.so` or link statically over Artlet's Bionic/locale/`dl_iterate_phdr` base |
+| `libvulkan.so` | 0 / 233 (0.0%) | Unimplemented | Vulkan API (3D engines such as Flutter, Unity, and Unreal fall back to OpenGL ES / ANGLE) |
+| `libcamera2ndk.so` | 0 / 72 (0.0%) | Unimplemented | NDK Camera2 API |
+| `libGLESv1_CM.so` | 0 / 278 (0.0%) | Out of scope | Legacy fixed-function OpenGL ES 1.x |
+| `libOpenMAXAL.so` | 0 / 44 (0.0%) | Out of scope | Superseded by `libmediandk.so` |
+| `libbinder_ndk.so` | 0 / 148 (0.0%) | Out of scope | Multi-process NDK Binder IPC (Artlet is a single-process container) |
+| `libneuralnetworks.so` | 0 / 69 (0.0%) | Out of scope | NNAPI hardware delegation (deprecated in Android 15; ML frameworks fall back to CPU) |
+| `libamidi.so` | 0 / 14 (0.0%) | Out of scope | Hardware MIDI device API |
+
+### Key Native Subsystem Notes
+
+- **Compositor & `SurfaceControl` transactions**: Java `SurfaceControl.Transaction` and NDK `ASurfaceTransaction` share one in-process window compositor supporting buffers, solid colors, parent/child hierarchy, crop, scale, flip, rotation, Z-order, alpha, and commit/complete callbacks. Composition is currently full-frame 8-bit SDR.
+- **Shared memory & OBB archives**: Java `SharedMemory` and NDK `ASharedMemory` share size and protection tracking (`memfd` on Linux, unlinked anonymous temporary files on macOS). OBB mounting (`AStorageManager`) supports unencrypted FAT12/16/32 images and ZIP expansion archives (up to 65,536 entries / 4 GiB unpacked) published read-only under `/mnt/obb/<id>`.
+- **OpenSL ES audio**: Supports PCM buffer queues, recording, `SLDataFormat_MIME` playback from VFS paths / `file:` URIs / `AndroidFD` slices, cleartext HTTP downloads (up to 32 MiB when `INTERNET` is declared), and ADTS AAC `AndroidBufferQueue` decoding to PCM. See [MEDIA.md](MEDIA.md) for codec details.
+
+---
+
+## 2. Android Framework JNI
+
+Audited by `scripts/audit_framework_jni.py` against the Android 17 (`android-17.0.0_r2`) Runtime Pack bootclasspath and startup `RegisterNatives` bindings:
+
+| Layer / Package | Coverage | Notes |
+| --- | --- | --- |
+| Core `libcore` (`libart`, `libopenjdk`, `libjavacore`, `libicu`, `libjavacrypto`) | 105 classes / 1,381 methods (100%) | Provided directly by the Host ART Runtime Pack |
+| `android.content` | 96 / 99 (97.0%) | `AssetManager`, `Resources`, `XmlBlock`, and APK asset/resource loading |
+| `android.graphics` | 949 / 1,028 on Linux (92.3%) | Skia `Canvas`, `Paint`, `Path`, `Bitmap`, `Typeface`, HWUI `RenderNode`, `AnimatedImageDrawable`, `AnimatedVectorDrawable` |
+| `android.util` | 25 / 33 (75.8%) | `Log`, `EventLog`, `StatsLog` stub |
+| `android.opengl` | Core set registered | `EGL10`, `EGL14`, `GLES20`, `GLES30` bridged to host GLES / ANGLE |
+| `android.view` | Runtime Pack + engine JNI | `Surface`, `SurfaceControl`, `SurfaceTexture`, `Choreographer`, `InputQueue`, motion/key events |
+| `android.os` | Runtime Pack + engine JNI | `Parcel`, `Binder`, `MessageQueue`, `SharedMemory`, `Process`, `Debug`, `SystemProperties`, `SELinux` |
+| `android.media` | Audio + optional HW video | `AudioTrack`, `AudioRecord`, `AudioSystem`, and `SoundPool` (15 lazy-registered JNI methods, up to 32 active streams) over SDL3; synchronous AVC/HEVC `MediaCodec` when `ARTLET_HW_VIDEO=ON` (see [MEDIA.md](MEDIA.md)). `MediaExtractor`, `MediaPlayer`, and `MediaDrm` are stubbed or partial |
+| `android.hardware`, `renderscript`, `drm`, `mtp` | Unimplemented | No physical camera, sensor, or hardware DRM passthrough |
+
+---
+
+## 3. Android System Services
+
+Artlet reuses AOSP host implementations where possible, maps desktop capabilities cleanly to host resources, and degrades missing hardware according to standard Android no-hardware contracts:
+
+| Category | Services / Components | Status | Behavior & Scope |
+| --- | --- | --- | --- |
+| App Lifecycle & Packages | `ActivityManager`, `ActivityTaskManager`, `PackageManager`, `PendingIntent`, `IntentSender` | Implemented | Single-process multi-Activity back stack (including translucent overlays), `recreate()`, primary APK + `--packages-dir` catalog, Android 9+ `AppComponentFactory`, same-process bound services & broadcasts |
+| Data & Storage | `ContentResolver`, `ContentService`, `Settings`, `SharedPreferences`, `SQLite` / Room, `FileObserver` | Implemented | `Settings` (`System`/`Secure`/`Global`), `ContentObserver`, `inotify` (Linux) / `kqueue` (macOS), isolated VFS mount table |
+| Window & Input | `WindowManager`, `DisplayManager`, `InputMethodManager`, `ClipboardManager` | Implemented | SDL3 Freeform window resize & configuration changes, configurable `WindowInsets` & system bars, keyboard/mouse/wheel/IME text commit, host clipboard |
+| Files, Media & SAF | `StorageManager`, `StorageStatsManager`, `DownloadManager`, `MediaStore`, SAF picker | Implemented | SQLite-backed `downloads` (async HTTP) and `media` providers; native SDL3 file dialog on desktop or `ctl picker` in headless mode |
+| Audio, Network & Crypto | `AudioManager`, `ConnectivityManager`, `DnsResolver`, `AndroidKeyStore`, `CookieManager` | Implemented | Audio focus/routing/volume + SDL3 streams; AOSP trust store + OkHttp/WebSocket + `ctl network` fault injection; AES-GCM encrypted local persistence |
+| Web & Hardware Video | `WebView`, `WebStorage`, `MediaCodec` (AVC / HEVC) | Optional | Optional CEF WebView plugin ([WEBVIEW.md](WEBVIEW.md)); optional hardware video codecs ([MEDIA.md](MEDIA.md)) |
+| Virtual Device Profile | `WifiManager`, `LocationManager`, `BluetoothManager`, `BatteryManager`, `PowerManager`, `KeyguardManager`, `UsbManager`, `Build.*` | Simulated | Driven by `--device-config <json>` (or `<data-dir>/device-env.json`) with live `ctl device reload`; defaults to safe empty state without host hardware passthrough |
+| No-Hardware Fallbacks | `TelephonyManager`, `SubscriptionManager`, `SensorManager`, `CameraManager`, `NotificationManager`, `Vibrator`, `JobScheduler`, `AlarmManager` | Contract fallback | No SIM, empty sensor/camera lists, lightweight local or no-op notifications/vibration/jobs |
+| Shortcuts & Routing | `ShortcutManager`, `MediaRouter` | Partial | In-process dynamic shortcut CRUD and default local audio/video routing (no launcher pinning or wireless cast) |
+| Unsupported | Cross-app multi-process IPC, async `MediaCodec` callbacks, physical camera/BLE/GPS passthrough, GMS / Widevine DRM | Unimplemented | — |
+
+---
+
+## 4. Auditing & Diagnostics Quick Reference
+
+`scripts/audit_ndk_abi.py --apk app.apk` separates standalone PIE helper executables packaged as `.so` files from shared libraries so helper imports do not skew DSO gap counts.
+
+```bash
+# 1. Audit NDK .so symbol coverage (append --apk app.apk to inspect an APK's arm64-v8a imports)
+python3 scripts/audit_ndk_abi.py --ndk "$ANDROID_NDK_ROOT"
+
+# 2. Audit Android Framework JNI coverage against a Runtime Pack
+python3 scripts/audit_framework_jni.py --runtime-pack "$ARTLET_RUNTIME_PACK"
+
+# 3. Export a Markdown API gap report from an APK run (--compat trace is enabled by default)
+artlet --apk app.apk --runtime-pack "$ARTLET_RUNTIME_PACK" --data-dir ./run
+python3 scripts/compat_report.py ./run -o report.md
+
+# 4. Load and hot-reload a custom virtual device profile
+artlet --apk app.apk --runtime-pack "$ARTLET_RUNTIME_PACK" --data-dir ./run --device-config device.json
+artlet ctl --data-dir ./run device reload
+```

@@ -1,0 +1,220 @@
+--- a/libs/hwui/platform/artlet/HostEglManager.cpp
++++ b/libs/hwui/platform/artlet/HostEglManager.cpp
+@@ -1,7 +1,6 @@
+ #include "HostEglManager.h"
+
+ #include <dlfcn.h>
+-#include <link.h>
+ #include <include/gpu/ganesh/GrContextOptions.h>
+ #include <include/gpu/ganesh/gl/GrGLAssembleInterface.h>
+ #include <include/gpu/ganesh/gl/GrGLDirectContext.h>
+@@ -12,7 +11,6 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <mutex>
+-#include <unordered_set>
+
+ namespace android::uirenderer::artlet {
+
+@@ -59,33 +57,6 @@
+     return true;
+ }
+
+-std::unordered_set<std::string> snapshotLoadedSharedObjects() {
+-    std::unordered_set<std::string> paths;
+-    dl_iterate_phdr(
+-            [](struct dl_phdr_info* info, size_t /*size*/, void* data) -> int {
+-                if (info && info->dlpi_name && info->dlpi_name[0] != 0) {
+-                    static_cast<std::unordered_set<std::string>*>(data)->emplace(info->dlpi_name);
+-                }
+-                return 0;
+-            },
+-            &paths);
+-    return paths;
+-}
+-
+-// Pin newly loaded EGL/DRI/D3D12 driver DSOs with RTLD_NODELETE so eglTerminate() cannot
+-// unmap driver code whose pthread_key TLS destructors still execute when worker threads exit.
+-void pinNewlyLoadedDriverObjects(const std::unordered_set<std::string>& before) {
+-    const auto after = snapshotLoadedSharedObjects();
+-    for (const auto& path : after) {
+-        if (before.find(path) != before.end()) {
+-            continue;
+-        }
+-        if (void* h = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD | RTLD_NODELETE)) {
+-            dlclose(h);
+-        }
+-    }
+-}
+-
+ std::mutex& eglDriverInitMutex() {
+     static std::mutex mu;
+     return mu;
+@@ -102,7 +73,7 @@
+         return true;
+     }
+     // Cache process-lifetime RTLD_NODELETE handles so repeated probes/managers do not
+-    // accumulate unbalanced dlopen() reference counts and Mesa/D3D12 TLS stays mapped.
++    // accumulate unbalanced dlopen() reference counts and driver TLS stays mapped.
+     struct CachedDriverHandles {
+         std::mutex mu;
+         void* egl = nullptr;
+@@ -111,30 +82,33 @@
+     static CachedDriverHandles sDrivers;
+     {
+         std::lock_guard<std::mutex> lock(sDrivers.mu);
++        // Bind only the ANGLE pair carried beside libandroid_runtime_artlet.
++        Dl_info image{};
++        if (!dladdr(reinterpret_cast<const void*>(&eglDriverInitMutex), &image) ||
++            !image.dli_fname || image.dli_fname[0] != '/') {
++            if (error) *error = "cannot locate the runtime ANGLE directory";
++            return false;
++        }
++        std::string dir(image.dli_fname);
++        dir.resize(dir.rfind('/'));
+         const int flags = RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE;
+         if (!sDrivers.egl) {
+-            sDrivers.egl = dlopen("libEGL.so.1", flags);
+-            if (!sDrivers.egl) {
+-                sDrivers.egl = dlopen("libEGL.so", flags);
+-            }
++            sDrivers.egl = dlopen((dir + "/libEGL.dylib").c_str(), flags);
+             if (!sDrivers.egl) {
+                 const char* reason = dlerror();
+                 if (error) {
+-                    *error = std::string("Failed to dlopen libEGL.so.1: ") +
++                    *error = std::string("Failed to dlopen libEGL.dylib: ") +
+                              (reason ? reason : "unknown");
+                 }
+                 return false;
+             }
+         }
+         if (!sDrivers.gles) {
+-            sDrivers.gles = dlopen("libGLESv2.so.2", flags);
+-            if (!sDrivers.gles) {
+-                sDrivers.gles = dlopen("libGLESv2.so", flags);
+-            }
++            sDrivers.gles = dlopen((dir + "/libGLESv2.dylib").c_str(), flags);
+             if (!sDrivers.gles) {
+                 const char* reason = dlerror();
+                 if (error) {
+-                    *error = std::string("Failed to dlopen libGLESv2.so.2: ") +
++                    *error = std::string("Failed to dlopen libGLESv2.dylib: ") +
+                              (reason ? reason : "unknown");
+                 }
+                 return false;
+@@ -168,20 +142,18 @@
+         return false;
+     }
+
+-    const char* clientExts = mEglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+-    bool triedSurfaceless = false;
+-    if (clientExts && std::strstr(clientExts, "EGL_MESA_platform_surfaceless") != nullptr) {
+-        auto getPlatformDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
+-                mEglGetProcAddress("eglGetPlatformDisplayEXT"));
+-        if (getPlatformDisplay) {
+-            triedSurfaceless = true;
+-            mDisplay = getPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
+-        }
+-    }
+-    if (mDisplay == EGL_NO_DISPLAY) {
+-        triedSurfaceless = false;
+-        mDisplay = mEglGetDisplay(EGL_DEFAULT_DISPLAY);
+-    }
++    auto display = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
++            mEglGetProcAddress("eglGetPlatformDisplayEXT"));
++    if (!display) {
++        if (error) *error = "eglGetPlatformDisplayEXT unavailable";
++        return false;
++    }
++    // EGL_ANGLE_platform_angle and EGL_ANGLE_platform_angle_metal.
++    constexpr EGLenum kPlatformAngle = 0x3202;
++    constexpr EGLint kPlatformType = 0x3203;
++    constexpr EGLint kMetal = 0x3489;
++    const EGLint attr[] = {kPlatformType, kMetal, EGL_NONE};
++    mDisplay = display(kPlatformAngle, nullptr, attr);
+     if (mDisplay == EGL_NO_DISPLAY) {
+         if (error) *error = "Failed to acquire EGLDisplay";
+         return false;
+@@ -191,13 +163,11 @@
+     EGLint eglMinor = 0;
+     {
+         std::lock_guard<std::mutex> lock(eglDriverInitMutex());
+-        const auto loadedBefore = snapshotLoadedSharedObjects();
+         if (!mEglInitialize(mDisplay, &eglMajor, &eglMinor)) {
+             if (error) *error = "eglInitialize failed";
+             mDisplay = EGL_NO_DISPLAY;
+             return false;
+         }
+-        pinNewlyLoadedDriverObjects(loadedBefore);
+     }
+
+     if (!mEglBindAPI(EGL_OPENGL_ES_API)) {
+@@ -264,7 +234,7 @@
+     const char* glRenderer = reinterpret_cast<const char*>(glGetStringFn(GL_RENDERER));
+     const char* glVer = reinterpret_cast<const char*>(glGetStringFn(GL_VERSION));
+
+-    mInfo.eglPlatform = triedSurfaceless ? "surfaceless_mesa" : "default";
++    mInfo.eglPlatform = "angle_metal";
+     mInfo.eglVendor = eglVendor ? eglVendor : "";
+     mInfo.eglVersion = eglVer ? eglVer : "";
+     mInfo.glVendor = glVendor ? glVendor : "";
+--- a/libs/hwui/jni/android_graphics_HardwareRenderer.cpp
++++ b/libs/hwui/jni/android_graphics_HardwareRenderer.cpp
+@@ -68,7 +68,7 @@
+ #include "JvmErrorReporter.h"
+ #include "android_graphics_HardwareRendererObserver.h"
+ #include "utils/ForceDark.h"
+-#include "utils/SharedLib.h"
++#include <android/native_window_jni.h>
+ namespace hwui_flags = com::android::graphics::hwui::flags;
+
+ namespace android {
+@@ -1390,14 +1390,8 @@
+     gCopyRequest.getDestinationBitmap =
+             GetMethodIDOrDie(env, copyRequest, "getDestinationBitmap", "(II)J");
+
+-#ifdef __ANDROID__
+-    void* handle_ = SharedLib::openSharedLib("libandroid");
+-#else
+-    void* handle_ = SharedLib::openSharedLib("libandroid_runtime");
+-#endif
+-    fromSurface = (ANW_fromSurface)SharedLib::getSymbol(handle_, "ANativeWindow_fromSurface");
+-    LOG_ALWAYS_FATAL_IF(fromSurface == nullptr,
+-                        "Failed to find required symbol ANativeWindow_fromSurface!");
++    // Darwin links the host window API and HWUI into the same image.
++    fromSurface = ANativeWindow_fromSurface;
+
+ #ifdef __ANDROID__
+     jclass transactionClazz = FindClassOrDie(env, "android/view/SurfaceControl$Transaction");
+--- a/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
++++ b/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
+@@ -595,22 +595,16 @@
+ using FnCreateSurfaceFromNativeWindow = jobject (*)(JNIEnv*, ANativeWindow*);
+ using FnRetainSurfaceNativeObject = jlong (*)(ANativeWindow*, jlong);
+
++// Darwin has no separate libandroid_runtime to dlopen.
++extern "C" jobject artlet_Surface_createFromNativeWindow(JNIEnv*, ANativeWindow*);
++extern "C" jlong artlet_Surface_retainNativeObject(ANativeWindow*, jlong);
++
+ FnCreateSurfaceFromNativeWindow resolveSurfaceCreator() {
+-    static FnCreateSurfaceFromNativeWindow sFn = []() -> FnCreateSurfaceFromNativeWindow {
+-        void* handle = SharedLib::openSharedLib("libandroid_runtime");
+-        void* sym = SharedLib::getSymbol(handle, "artlet_Surface_createFromNativeWindow");
+-        return reinterpret_cast<FnCreateSurfaceFromNativeWindow>(sym);
+-    }();
+-    return sFn;
++    return artlet_Surface_createFromNativeWindow;
+ }
+
+ FnRetainSurfaceNativeObject resolveSurfaceRetainer() {
+-    static FnRetainSurfaceNativeObject sFn = []() -> FnRetainSurfaceNativeObject {
+-        void* handle = SharedLib::openSharedLib("libandroid_runtime");
+-        void* sym = SharedLib::getSymbol(handle, "artlet_Surface_retainNativeObject");
+-        return reinterpret_cast<FnRetainSurfaceNativeObject>(sym);
+-    }();
+-    return sFn;
++    return artlet_Surface_retainNativeObject;
+ }
+
+ // ---- Host TextureLayer (unmodified android.view.TextureView) ----

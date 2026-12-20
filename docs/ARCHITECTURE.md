@@ -1,0 +1,135 @@
+# Artlet Architecture
+
+## 1. Execution Model: One Command, One Process
+
+Artlet runs each Android application instance directly as a single host user-space process, with no VM, no LXC container, no `/dev/binder` kernel module, and no background `system_server` daemon:
+
+```text
+Terminal / CI / AI Agent
+   │
+   ├── Launch:  artlet --apk app.apk --data-dir ./run1/ [--headless]
+   │
+   └── Control: artlet ctl --data-dir ./run1/ <tree|tap|wait-idle|snapshot|stop>
+                  │
+                  │ Unix Domain Socket (JSON-RPC 2.0)
+                  │ + shared-memory frame transfer (SCM_RIGHTS)
+                  ▼
+┌──────────────────────────────────────────────────────────┐
+│               artlet process (single app)                │
+│                                                          │
+│  ┌────────────────────────────────────────────────────┐  │
+│  │ User APK (DEX / Resources / Native Libraries)      │  │
+│  └─────────────────────────┬──────────────────────────┘  │
+│                            ▼                             │
+│  ┌────────────────────────────────────────────────────┐  │
+│  │ Android 17 Framework + Audited Host Patches        │  │
+│  │ (ActivityThread / ViewRootImpl / Looper / Shims)   │  │
+│  └──────────────┬─────────────────────────┬───────────┘  │
+│                 ▼                         ▼              │
+│  ┌─────────────────────────┐ ┌────────────────────────┐  │
+│  │ In-Process Services     │ │ Staged Host JNI        │  │
+│  │ · DeviceState           │ │ · libandroid_runtime   │  │
+│  │ · Logical UID (>=10000) │ │   _artlet              │  │
+│  │ · 4-Tier Service Policy │ │ · libandroidfw / hwui  │  │
+│  └──────────────┬──────────┘ └────────────┬───────────┘  │
+│                 └────────────┬────────────┘              │
+│                              ▼                           │
+│  ┌────────────────────────────────────────────────────┐  │
+│  │         Host ART + libcore (Runtime Pack)          │  │
+│  └────────────────────────────────────────────────────┘  │
+│                                                          │
+│  ┌──────────────────────┐ ┌───────────────────────────┐  │
+│  │ NativeBridge / Guest │ │ Graphics & Input (Skia    │  │
+│  │ Bionic ABI / ARM64   │ │ CPU / EGL / ANGLE / SDL3) │  │
+│  └──────────────────────┘ └───────────────────────────┘  │
+│                                                          │
+│  Platform Abstraction Layer (PAL: memory / shm / clock)  │
+└──────────────────────────────────────────────────────────┘
+```
+
+### Why No Resident Daemon?
+
+- **Zero-friction concurrency**: Running parallel tests or AI agent workers is just spawning multiple `artlet --data-dir ./runN/` processes. Read-only files (`libart`, `boot.art`, `framework.jar`) are automatically shared in physical memory by the host OS via `mmap`, while crashes remain completely isolated.
+- **Direct debugging**: Attach `gdb` or `lldb` directly to a single `artlet` process.
+- **Clean lifecycle**: `Ctrl+C` or `artlet ctl stop` terminates everything cleanly with no orphaned background services.
+
+---
+
+## 2. Host ART Backend & Teardown Lifecycle
+
+| File in `src/runtime/` | Responsibility |
+| --- | --- |
+| `art_backend.cpp` | APK startup/shutdown orchestration, VM thread lifecycle, Activity state, and uncaught error reporting |
+| `art_vm.cpp` | Runtime Pack loading, shared library wiring, and Host ART VM creation |
+| `art_jni.cpp`, `art_jni.hpp` | NativeBridge wiring, VSYNC, host JNI registration, active-call reference guards, and VM teardown |
+| `art_input.cpp` | Input sequence numbers, gestures, semantic node lookup, and JNI input dispatch |
+| `art_ui.cpp` | Frame commits, atomic UI tree + pixel snapshots, controllable clock, and `wait-idle` barriers |
+
+When stopping an APK, the CLI first closes the control socket, then posts Activity destruction callbacks onto the main `Looper`. Standard Java thread pools are allowed to drain queued tasks and pending disk writes; application-owned `HandlerThread` instances must terminate on their own.
+
+During host-to-Java calls, `BootstrapCall` holds a shared lock until the calling thread detaches from the VM. On shutdown, the VM thread acquires the exclusive lock, releases global class references, and invokes `DestroyJavaVM` while keeping NativeBridge available to report late background exceptions. Shared libraries are closed only after the VM thread exits.
+
+The standalone CLI enforces a 3-second shutdown watchdog and exits with code `124` if `DestroyJavaVM` stalls, bypassing destructors that would race a live VM. When embedding `ArtRuntimeBackend` directly as a library, `stop()` blocks until the VM thread finishes.
+
+---
+
+## 3. In-Process Android Services & Package Catalog
+
+- **Logical Android identity**: Many Linux desktop accounts run as UID `1000`, which Android reserves for the privileged `SYSTEM_UID`. Artlet never leaks host `getuid()` to Android code; all services and Binder identity checks use a logical app UID from `DeviceState` (starting at `10000`).
+- **Four-tier service policy**: System service calls are classified rather than silently returning fake zeros:
+  1. `Implemented` — real functional behavior mapped to the host or in-process framework.
+  2. `Deterministic Fake` — controlled virtual state driven by `--device-config`.
+  3. `Optional Unsupported` — contract-compliant absence (e.g., empty camera/sensor lists or documented Android exceptions).
+  4. `Unexpected` — recorded in structured compatibility telemetry (`artlet-compat.json`) for gap analysis and strict CI gates.
+- **Package catalog & components**:
+  - `HostPackageCatalog` parses the primary `--apk` and any single-level sibling APKs in `--packages-dir` via AOSP `getPackageArchiveInfo`, returning defensive `Parcel` copies per query and isolating resource caches per package. Only the primary APK's class loader and `ContentProvider` instances (ordered by descending `initOrder`) are instantiated.
+  - `HostServiceBindings` supports explicit, enabled, same-package, same-process bound services (`bindService`), sharing service instances by `ComponentName` and `IBinder` channels by `Intent.FilterComparison`. Started services, remote services, and isolated processes are out of scope.
+  - `HostUserServices` exposes unlocked user `0` and per-app persisted locale preferences.
+- **Network fault injection**: `artlet ctl network` updates both `ConnectivityManager` and `Libcore.os` simulation state synchronously, delivering ordered `Messenger` callbacks, invalidating stale `Network` handles across disconnects, and supporting artificial latency (`0`–`30000` ms) on managed connection/DNS paths.
+
+---
+
+## 4. Guest Native Execution & Process Maps
+
+Artlet executes unmodified Android `.so` libraries in-process through an Android NativeBridge v9 adapter (`libartlet_nb`) backed by three execution paths sharing one Bionic/NDK ABI layer (`src/guest/abi/` and `src/guest/ndk/`):
+
+- **Linux x86_64 native (`GuestLoader`)**: Loads x86_64 Android ELFs directly and rebinds imports to Artlet's Bionic/NDK shims.
+- **Linux ARM64 translation (Dynarmic)**: Optional (`-DARTLET_ENABLE_ARM64_TRANSLATION=ON`) ARM64-to-x86_64 JIT built on patched Dynarmic 6.7.0 with direct host memory access.
+- **macOS ARM64 rewriter (Capstone)**: Built-in ARM64 basic-block binary rewriter for Apple Silicon, handling Darwin ABI transitions, TLS/syscall redirection, and PAC pointer authentication (`x16`, zero, and `SP` modifiers, including `RETAA`/`RETAB`).
+
+### `/proc/self/maps` & ELF Alignment
+
+`src/platform/virtual_files.cpp` and `src/platform/proc_nodes.cpp` provide a unified read-only `/proc` view (`self`, `thread-self`, `task/<tid>`, and `/proc/self/maps`) across Java, NIO, `android.os.Process`, the virtual shell, and all guest native loaders:
+
+- The ELF loader publishes `PT_LOAD`, `RELRO`, and `BSS` ranges with guest memory permissions before running constructors, allowing raw ARM64 code pages to stay non-executable on translated hosts.
+- Legacy Android ELFs compiled with 64 KB `PT_LOAD` alignment and 4 KB `RELRO` boundaries are shifted by 4 KB inside an aligned anonymous reservation when needed on 16 KB page hosts (such as Apple Silicon) so `RELRO` does not share a page with writable data.
+- Dynamic guest `mmap`, `mprotect`, and `munmap` calls update the logical map table alongside ART-mapped APKs and boot jars.
+
+---
+
+## 5. Virtual Filesystem & Security Boundary
+
+Before loading application code, Linux and macOS install an identical per-process virtual mount table rooted at `--data-dir`. Every run should use a dedicated `--data-dir` (never point `--data-dir` at `$HOME` or a shared source checkout).
+
+| Guest Path | Backing Source & Permissions |
+| --- | --- |
+| `/data/data/<pkg>`, `/data/user/0/<pkg>` | Read-write app data directory (with `device_protected/` under the same root) |
+| `/sdcard`, `/mnt/sdcard`, `/storage/self/primary`, `/storage/emulated/0` | Read-write `<data-dir>/storage/emulated/0`, shared with `MediaStore` |
+| `/data/app/<pkg>/base.apk`, framework jars, fonts, tzdata, CA certs | Read-only primary APK, Runtime Pack, direct child APKs of `--packages-dir`, and `--device-config` |
+| `/proc`, `/sys`, `/system/build.prop`, `/system/bin` | Read-only synthetic nodes reflecting the current process, virtual device properties, and virtual shell binaries |
+| `/dev` | Forwards only `null`, `zero`, `random`, `urandom`, and guest-allocated PTYs (`/dev/ptmx`, `/dev/pts/N`, `/dev/tty`) |
+
+- **Path confinement**: `src/platform/app_paths.cpp` enforces directory boundaries using step-by-step directory descriptors with `O_NOFOLLOW`. Symlinks created inside private app storage are stored virtually and resolved strictly within the app tree (up to 40 hops). Java (`UnixFileSystem`, NIO, `ApkAssets`, `FileObserver`, SQLite `ATTACH`/`VACUUM INTO`) and native file openings pass through the same policy checks.
+- **Explicit host file access**: Desktop SAF file dialogs (or `artlet ctl picker` / pre-seeded `system/picker-queue.txt` in headless mode) import opened files into the data directory and scope save/directory grants to the active session.
+- **User-space SELinux**: `android.os.SELinux` and virtual ADB `getenforce` report guest `Enforcing` semantics (`id -Z`, `/proc/self/attr/current`, read-only node protection) in user space without modifying the host kernel.
+
+> **Trust Boundary**: Run **trusted APKs only**. Java, Host ART, host JNI, and guest native libraries execute inside a single user-space process inheriting the host user's OS privileges. Path mediation covers intercepted entry points, not arbitrary raw host syscalls in native x86_64 binaries or kernel-level sandboxing.
+
+---
+
+## 6. Core Engineering Guardrails
+
+1. **Engine / Runtime Pack separation**: `runtime/` builds and packages a locked AOSP 17 (`android-17.0.0_r2`, API 37) Host ART + Framework archive (`manifest.json`). The C++ engine builds standalone with CMake in seconds and loads any compatible Runtime Pack via `include/artlet/runtime_api.h` and the JNI Invocation API.
+2. **JNI ABI verification**: Android Framework classes rely heavily on `@FastNative` and `@CriticalNative` calling conventions. Host JNI registrations must match DEX annotations and pack manifests.
+3. **Portable host layer (`src/platform/`)**: Host OS primitives go through the PAL—no scattered Linux-only syscalls in core logic, and no hardcoded `4096` page sizes (always query `pal::page_size()`).
+4. **Dual rendering paths**: Both deterministic Skia CPU rasterization (`--renderer cpu`) and accelerated host GPU rendering (`--renderer gpu` via Linux EGL/GLES or macOS ANGLE Metal + `IOSurface`) implement the same `FrameBuffer` / `ANativeWindow` / `AHardwareBuffer` contracts.

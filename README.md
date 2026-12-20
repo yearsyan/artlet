@@ -1,0 +1,120 @@
+# Artlet
+
+English | [简体中文](README_zh.md)
+
+Artlet is an open-source user-space Android runtime, similar to Google's experimental `droidsim` (`android apksim`), that runs Android APKs directly as regular host processes on Linux (`x86_64`, including WSL 2) and macOS (`arm64` Apple Silicon).
+
+## How It Works
+
+Instead of booting a virtual machine, container, `/dev/binder` kernel driver, or `system_server`, each `artlet` invocation creates a single host OS process and loads a host-compiled build of AOSP Android 17 (API 37) ART and Framework. Core Android system services and an isolated per-app virtual mount table (`/data`, `/sdcard`, `/proc`) run in-process.
+
+Graphics render through Skia on the CPU or on the host GPU (EGL/GLES on Linux, ANGLE Metal with `IOSurface` sharing on macOS). Packaged `.so` libraries are loaded by a custom ELF loader and linked against an in-process Bionic/NDK compatibility layer, supporting direct `x86_64` execution and optional Dynarmic `arm64-v8a` translation on Linux, as well as native `arm64-v8a` execution via a static instruction rewriter on Apple Silicon. WebView uses a no-op stub by default, with an optional host CEF plugin running Chromium in a helper process over a Unix `socketpair`. Each instance exposes a local JSON-RPC socket (`<data-dir>/artlet.sock`) and an on-demand ADB / `scrcpy` endpoint.
+
+## Comparison with `droidsim`
+
+Both tools run Android 17 Host ART with in-process system services in a single host process (and neither supports GMS or physical camera/sensor passthrough), with the following differences:
+
+| | Artlet | Google `droidsim` (`apksim`) |
+| --- | --- | --- |
+| **License** | Open source (MIT + AOSP patch recipes) | Closed-source binary (experimental in Android CLI) |
+| **Native Libraries (`.so`)** | Linux `x86_64` + Dynarmic `arm64-v8a` translation; macOS `arm64-v8a` binary rewriter | Host-ABI ELF loading (`x86_64` on Linux, `arm64-v8a` on macOS) |
+| **Graphics & Media** | Skia CPU, host GPU (EGL/GLES, ANGLE Metal), optional hardware AVC/HEVC | Desktop window + ANGLE GPU rendering |
+| **WebView** | No-op stub by default; optional host CEF subprocess (software offscreen IPC over `socketpair`) | Bundles Android `webview.apk` and loads `libwebviewchromium.so` over ANGLE |
+| **Control & Testing** | Local JSON-RPC + shared-memory UI tree/frame snapshots, basic ADB / `scrcpy` (no `am instrument`) | Built-in `adbd` supporting `adb install` and `am instrument` |
+| **App Compatibility** | Evolving; trimmed services, no multi-process/Vulkan/DRM, packed commercial APKs often fail | Higher; official Google AOSP fakes & real WebView, though Linux requires `x86_64` `.so` |
+
+## Quick Start
+
+Install the latest prebuilt CLI and matching Runtime Pack from GitHub Releases (CLI and Runtime Pack versions sharing the same `major.minor` `x.y.*` series are mutually compatible):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash
+
+# Launch an APK in a desktop window (add --headless for CI or headless hosts)
+artlet --apk app.apk --data-dir ./run1
+
+# Inspect and control the running instance from another terminal
+artlet ctl --data-dir ./run1 status
+artlet ctl --data-dir ./run1 tree
+artlet ctl --data-dir ./run1 tap --tag compose_increment
+artlet ctl --data-dir ./run1 scroll --tag compose_list --down
+artlet ctl --data-dir ./run1 wait-idle stable
+artlet ctl --data-dir ./run1 snapshot out.png
+artlet ctl --data-dir ./run1 stop
+```
+
+The installer places `runtime/` next to `artlet` (`~/.local/share/artlet/runtime`), which `artlet` discovers automatically. To use a custom Runtime Pack directory instead, pass `--runtime-pack <dir>` or set `ARTLET_RUNTIME_PACK`.
+
+## Building from Source
+
+Building requires a C++20 compiler, CMake 3.22+, Ninja, JDK 17+ (`JAVA_HOME` for JNI headers), and the Android SDK (`ANDROID_SDK_ROOT` for `artlet-framework.jar`; pass `-DARTLET_BUILD_FRAMEWORK=OFF` to build C++ unit tests only).
+
+Runtime Packs are built separately from AOSP 17 sources: see [runtime/README.md](runtime/README.md) for Linux and [runtime/build/darwin/README.md](runtime/build/darwin/README.md) for macOS.
+
+### Linux / WSL 2
+
+On WSL 2, place your build directory and `--data-dir` on a native Linux ext4 filesystem rather than `/mnt/c`.
+
+```bash
+# Build and run unit tests (outputs to ./build/dev)
+cmake --preset dev && cmake --build --preset dev && ctest --preset dev
+
+# Build with the SDL3 desktop window enabled
+cmake --preset sdl && cmake --build --preset sdl
+```
+
+### macOS ARM64 (Apple Silicon)
+
+```bash
+brew install cmake ninja sdl3 capstone
+cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DARTLET_ENABLE_SDL=ON \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix sdl3);$(brew --prefix capstone)"
+cmake --build build/release --parallel
+ctest --test-dir build/release --output-on-failure
+
+# Optional: stage a relocatable directory with bundled libSDL3 and ad-hoc signatures
+bash scripts/stage-macos-sdl.sh build/release out/portable-bin
+```
+
+## Repository Layout
+
+```text
+artlet/
+├── CMakeLists.txt
+├── docs/
+│   ├── ARCHITECTURE.md      # Process model, Host ART lifecycle & VFS boundaries
+│   ├── COMPATIBILITY.md     # NDK .so, Framework JNI & System Service coverage
+│   ├── MEDIA.md             # Hardware AVC/HEVC video & compressed audio decoding
+│   └── WEBVIEW.md           # Optional CEF WebView plugin
+├── include/artlet/
+│   └── runtime_api.h        # C ABI between engine and Runtime Pack
+├── src/
+│   ├── platform/            # Host abstraction layer (memory, shm, clocks, VFS)
+│   ├── graphics/            # Framebuffer, SDL3 window, EGL/GLES & Metal presenters
+│   ├── agent/               # JSON-RPC control socket & shared-memory snapshots
+│   ├── adb/                 # Local ADB device endpoint & scrcpy bridge
+│   ├── shell/               # Virtual Android shell & synthetic filesystem
+│   ├── guest/               # ELF loader, Bionic/NDK ABI, Dynarmic & ARM64 rewriter
+│   ├── audio/               # SDL3 audio playback & capture
+│   ├── media/               # Hardware video codecs & audio decoders
+│   ├── runtime/             # Runtime Pack loader, Host ART backend & host JNI
+│   └── cli/                 # artlet executable & ctl subcommands
+├── java/                    # Host framework glue (artlet-framework.jar)
+├── plugins/webview-cef/     # Optional CEF WebView plugin
+├── runtime/                 # Runtime Pack build scripts, AOSP manifests & patches
+├── scripts/                 # Release installer, ABI/JNI auditors, compat report & staging
+└── tests/                   # C++ unit tests, NDK probes & verification scripts
+```
+
+## Documentation
+
+- [Architecture & Security Boundary](docs/ARCHITECTURE.md)
+- [Compatibility Matrix](docs/COMPATIBILITY.md)
+- [Hardware Video & Audio Codecs](docs/MEDIA.md)
+- [Optional CEF WebView Plugin](docs/WEBVIEW.md)
+- [Linux Runtime Pack Guide](runtime/README.md) · [Darwin arm64 Runtime Pack Guide](runtime/build/darwin/README.md)
+
+## License
+
+Original Artlet code and documentation are licensed under the [MIT License](LICENSE). Files or directories carrying different terms, third-party sources, and patches to upstream projects retain their respective licenses; see [NOTICE](NOTICE).

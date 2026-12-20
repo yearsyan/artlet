@@ -1,0 +1,2061 @@
+diff --git a/art/compiler/jit/jit_compiler.cc b/art/compiler/jit/jit_compiler.cc
+index 20f2fad..bf93759 100644
+--- a/art/compiler/jit/jit_compiler.cc
++++ b/art/compiler/jit/jit_compiler.cc
+@@ -80,6 +80,14 @@ void JitCompiler::ParseCompilerOptions() {
+   compiler_options_->implicit_suspend_checks_ = runtime->GetImplicitSuspendChecks();
+   compiler_options_->faulting_slow_paths_ = runtime->GetFaultingSlowPaths();
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  // Darwin has no Android signal chain for JIT faults. Use explicit null,
++  // bounds and thread-flag tests with the normal quick slow paths.
++  compiler_options_->implicit_null_checks_ = false;
++  compiler_options_->implicit_suspend_checks_ = false;
++  compiler_options_->faulting_slow_paths_ = false;
++#endif
++
+   const InstructionSet instruction_set = compiler_options_->GetInstructionSet();
+   if (kRuntimeQuickCodeISA == InstructionSet::kArm) {
+     DCHECK_EQ(instruction_set, InstructionSet::kThumb2);
+diff --git a/art/compiler/jni/quick/arm64/calling_convention_arm64.cc b/art/compiler/jni/quick/arm64/calling_convention_arm64.cc
+index 921ad45..89aa132 100644
+--- a/art/compiler/jni/quick/arm64/calling_convention_arm64.cc
++++ b/art/compiler/jni/quick/arm64/calling_convention_arm64.cc
+@@ -364,14 +364,49 @@ ManagedRegister Arm64JniCallingConvention::CurrentParamRegister() {
+   }
+ }
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++// Darwin packs stack arguments by natural width. Keep the standard
++// outgoing frame allocation (including the critical-native LR slot).
++static size_t DarwinArgSize(char type) {
++  return type == 'L' ? kFramePointerSize : Primitive::ComponentSize(Primitive::GetType(type));
++}
++
++size_t Arm64JniCallingConvention::CurrentParamSize() const {
++  if (itr_args_ - itr_float_and_doubles_ >= kMaxIntLikeRegisterArguments) {
++    char type = GetShorty()[1u + itr_args_ - (IsCriticalNative() ? 0u : 2u)];
++    return DarwinArgSize(type);
++  }
++  return JniCallingConvention::CurrentParamSize();
++}
++#endif
++
+ FrameOffset Arm64JniCallingConvention::CurrentParamStackOffset() {
+   CHECK(IsCurrentParamOnStack());
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  const size_t extra = IsCriticalNative() ? 0u : 2u;  // env and jclass/receiver
++  size_t core = extra;
++  size_t fp = 0;
++  size_t offset = displacement_.Int32Value() - OutFrameSize();
++  for (size_t i = extra; i <= itr_args_; ++i) {
++    const char type = GetShorty()[1u + i - extra];
++    if ((type == 'F' || type == 'D') ? fp++ < kMaxFloatOrDoubleRegisterArguments
++                                    : core++ < kMaxIntLikeRegisterArguments) {
++      continue;
++    }
++    size_t width = DarwinArgSize(type);
++    offset = RoundUp(offset, width);
++    if (i != itr_args_) {
++      offset += width;
++    }
++  }
++#else
+   size_t args_on_stack = itr_args_
+                   - std::min(kMaxFloatOrDoubleRegisterArguments,
+                              static_cast<size_t>(itr_float_and_doubles_))
+                   - std::min(kMaxIntLikeRegisterArguments,
+                              static_cast<size_t>(itr_args_ - itr_float_and_doubles_));
+   size_t offset = displacement_.Int32Value() - OutFrameSize() + (args_on_stack * kFramePointerSize);
++#endif
+   CHECK_LT(offset, OutFrameSize());
+   return FrameOffset(offset);
+ }
+diff --git a/art/compiler/jni/quick/arm64/calling_convention_arm64.h b/art/compiler/jni/quick/arm64/calling_convention_arm64.h
+index 2a1a0b5..0b0ed01 100644
+--- a/art/compiler/jni/quick/arm64/calling_convention_arm64.h
++++ b/art/compiler/jni/quick/arm64/calling_convention_arm64.h
+@@ -69,6 +69,9 @@ class Arm64JniCallingConvention final : public JniCallingConvention {
+   bool IsCurrentParamInRegister() override;
+   bool IsCurrentParamOnStack() override;
+   ManagedRegister CurrentParamRegister() override;
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  size_t CurrentParamSize() const override;
++#endif
+   FrameOffset CurrentParamStackOffset() override;
+
+   // aarch64 calling convention leaves upper bits undefined.
+diff --git a/art/compiler/jni/quick/jni_compiler.cc b/art/compiler/jni/quick/jni_compiler.cc
+index 8015727..582cdd9 100644
+--- a/art/compiler/jni/quick/jni_compiler.cc
++++ b/art/compiler/jni/quick/jni_compiler.cc
+@@ -99,7 +99,13 @@ static JniCompiledMethod ArtJniCompileMethodInternal(const CompilerOptions& comp
+
+   // The fast-path for decoding a reference skips CheckJNI checks, so we do not inline the
+   // decoding in debug build or for debuggable apps (both cases enable CheckJNI by default).
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  // Local and transition handles carry compressed references. The runtime
++  // decoder handles all kinds and returns a full pointer to the quick ABI.
++  bool inline_decode_reference = false;
++#else
+   bool inline_decode_reference = !kIsDebugBuild && !is_debuggable;
++#endif
+
+   // When  walking the stack the top frame doesn't have a pc associated with it.
+   // We tag the SP for JITed code to identify if we are executing JIT or AOT code.
+diff --git a/art/compiler/optimizing/code_generator_arm64.cc b/art/compiler/optimizing/code_generator_arm64.cc
+index 1692c4c..ae25f26 100644
+--- a/art/compiler/optimizing/code_generator_arm64.cc
++++ b/art/compiler/optimizing/code_generator_arm64.cc
+@@ -24,6 +24,7 @@
+ #include "arch/arm64/jni_frame_arm64.h"
+ #include "art_method-inl.h"
+ #include "base/bit_utils.h"
++#include "base/heap_reference.h"
+ #include "base/bit_utils_iterator.h"
+ #include "base/offsets.h"
+ #include "class_root-inl.h"
+@@ -96,6 +97,112 @@ using helpers::VIXLRegCodeFromART;
+ using helpers::WRegisterFrom;
+ using helpers::XRegisterFrom;
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++// A reference is a 32-bit heap offset everywhere a stack map can see it.
++// Materialize a native pointer only in a scratch register at a memory access,
++// or in an ABI argument/result at a transition. Never carry one over a poll.
++namespace darwin_heap {
++void DecodeNonNull(MacroAssembler* masm, Register dst, Register ref) {
++  DCHECK(!dst.Aliases(ref));
++  // Vregs and reference slots share the runtime's EncodeHeapReference
++  // representation. Stores copy those bits without a second conversion.
++  masm->Mov(dst.X(), HeapReferenceBase());
++  masm->Add(dst.X(), dst.X(), Operand(ref.W(), UXTW));
++}
++
++static void DecodeNullableInPlace(MacroAssembler* masm, Register reg) {
++  UseScratchRegisterScope temps(masm);
++  temps.Exclude(reg);
++  Register address = temps.AcquireX();
++  DecodeNonNull(masm, address, reg);
++  masm->Cmp(reg.W(), 0);
++  masm->Csel(reg.X(), xzr, address, eq);
++}
++
++void EncodeNonNull(MacroAssembler* masm, Register reg) {
++  UseScratchRegisterScope temps(masm);
++  temps.Exclude(reg);
++  Register base = temps.AcquireX();
++  masm->Mov(base, HeapReferenceBase());
++  masm->Sub(reg.X(), reg.X(), base);
++}
++
++static void EncodeResult(MacroAssembler* masm, HInstruction* call) {
++  // A quick reference result is a full pointer, including results from
++  // interpreter and generic JNI bridges. The caller consumes an offset.
++  if (call->GetType() == DataType::Type::kReference) {
++    masm->Cmp(x0, 0);
++    EncodeNonNull(masm, x0);
++    masm->Csel(w0, wzr, w0, eq);
++  }
++}
++
++static void LoadReceiverClass(MacroAssembler* masm, Register dst, Register receiver) {
++  // Keep the original receiver in its Java argument register for the
++  // target. Both the receiver and its class field are compressed.
++  UseScratchRegisterScope temps(masm);
++  Register address = temps.AcquireX();
++  DecodeNonNull(masm, address, receiver);
++  masm->Ldr(dst.W(), MemOperand(address, mirror::Object::ClassOffset().Int32Value()));
++  // The inline cache consumes this encoded class reference.
++}
++
++static MemOperand Field(MacroAssembler* masm, UseScratchRegisterScope& temps,
++                        Register object, uint32_t offset) {
++  Register address = temps.AcquireX();
++  DecodeNonNull(masm, address, object);
++  return MemOperand(address, offset);
++}
++
++static MemOperand Element(MacroAssembler* masm, UseScratchRegisterScope& temps,
++                          Register array, Location index, DataType::Type type,
++                          bool has_data_offset) {
++  Register address = temps.AcquireX();
++  DecodeNonNull(masm, address, array);
++  // HIntermediateAddress already added DataOffset to the encoded base.
++  int64_t offset = has_data_offset
++      ? 0 : mirror::Array::DataOffset(DataType::Size(type)).Int32Value();
++  unsigned shift = DataType::SizeShift(type);
++  if (index.IsConstant()) {
++    return MemOperand(address, offset + Int64FromLocation(index) * (1LL << shift));
++  }
++  if (offset != 0) {
++    masm->Add(address, address, offset);
++  }
++  return MemOperand(address, WRegisterFrom(index), UXTW, shift);
++}
++
++static void TypeCheckLocations(ArenaAllocator* allocator, HInstruction* check) {
++  auto* locations = LocationSummary::Create(
++      allocator, check, LocationSummary::kCallOnMainOnly);
++  locations->SetInAt(0, LocationFrom(x0));
++  locations->SetInAt(1, LocationFrom(x1));
++  if (check->IsInstanceOf()) {
++    locations->SetOut(LocationFrom(x0));
++  }
++}
++
++static void TypeCheck(CodeGeneratorARM64* codegen, HInstruction* check) {
++  MacroAssembler* masm = codegen->GetVIXLAssembler();
++  vixl::aarch64::Label done;
++  // A null value passes check-cast and is false for instanceof.
++  masm->Cbz(w0, &done);
++  DecodeNullableInPlace(masm, x0);
++  DecodeNullableInPlace(masm, x1);
++  codegen->InvokeRuntime(check->IsInstanceOf() ? kQuickInstanceofNonTrivial
++                                              : kQuickCheckInstanceOf,
++                         check);
++  masm->Bind(&done);
++}
++
++static void CardIndex(MacroAssembler* masm, Register dst, Register object) {
++  // The card table bias is computed against the absolute heap window.
++  DecodeNonNull(masm, dst.X(), object);
++  masm->Lsr(dst.X(), dst.X(), gc::accounting::CardTable::kCardShift);
++}
++}  // namespace darwin_heap
++#endif
++
+ // TODO(mythria): Expand SystemRegister in vixl to include this value.
+ uint16_t SYS_CNTVCT_EL0 = SystemRegisterEncoder<1, 3, 14, 0, 2>::value;
+
+@@ -418,6 +525,9 @@ class LoadMethodTypeSlowPathARM64 : public SlowPathCodeARM64 {
+     CheckEntrypointTypes<kQuickResolveMethodType, void*, uint32_t>();
+
+     DataType::Type type = instruction_->GetType();
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++    darwin_heap::EncodeNonNull(arm64_codegen->GetVIXLAssembler(), ip1);
++#endif
+     arm64_codegen->MoveLocation(out, LocationFrom(ip1), type);
+
+     __ B(GetExitLabel());
+@@ -469,6 +579,9 @@ class LoadClassSlowPathARM64 : public SlowPathCodeARM64 {
+       DCHECK(must_do_clinit);
+       Location source = instruction_->IsLoadClass() ? out : locations->InAt(0);
+       arm64_codegen->MoveLocation(LocationFrom(ip1), source, cls_->GetType());
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++      darwin_heap::DecodeNullableInPlace(arm64_codegen->GetVIXLAssembler(), ip1);
++#endif
+     }
+     if (must_do_clinit) {
+       arm64_codegen->InvokeRuntime(kQuickInitializeStaticStorage, instruction_, this);
+@@ -480,6 +593,9 @@ class LoadClassSlowPathARM64 : public SlowPathCodeARM64 {
+       DCHECK(out.IsCoreRegister());
+       DCHECK(!locations->GetLiveRegisters()->ContainsCoreRegister(out.reg()));
+       DataType::Type type = instruction_->GetType();
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++      darwin_heap::EncodeNonNull(arm64_codegen->GetVIXLAssembler(), ip1);
++#endif
+       arm64_codegen->MoveLocation(out, LocationFrom(ip1), type);
+     }
+     __ B(GetExitLabel());
+@@ -514,6 +630,9 @@ class LoadStringSlowPathARM64 : public SlowPathCodeARM64 {
+     arm64_codegen->InvokeRuntime(kQuickResolveString, instruction_, this);
+     CheckEntrypointTypes<kQuickResolveString, void*, uint32_t>();
+     DataType::Type type = instruction_->GetType();
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++    darwin_heap::EncodeNonNull(arm64_codegen->GetVIXLAssembler(), ip1);
++#endif
+     arm64_codegen->MoveLocation(locations->Out(), LocationFrom(ip1), type);
+
+     __ B(GetExitLabel());
+@@ -743,6 +862,10 @@ class ArraySetSlowPathARM64 : public SlowPathCodeARM64 {
+     codegen->GetMoveResolver()->EmitNativeCode(&parallel_move);
+
+     CodeGeneratorARM64* arm64_codegen = down_cast<CodeGeneratorARM64*>(codegen);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++    darwin_heap::DecodeNullableInPlace(arm64_codegen->GetVIXLAssembler(), x0);
++    darwin_heap::DecodeNullableInPlace(arm64_codegen->GetVIXLAssembler(), x2);
++#endif
+     arm64_codegen->InvokeRuntime(kQuickAputObject, instruction_, this);
+     CheckEntrypointTypes<kQuickAputObject, void, mirror::Array*, int32_t, mirror::Object*>();
+     RestoreLiveRegisters(codegen, locations);
+@@ -1897,7 +2020,11 @@ void CodeGeneratorARM64::MarkGCCard(Register object) {
+   // Load the address of the card table into `card`.
+   __ Ldr(card, MemOperand(tr, Thread::CardTableOffset<kArm64PointerSize>().Int32Value()));
+   // Calculate the offset (in the card table) of the card corresponding to `object`.
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::CardIndex(GetVIXLAssembler(), temp.X(), object);
++#else
+   __ Lsr(temp, object, gc::accounting::CardTable::kCardShift);
++#endif
+   // Write the `art::gc::accounting::CardTable::kCardDirty` value into the
+   // `object`'s card.
+   //
+@@ -1922,7 +2049,11 @@ void CodeGeneratorARM64::CheckGCCardIsValid(Register object) {
+   // Load the address of the card table into `card`.
+   __ Ldr(card, MemOperand(tr, Thread::CardTableOffset<kArm64PointerSize>().Int32Value()));
+   // Calculate the offset (in the card table) of the card corresponding to `object`.
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::CardIndex(GetVIXLAssembler(), temp.X(), object);
++#else
+   __ Lsr(temp, object, gc::accounting::CardTable::kCardShift);
++#endif
+   // assert (!clean || !self->is_gc_marking)
+   __ Ldrb(temp, MemOperand(card, temp.X()));
+   static_assert(gc::accounting::CardTable::kCardClean == 0);
+@@ -2232,7 +2363,15 @@ void CodeGeneratorARM64::LoadAcquire(HInstruction* instruction,
+                                      bool needs_null_check) {
+   MacroAssembler* masm = GetVIXLAssembler();
+   UseScratchRegisterScope temps(masm);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  // darwin_heap::Field owns the decoded base in an outer scratch scope.
++  // Add the offset in place so FP transfers still have a scratch GPR.
++  bool use_field_base = instruction != nullptr &&
++      (instruction->IsInstanceFieldGet() || instruction->IsStaticFieldGet());
++  Register temp_base = use_field_base ? src.GetBaseRegister() : temps.AcquireX();
++#else
+   Register temp_base = temps.AcquireX();
++#endif
+
+   DCHECK(!src.IsPreIndex());
+   DCHECK(!src.IsPostIndex());
+@@ -2348,7 +2487,15 @@ void CodeGeneratorARM64::StoreRelease(HInstruction* instruction,
+                                       bool needs_null_check) {
+   MacroAssembler* masm = GetVIXLAssembler();
+   UseScratchRegisterScope temps(GetVIXLAssembler());
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  // darwin_heap::Field owns the decoded base in an outer scratch scope.
++  // Add the offset in place so FP transfers still have a scratch GPR.
++  bool use_field_base = instruction != nullptr &&
++      (instruction->IsInstanceFieldSet() || instruction->IsStaticFieldSet());
++  Register temp_base = use_field_base ? dst.GetBaseRegister() : temps.AcquireX();
++#else
+   Register temp_base = temps.AcquireX();
++#endif
+
+   DCHECK(!dst.IsPreIndex());
+   DCHECK(!dst.IsPostIndex());
+@@ -2466,7 +2613,11 @@ void InstructionCodeGeneratorARM64::GenerateClassInitializationCheck(SlowPathCod
+   // size, load only the high byte of the field and compare with 0xf0.
+   // Note: The same code size could be achieved with LDR+MNV(asr #24)+CBNZ but benchmarks
+   // show that this pattern is slower (tested on little cores).
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  __ Ldrb(temp, darwin_heap::Field(GetVIXLAssembler(), temps, class_reg, kClassStatusByteOffset));
++#else
+   __ Ldrb(temp, HeapOperand(class_reg, kClassStatusByteOffset));
++#endif
+   __ Cmp(temp, kShiftedVisiblyInitializedValue);
+
+   if (slow_path != nullptr) {
+@@ -2652,8 +2803,14 @@ void InstructionCodeGeneratorARM64::HandleFieldGet(HInstruction* instruction,
+   uint32_t offset = field_info.GetFieldOffset().Uint32Value();
+   DCHECK_EQ(DataType::Size(field_info.GetFieldType()), DataType::Size(instruction->GetType()));
+   DataType::Type load_type = instruction->GetType();
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  UseScratchRegisterScope temps(GetVIXLAssembler());
++  MemOperand field = darwin_heap::Field(
++      GetVIXLAssembler(), temps, InputRegisterAt(instruction, receiver_input), offset);
++#else
+   MemOperand field =
+       HeapOperand(InputRegisterAt(instruction, receiver_input), field_info.GetFieldOffset());
++#endif
+
+   if (load_type == DataType::Type::kReference && codegen_->EmitBakerReadBarrier()) {
+     // Object FieldGet with Baker's read barrier case.
+@@ -2734,13 +2891,18 @@ void InstructionCodeGeneratorARM64::HandleFieldSet(HInstruction* instruction,
+       source = temp;
+     }
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++    MemOperand field = darwin_heap::Field(GetVIXLAssembler(), temps, obj, offset.Uint32Value());
++#else
++    MemOperand field = HeapOperand(obj, offset);
++#endif
+     if (field_info.IsVolatile()) {
+       codegen_->StoreRelease(
+-          instruction, field_type, source, HeapOperand(obj, offset), /* needs_null_check= */ true);
++          instruction, field_type, source, field, /* needs_null_check= */ true);
+     } else {
+       // Ensure that between store and MaybeRecordImplicitNullCheck there are no pools emitted.
+       EmissionCheckScope guard(GetVIXLAssembler(), kMaxMacroInstructionSizeInBytes);
+-      codegen_->Store(field_type, source, HeapOperand(obj, offset));
++      codegen_->Store(field_type, source, field);
+       codegen_->MaybeRecordImplicitNullCheck(instruction);
+     }
+   }
+@@ -3150,6 +3312,46 @@ void InstructionCodeGeneratorARM64::VisitArrayGet(HArrayGet* instruction) {
+   MacroAssembler* masm = GetVIXLAssembler();
+   UseScratchRegisterScope temps(masm);
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  // Scalar, unpoisoned loads. Object array slots already hold encoded references.
++  DCHECK(!codegen_->EmitReadBarrier());
++  if (maybe_compressed_char_at) {
++    Register data = temps.AcquireX();
++    darwin_heap::DecodeNonNull(masm, data, obj);
++    const bool adjusted = instruction->GetArray()->IsIntermediateAddress();
++    vixl::aarch64::Label utf16, done;
++    {
++      UseScratchRegisterScope flag_scope(masm);
++      Register count = flag_scope.AcquireW();
++      int64_t count_offset = mirror::String::CountOffset().Int32Value();
++      __ Ldr(count, MemOperand(data, adjusted ? count_offset - offset : count_offset));
++      if (!adjusted) {
++        __ Add(data, data, offset);
++      }
++      __ Tbnz(count, 0, &utf16);
++    }
++    Register dst = OutputRegister(instruction);
++    if (index.IsConstant()) {
++      __ Ldrb(dst, MemOperand(data, Int64FromLocation(index)));
++    } else {
++      __ Ldrb(dst, MemOperand(data, WRegisterFrom(index), UXTW, 0));
++    }
++    __ B(&done);
++    __ Bind(&utf16);
++    if (index.IsConstant()) {
++      __ Ldrh(dst, MemOperand(data, 2 * Int64FromLocation(index)));
++    } else {
++      __ Ldrh(dst, MemOperand(data, WRegisterFrom(index), UXTW, 1));
++    }
++    __ Bind(&done);
++    return;
++  }
++  codegen_->Load(type, OutputCPURegister(instruction),
++                 darwin_heap::Element(masm, temps, obj, index, type,
++                                     instruction->GetArray()->IsIntermediateAddress()));
++  return;
++#endif
++
+   // The non-Baker read barrier instrumentation of object ArrayGet instructions
+   // does not support the HIntermediateAddress instruction.
+   DCHECK(!((type == DataType::Type::kReference) &&
+@@ -3279,9 +3481,16 @@ void InstructionCodeGeneratorARM64::VisitArrayLength(HArrayLength* instruction)
+   uint32_t offset = CodeGenerator::GetArrayLengthOffset(instruction);
+   vixl::aarch64::Register out = OutputRegister(instruction);
+   {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++    UseScratchRegisterScope temps(GetVIXLAssembler());
++    MemOperand length = darwin_heap::Field(
++        GetVIXLAssembler(), temps, InputRegisterAt(instruction, 0), offset);
++#else
++    MemOperand length = HeapOperand(InputRegisterAt(instruction, 0), offset);
++#endif
+     // Ensure that between load and MaybeRecordImplicitNullCheck there are no pools emitted.
+     EmissionCheckScope guard(GetVIXLAssembler(), kMaxMacroInstructionSizeInBytes);
+-    __ Ldr(out, HeapOperand(InputRegisterAt(instruction, 0), offset));
++    __ Ldr(out, length);
+     codegen_->MaybeRecordImplicitNullCheck(instruction);
+   }
+   // Mask out compression flag from String's array length.
+@@ -3326,6 +3535,28 @@ void InstructionCodeGeneratorARM64::VisitArraySet(HArraySet* instruction) {
+   MemOperand destination = HeapOperand(array);
+   MacroAssembler* masm = GetVIXLAssembler();
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  if (needs_type_check) {
++    // Covariant stores require the actual component class, even when the
++    // verifier only knows Object[]. Use ART's checked entry with a stack map.
++    auto* slow = new (codegen_->GetScopedAllocator()) ArraySetSlowPathARM64(instruction);
++    codegen_->AddSlowPath(slow);
++    __ B(slow->GetEntryLabel());
++    __ Bind(slow->GetExitLabel());
++    return;
++  }
++  {
++    UseScratchRegisterScope temps(masm);
++    codegen_->Store(value_type, source,
++                    darwin_heap::Element(masm, temps, array, index, value_type,
++                                        instruction->GetArray()->IsIntermediateAddress()));
++  }
++  if (needs_write_barrier) {
++    codegen_->MarkGCCard(array);
++  }
++  return;
++#endif
++
+   if (!needs_write_barrier) {
+     if (codegen_->ShouldCheckGCCard(value_type, instruction->GetValue(), write_barrier_kind)) {
+       codegen_->CheckGCCardIsValid(array);
+@@ -4553,6 +4784,10 @@ static size_t NumberOfCheckCastTemps(bool emit_read_barrier, TypeCheckKind type_
+ }
+
+ void LocationsBuilderARM64::VisitInstanceOf(HInstanceOf* instruction) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::TypeCheckLocations(allocator_, instruction);
++  return;
++#endif
+   LocationSummary::CallKind call_kind = LocationSummary::kNoCall;
+   TypeCheckKind type_check_kind = instruction->GetTypeCheckKind();
+   bool baker_read_barrier_slow_path = false;
+@@ -4597,6 +4832,10 @@ void LocationsBuilderARM64::VisitInstanceOf(HInstanceOf* instruction) {
+ }
+
+ void InstructionCodeGeneratorARM64::VisitInstanceOf(HInstanceOf* instruction) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::TypeCheck(codegen_, instruction);
++  return;
++#endif
+   TypeCheckKind type_check_kind = instruction->GetTypeCheckKind();
+   LocationSummary* locations = instruction->GetLocations();
+   Location obj_loc = locations->InAt(0);
+@@ -4867,6 +5106,10 @@ void InstructionCodeGeneratorARM64::VisitInstanceOf(HInstanceOf* instruction) {
+ }
+
+ void LocationsBuilderARM64::VisitCheckCast(HCheckCast* instruction) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::TypeCheckLocations(allocator_, instruction);
++  return;
++#endif
+   TypeCheckKind type_check_kind = instruction->GetTypeCheckKind();
+   LocationSummary::CallKind call_kind = codegen_->GetCheckCastCallKind(instruction);
+   LocationSummary* locations = LocationSummary::Create(allocator_, instruction, call_kind);
+@@ -4916,6 +5159,10 @@ void LocationsBuilderARM64::VisitCheckCast(HCheckCast* instruction) {
+ }
+
+ void InstructionCodeGeneratorARM64::VisitCheckCast(HCheckCast* instruction) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::TypeCheck(codegen_, instruction);
++  return;
++#endif
+   TypeCheckKind type_check_kind = instruction->GetTypeCheckKind();
+   LocationSummary* locations = instruction->GetLocations();
+   Location obj_loc = locations->InAt(0);
+@@ -5165,6 +5412,9 @@ void LocationsBuilderARM64::VisitInvokeUnresolved(HInvokeUnresolved* invoke) {
+
+ void InstructionCodeGeneratorARM64::VisitInvokeUnresolved(HInvokeUnresolved* invoke) {
+   codegen_->GenerateInvokeUnresolvedRuntimeCall(invoke);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeResult(GetVIXLAssembler(), invoke);
++#endif
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+
+@@ -5255,6 +5505,13 @@ void InstructionCodeGeneratorARM64::VisitInvokeInterface(HInvokeInterface* invok
+   LocationSummary* locations = invoke->GetLocations();
+   Register temp = XRegisterFrom(locations->GetTemp(0));
+   Location receiver = locations->InAt(0);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  if (receiver.IsStackSlot()) {
++    __ Ldr(temp.W(), StackOperandFrom(receiver));
++  }
++  darwin_heap::LoadReceiverClass(
++      GetVIXLAssembler(), temp, receiver.IsStackSlot() ? temp.W() : WRegisterFrom(receiver));
++#else
+   Offset class_offset = mirror::Object::ClassOffset();
+
+   // Ensure that between load and MaybeRecordImplicitNullCheck there are no pools emitted.
+@@ -5273,6 +5530,7 @@ void InstructionCodeGeneratorARM64::VisitInvokeInterface(HInvokeInterface* invok
+     codegen_->MaybeRecordImplicitNullCheck(invoke);
+   }
+
++#endif
+   // Instead of simply (possibly) unpoisoning `temp` here, we should
+   // emit a read barrier for the previous class reference load.
+   // However this is not required in practice, as this is an
+@@ -5285,6 +5543,10 @@ void InstructionCodeGeneratorARM64::VisitInvokeInterface(HInvokeInterface* invok
+   // If we're compiling baseline, update the inline cache.
+   codegen_->MaybeGenerateInlineCacheCheck(invoke, temp);
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::DecodeNullableInPlace(GetVIXLAssembler(), temp);
++#endif
++
+   // The register x15 is used as the hidden argument for `art_quick_imt_conflict_trampoline`,
+   // so make sure VIXL is not using it as a scratch register.
+   DCHECK(!UseScratchRegisterScope(GetVIXLAssembler()).IsAvailable(x15));
+@@ -5303,6 +5565,9 @@ void InstructionCodeGeneratorARM64::VisitInvokeInterface(HInvokeInterface* invok
+     codegen_->GenerateInvokeInterfaceCall(invoke, /*branch_with_link=*/ true);
+   }
+   DCHECK(!codegen_->IsLeafMethod());
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeResult(GetVIXLAssembler(), invoke);
++#endif
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+
+@@ -5346,6 +5611,15 @@ static bool TryGenerateIntrinsicCode(HInvoke* invoke, CodeGeneratorARM64* codege
+ HInvokeStaticOrDirect::DispatchInfo CodeGeneratorARM64::GetSupportedInvokeStaticOrDirectDispatch(
+     const HInvokeStaticOrDirect::DispatchInfo& desired_dispatch_info,
+     [[maybe_unused]] ArtMethod* method) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  // Darwin packs spilled native arguments by natural width. Use the
++  // platform JNI bridge rather than an AAPCS64 critical-native call.
++  if (desired_dispatch_info.code_ptr_location == CodePtrLocation::kCallCriticalNative) {
++    auto info = desired_dispatch_info;
++    info.code_ptr_location = CodePtrLocation::kCallArtMethod;
++    return info;
++  }
++#endif
+   // On ARM64 we support all dispatch types.
+   return desired_dispatch_info;
+ }
+@@ -5544,6 +5818,10 @@ void CodeGeneratorARM64::GenerateVirtualCall(
+   Register temp = XRegisterFrom(temp_in);
+   size_t method_offset = mirror::Class::EmbeddedVTableEntryOffset(
+       invoke->GetVTableIndex(), kArm64PointerSize).SizeValue();
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  Offset entry_point = ArtMethod::EntryPointFromQuickCompiledCodeOffset(kArm64PointerSize);
++  darwin_heap::LoadReceiverClass(GetVIXLAssembler(), temp, receiver);
++#else
+   Offset class_offset = mirror::Object::ClassOffset();
+   Offset entry_point = ArtMethod::EntryPointFromQuickCompiledCodeOffset(kArm64PointerSize);
+
+@@ -5556,6 +5834,7 @@ void CodeGeneratorARM64::GenerateVirtualCall(
+     __ Ldr(temp.W(), HeapOperandFrom(LocationFrom(receiver), class_offset));
+     MaybeRecordImplicitNullCheck(invoke);
+   }
++#endif
+   // Instead of simply (possibly) unpoisoning `temp` here, we should
+   // emit a read barrier for the previous class reference load.
+   // However this is not required in practice, as this is an
+@@ -5568,6 +5847,10 @@ void CodeGeneratorARM64::GenerateVirtualCall(
+   // If we're compiling baseline, update the inline cache.
+   MaybeGenerateInlineCacheCheck(invoke, temp);
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::DecodeNullableInPlace(GetVIXLAssembler(), temp);
++#endif
++
+   // temp = temp->GetMethodAt(method_offset);
+   __ Ldr(temp, MemOperand(temp, method_offset));
+   // lr = temp->GetEntryPoint();
+@@ -5614,6 +5897,9 @@ void InstructionCodeGeneratorARM64::VisitInvokePolymorphic(HInvokePolymorphic* i
+     return;
+   }
+   codegen_->GenerateInvokePolymorphicCall(invoke);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeResult(GetVIXLAssembler(), invoke);
++#endif
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+
+@@ -5623,6 +5909,9 @@ void LocationsBuilderARM64::VisitInvokeCustom(HInvokeCustom* invoke) {
+
+ void InstructionCodeGeneratorARM64::VisitInvokeCustom(HInvokeCustom* invoke) {
+   codegen_->GenerateInvokeCustomCall(invoke);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeResult(GetVIXLAssembler(), invoke);
++#endif
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+
+@@ -6100,6 +6389,9 @@ void InstructionCodeGeneratorARM64::VisitInvokeStaticOrDirect(HInvokeStaticOrDir
+         invoke, locations->HasTemps() ? locations->GetTemp(0) : Location::NoLocation());
+   }
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeResult(GetVIXLAssembler(), invoke);
++#endif
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+
+@@ -6112,6 +6404,9 @@ void InstructionCodeGeneratorARM64::VisitInvokeVirtual(HInvokeVirtual* invoke) {
+   codegen_->GenerateVirtualCall(invoke, invoke->GetLocations()->GetTemp(0));
+   DCHECK(!codegen_->IsLeafMethod());
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeResult(GetVIXLAssembler(), invoke);
++#endif
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+
+@@ -6185,6 +6480,9 @@ void InstructionCodeGeneratorARM64::VisitLoadClass(HLoadClass* cls) NO_THREAD_SA
+   HLoadClass::LoadKind load_kind = cls->GetLoadKind();
+   if (load_kind == HLoadClass::LoadKind::kRuntimeCall) {
+     codegen_->GenerateLoadClassRuntimeCall(cls, LocationFrom(ip1));
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++    darwin_heap::EncodeNonNull(GetVIXLAssembler(), ip1);
++#endif
+     __ Mov(OutputRegister(cls), ip1.W());
+     codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+     return;
+@@ -6276,9 +6574,15 @@ void InstructionCodeGeneratorARM64::VisitLoadClass(HLoadClass* cls) NO_THREAD_SA
+       break;
+     }
+     case HLoadClass::LoadKind::kJitTableAddress: {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++      __ Ldr(out.X(), codegen_->DeduplicateJitClassLiteral(cls->GetDexFile(),
++                                                       cls->GetTypeIndex(),
++                                                       cls->GetClass()));
++#else
+       __ Ldr(out, codegen_->DeduplicateJitClassLiteral(cls->GetDexFile(),
+                                                        cls->GetTypeIndex(),
+                                                        cls->GetClass()));
++#endif
+       codegen_->GenerateGcRootFieldLoad(cls,
+                                         out_loc,
+                                         out.X(),
+@@ -6329,6 +6633,9 @@ void LocationsBuilderARM64::VisitLoadMethodHandle(HLoadMethodHandle* load) {
+
+ void InstructionCodeGeneratorARM64::VisitLoadMethodHandle(HLoadMethodHandle* load) {
+   codegen_->GenerateLoadMethodHandleRuntimeCall(load, LocationFrom(ip1));
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeNonNull(GetVIXLAssembler(), ip1);
++#endif
+   __ Mov(RegisterFrom(load->GetLocations()->Out(), DataType::Type::kReference), ip1.W());
+ }
+
+@@ -6382,9 +6689,15 @@ void InstructionCodeGeneratorARM64::VisitLoadMethodType(HLoadMethodType* load) {
+       return;
+     }
+     case HLoadMethodType::LoadKind::kJitTableAddress: {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++      __ Ldr(out.X(), codegen_->DeduplicateJitMethodTypeLiteral(load->GetDexFile(),
++                                                            load->GetProtoIndex(),
++                                                            load->GetMethodType()));
++#else
+       __ Ldr(out, codegen_->DeduplicateJitMethodTypeLiteral(load->GetDexFile(),
+                                                             load->GetProtoIndex(),
+                                                             load->GetMethodType()));
++#endif
+       codegen_->GenerateGcRootFieldLoad(load,
+                                         out_loc,
+                                         out.X(),
+@@ -6396,6 +6709,9 @@ void InstructionCodeGeneratorARM64::VisitLoadMethodType(HLoadMethodType* load) {
+     default:
+       DCHECK_EQ(load->GetLoadKind(), HLoadMethodType::LoadKind::kRuntimeCall);
+       codegen_->GenerateLoadMethodTypeRuntimeCall(load, LocationFrom(ip1));
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++      darwin_heap::EncodeNonNull(GetVIXLAssembler(), ip1);
++#endif
+       __ Mov(out, ip1.W());
+       break;
+   }
+@@ -6411,7 +6727,13 @@ void LocationsBuilderARM64::VisitLoadException(HLoadException* load) {
+ }
+
+ void InstructionCodeGeneratorARM64::VisitLoadException(HLoadException* instruction) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  Register out = OutputRegister(instruction);
++  __ Ldr(out.X(), GetExceptionTlsAddress());
++  darwin_heap::EncodeNonNull(GetVIXLAssembler(), out);
++#else
+   __ Ldr(OutputRegister(instruction), GetExceptionTlsAddress());
++#endif
+ }
+
+ void LocationsBuilderARM64::VisitClearException(HClearException* clear) {
+@@ -6419,7 +6741,11 @@ void LocationsBuilderARM64::VisitClearException(HClearException* clear) {
+ }
+
+ void InstructionCodeGeneratorARM64::VisitClearException([[maybe_unused]] HClearException* clear) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  __ Str(xzr, GetExceptionTlsAddress());
++#else
+   __ Str(wzr, GetExceptionTlsAddress());
++#endif
+ }
+
+ HLoadString::LoadKind CodeGeneratorARM64::GetSupportedLoadStringKind(
+@@ -6534,9 +6860,15 @@ void InstructionCodeGeneratorARM64::VisitLoadString(HLoadString* load) NO_THREAD
+       return;
+     }
+     case HLoadString::LoadKind::kJitTableAddress: {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++      __ Ldr(out.X(), codegen_->DeduplicateJitStringLiteral(load->GetDexFile(),
++                                                        load->GetStringIndex(),
++                                                        load->GetString()));
++#else
+       __ Ldr(out, codegen_->DeduplicateJitStringLiteral(load->GetDexFile(),
+                                                         load->GetStringIndex(),
+                                                         load->GetString()));
++#endif
+       codegen_->GenerateGcRootFieldLoad(load,
+                                         out_loc,
+                                         out.X(),
+@@ -6555,6 +6887,9 @@ void InstructionCodeGeneratorARM64::VisitLoadString(HLoadString* load) NO_THREAD
+   __ Mov(ip1.W(), load->GetStringIndex().index_);
+   codegen_->InvokeRuntime(kQuickResolveString, load);
+   CheckEntrypointTypes<kQuickResolveString, void*, uint32_t>();
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeNonNull(GetVIXLAssembler(), ip1);
++#endif
+   __ Mov(out, ip1.W());
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+@@ -6576,6 +6911,9 @@ void LocationsBuilderARM64::VisitMonitorOperation(HMonitorOperation* instruction
+ }
+
+ void InstructionCodeGeneratorARM64::VisitMonitorOperation(HMonitorOperation* instruction) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::DecodeNullableInPlace(GetVIXLAssembler(), x0);
++#endif
+   codegen_->InvokeRuntime(instruction->IsEnter() ? kQuickLockObject : kQuickUnlockObject,
+                           instruction);
+   if (instruction->IsEnter()) {
+@@ -6674,7 +7012,13 @@ void LocationsBuilderARM64::VisitNewArray(HNewArray* instruction) {
+ void InstructionCodeGeneratorARM64::VisitNewArray(HNewArray* instruction) {
+   // Note: if heap poisoning is enabled, the entry point takes care of poisoning the reference.
+   QuickEntrypointEnum entrypoint = CodeGenerator::GetArrayAllocationEntrypoint(instruction);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::DecodeNullableInPlace(GetVIXLAssembler(), x0);
++#endif
+   codegen_->InvokeRuntime(entrypoint, instruction);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeResult(GetVIXLAssembler(), instruction);
++#endif
+   CheckEntrypointTypes<kQuickAllocArrayResolved, void*, mirror::Class*, int32_t>();
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+@@ -6688,7 +7032,13 @@ void LocationsBuilderARM64::VisitNewInstance(HNewInstance* instruction) {
+ }
+
+ void InstructionCodeGeneratorARM64::VisitNewInstance(HNewInstance* instruction) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::DecodeNullableInPlace(GetVIXLAssembler(), x0);
++#endif
+   codegen_->InvokeRuntime(instruction->GetEntrypoint(), instruction);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeResult(GetVIXLAssembler(), instruction);
++#endif
+   CheckEntrypointTypes<kQuickAllocObjectWithChecks, void*, mirror::Class*>();
+   codegen_->MaybeGenerateMarkingRegisterCheck(/* code= */ __LINE__);
+ }
+@@ -7012,6 +7362,12 @@ void LocationsBuilderARM64::VisitReturn(HReturn* instruction) {
+ }
+
+ void InstructionCodeGeneratorARM64::VisitReturn(HReturn* ret) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  // The invoke stub stores x0 directly in JValue, which holds a full pointer.
++  if (ret->InputAt(0)->GetType() == DataType::Type::kReference) {
++    darwin_heap::DecodeNullableInPlace(GetVIXLAssembler(), x0);
++  }
++#endif
+   if (GetGraph()->IsCompilingOsr()) {
+     // To simplify callers of an OSR method, we put the return value in both
+     // floating point and core register.
+@@ -7083,6 +7439,9 @@ void LocationsBuilderARM64::VisitStringBuilderAppend(HStringBuilderAppend* instr
+ void InstructionCodeGeneratorARM64::VisitStringBuilderAppend(HStringBuilderAppend* instruction) {
+   __ Mov(w0, instruction->GetFormat()->GetValue());
+   codegen_->InvokeRuntime(kQuickStringBuilderAppend, instruction);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeResult(GetVIXLAssembler(), instruction);
++#endif
+ }
+
+ void LocationsBuilderARM64::VisitUnresolvedInstanceFieldGet(
+@@ -7095,10 +7454,16 @@ void LocationsBuilderARM64::VisitUnresolvedInstanceFieldGet(
+ void InstructionCodeGeneratorARM64::VisitUnresolvedInstanceFieldGet(
+     HUnresolvedInstanceFieldGet* instruction) {
+   FieldAccessCallingConventionARM64 calling_convention;
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::DecodeNullableInPlace(GetVIXLAssembler(), x1);
++#endif
+   codegen_->GenerateUnresolvedFieldAccess(instruction,
+                                           instruction->GetFieldType(),
+                                           instruction->GetFieldIndex(),
+                                           calling_convention);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeResult(GetVIXLAssembler(), instruction);
++#endif
+ }
+
+ void LocationsBuilderARM64::VisitUnresolvedInstanceFieldSet(
+@@ -7111,6 +7476,12 @@ void LocationsBuilderARM64::VisitUnresolvedInstanceFieldSet(
+ void InstructionCodeGeneratorARM64::VisitUnresolvedInstanceFieldSet(
+     HUnresolvedInstanceFieldSet* instruction) {
+   FieldAccessCallingConventionARM64 calling_convention;
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::DecodeNullableInPlace(GetVIXLAssembler(), x1);
++  if (instruction->GetFieldType() == DataType::Type::kReference) {
++    darwin_heap::DecodeNullableInPlace(GetVIXLAssembler(), x2);
++  }
++#endif
+   codegen_->GenerateUnresolvedFieldAccess(instruction,
+                                           instruction->GetFieldType(),
+                                           instruction->GetFieldIndex(),
+@@ -7131,6 +7502,9 @@ void InstructionCodeGeneratorARM64::VisitUnresolvedStaticFieldGet(
+                                           instruction->GetFieldType(),
+                                           instruction->GetFieldIndex(),
+                                           calling_convention);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::EncodeResult(GetVIXLAssembler(), instruction);
++#endif
+ }
+
+ void LocationsBuilderARM64::VisitUnresolvedStaticFieldSet(
+@@ -7143,6 +7517,11 @@ void LocationsBuilderARM64::VisitUnresolvedStaticFieldSet(
+ void InstructionCodeGeneratorARM64::VisitUnresolvedStaticFieldSet(
+     HUnresolvedStaticFieldSet* instruction) {
+   FieldAccessCallingConventionARM64 calling_convention;
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  if (instruction->GetFieldType() == DataType::Type::kReference) {
++    darwin_heap::DecodeNullableInPlace(GetVIXLAssembler(), x1);
++  }
++#endif
+   codegen_->GenerateUnresolvedFieldAccess(instruction,
+                                           instruction->GetFieldType(),
+                                           instruction->GetFieldIndex(),
+@@ -7185,6 +7564,9 @@ void LocationsBuilderARM64::VisitThrow(HThrow* instruction) {
+ }
+
+ void InstructionCodeGeneratorARM64::VisitThrow(HThrow* instruction) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  darwin_heap::DecodeNullableInPlace(GetVIXLAssembler(), x0);
++#endif
+   codegen_->InvokeRuntime(kQuickDeliverException, instruction);
+   CheckEntrypointTypes<kQuickDeliverException, void, mirror::Object*>();
+ }
+@@ -7827,15 +8209,24 @@ void LocationsBuilderARM64::VisitClassTableGet(HClassTableGet* instruction) {
+
+ void InstructionCodeGeneratorARM64::VisitClassTableGet(HClassTableGet* instruction) {
+   LocationSummary* locations = instruction->GetLocations();
++  Register klass = XRegisterFrom(locations->InAt(0));
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  // Inlining may introduce an independent dispatch guard, even when
++  // the invoke itself is gone. Decode its class before loading the
++  // native vtable entry or IMT pointer. Keep the input live as an offset.
++  UseScratchRegisterScope temps(GetVIXLAssembler());
++  klass = temps.AcquireX();
++  darwin_heap::DecodeNonNull(GetVIXLAssembler(), klass, WRegisterFrom(locations->InAt(0)));
++#endif
+   if (instruction->GetTableKind() == HClassTableGet::TableKind::kVTable) {
+     uint32_t method_offset = mirror::Class::EmbeddedVTableEntryOffset(
+         instruction->GetIndex(), kArm64PointerSize).SizeValue();
+     __ Ldr(XRegisterFrom(locations->Out()),
+-           MemOperand(XRegisterFrom(locations->InAt(0)), method_offset));
++           MemOperand(klass, method_offset));
+   } else {
+     uint32_t method_offset = static_cast<uint32_t>(ImTable::OffsetOfElement(
+         instruction->GetIndex(), kArm64PointerSize));
+-    __ Ldr(XRegisterFrom(locations->Out()), MemOperand(XRegisterFrom(locations->InAt(0)),
++    __ Ldr(XRegisterFrom(locations->Out()), MemOperand(klass,
+         mirror::Class::ImtPtrOffset(kArm64PointerSize).Uint32Value()));
+     __ Ldr(XRegisterFrom(locations->Out()),
+            MemOperand(XRegisterFrom(locations->Out()), method_offset));
+@@ -7851,6 +8242,23 @@ MemOperand InstructionCodeGeneratorARM64::VecNEONAddress(
+   LocationSummary* locations = instruction->GetLocations();
+   Register base = InputRegisterAt(instruction, 0);
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  *scratch = temps_scope->AcquireX();
++  darwin_heap::DecodeNonNull(GetVIXLAssembler(), *scratch, base);
++  if (instruction->InputAt(1)->IsIntermediateAddressIndex()) {
++    return MemOperand(*scratch, InputRegisterAt(instruction, 1).X());
++  }
++  Location index = locations->InAt(1);
++  int64_t offset = is_string_char_at
++      ? mirror::String::ValueOffset().Int32Value()
++      : mirror::Array::DataOffset(size).Int32Value();
++  if (index.IsConstant()) {
++    offset += Int64FromLocation(index) * size;
++  } else {
++    __ Add(*scratch, *scratch, Operand(WRegisterFrom(index), UXTW, ComponentSizeShiftWidth(size)));
++  }
++  return MemOperand(*scratch, offset);
++#else
+   if (instruction->InputAt(1)->IsIntermediateAddressIndex()) {
+     DCHECK(!is_string_char_at);
+     return MemOperand(base.X(), InputRegisterAt(instruction, 1).X());
+@@ -7873,6 +8281,7 @@ MemOperand InstructionCodeGeneratorARM64::VecNEONAddress(
+     __ Add(*scratch, base, Operand(WRegisterFrom(index), LSL, shift));
+     return HeapOperand(*scratch, offset);
+   }
++#endif
+ }
+
+ SVEMemOperand InstructionCodeGeneratorARM64::VecSVEAddress(
+diff --git a/art/compiler/optimizing/code_generator_arm64.h b/art/compiler/optimizing/code_generator_arm64.h
+index a84084b..94d1d8b 100644
+--- a/art/compiler/optimizing/code_generator_arm64.h
++++ b/art/compiler/optimizing/code_generator_arm64.h
+@@ -50,6 +50,15 @@ namespace arm64 {
+
+ class CodeGeneratorARM64;
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++namespace darwin_heap {
++void DecodeNonNull(vixl::aarch64::MacroAssembler* masm,
++                   vixl::aarch64::Register dst,
++                   vixl::aarch64::Register ref);
++void EncodeNonNull(vixl::aarch64::MacroAssembler* masm, vixl::aarch64::Register reg);
++}  // namespace darwin_heap
++#endif
++
+ // Use a local definition to prevent copying mistakes.
+ static constexpr size_t kArm64WordSize = static_cast<size_t>(kArm64PointerSize);
+
+@@ -1135,19 +1144,19 @@ class CodeGeneratorARM64 : public CodeGenerator {
+   vixl::aarch64::Literal<uint32_t>* DeduplicateBootImageAddressLiteral(uint64_t address) {
+     return jit_patches_.DeduplicateBootImageAddressLiteral(address);
+   }
+-  vixl::aarch64::Literal<uint32_t>* DeduplicateJitStringLiteral(const DexFile& dex_file,
++  vixl::aarch64::Literal<JitRootAddress>* DeduplicateJitStringLiteral(const DexFile& dex_file,
+                                                                 dex::StringIndex string_index,
+                                                                 Handle<mirror::String> handle) {
+     return jit_patches_.DeduplicateJitStringLiteral(
+         dex_file, string_index, handle, GetCodeGenerationData());
+   }
+-  vixl::aarch64::Literal<uint32_t>* DeduplicateJitClassLiteral(const DexFile& dex_file,
++  vixl::aarch64::Literal<JitRootAddress>* DeduplicateJitClassLiteral(const DexFile& dex_file,
+                                                                dex::TypeIndex class_index,
+                                                                Handle<mirror::Class> handle) {
+     return jit_patches_.DeduplicateJitClassLiteral(
+         dex_file, class_index, handle, GetCodeGenerationData());
+   }
+-  vixl::aarch64::Literal<uint32_t>* DeduplicateJitMethodTypeLiteral(
++  vixl::aarch64::Literal<JitRootAddress>* DeduplicateJitMethodTypeLiteral(
+       const DexFile& dex_file,
+       dex::ProtoIndex proto_index,
+       Handle<mirror::MethodType> handle) {
+diff --git a/art/compiler/optimizing/code_generator_vector_arm64_neon.cc b/art/compiler/optimizing/code_generator_vector_arm64_neon.cc
+index ee97c90..d624569 100644
+--- a/art/compiler/optimizing/code_generator_vector_arm64_neon.cc
++++ b/art/compiler/optimizing/code_generator_vector_arm64_neon.cc
+@@ -1440,9 +1440,15 @@ void InstructionCodeGeneratorARM64Neon::VisitVecLoad(HVecLoad* instruction) {
+         // Test compression bit.
+         static_assert(static_cast<uint32_t>(mirror::StringCompressionFlag::kCompressed) == 0u,
+                       "Expecting 0=compressed, 1=uncompressed");
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++        Register length = temps.AcquireW();
++        darwin_heap::DecodeNonNull(GetVIXLAssembler(), length.X(), InputRegisterAt(instruction, 0));
++        __ Ldr(length, MemOperand(length.X(), mirror::String::CountOffset().Int32Value()));
++#else
+         uint32_t count_offset = mirror::String::CountOffset().Uint32Value();
+         Register length = temps.AcquireW();
+         __ Ldr(length, HeapOperand(InputRegisterAt(instruction, 0), count_offset));
++#endif
+         __ Tbnz(length.W(), 0, &uncompressed_load);
+         temps.Release(length);  // no longer needed
+         // Zero extend 8 compressed bytes into 8 chars.
+diff --git a/art/compiler/optimizing/intrinsics_arm64.cc b/art/compiler/optimizing/intrinsics_arm64.cc
+index 7a05c75..101af86 100644
+--- a/art/compiler/optimizing/intrinsics_arm64.cc
++++ b/art/compiler/optimizing/intrinsics_arm64.cc
+@@ -206,6 +206,21 @@ IntrinsicLocationsBuilderARM64::IntrinsicLocationsBuilderARM64(const CodeGenerat
+     : allocator_(codegen->GetGraph()->GetAllocator()), codegen_(codegen) {}
+
+ bool IntrinsicLocationsBuilderARM64::TryDispatch(HInvoke* invoke) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  // Scalar intrinsics need no conversion. Reference intrinsics must use
++  // the same representation as the caller or use the normal quick path.
++  if (invoke->GetIntrinsic() != Intrinsics::kStringEquals &&
++      invoke->GetIntrinsic() != Intrinsics::kThreadCurrentThread) {
++    if (invoke->GetType() == DataType::Type::kReference) {
++      return false;
++    }
++    for (size_t i = 0; i < invoke->GetNumberOfArguments(); ++i) {
++      if (invoke->InputAt(i)->GetType() == DataType::Type::kReference) {
++        return false;
++      }
++    }
++  }
++#endif
+   Dispatch(invoke);
+   LocationSummary* res = invoke->GetLocations();
+   if (res == nullptr) {
+@@ -767,9 +782,15 @@ void IntrinsicLocationsBuilderARM64::VisitThreadCurrentThread(HInvoke* invoke) {
+ }
+
+ void IntrinsicCodeGeneratorARM64::VisitThreadCurrentThread(HInvoke* invoke) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  Register out = XRegisterFrom(invoke->GetLocations()->Out());
++  GetVIXLAssembler()->Ldr(out, MemOperand(tr, Thread::CurrentPeerOffset<kArm64PointerSize>().Int32Value()));
++  darwin_heap::EncodeNonNull(GetVIXLAssembler(), out);
++#else
+   codegen_->Load(DataType::Type::kReference,
+                  WRegisterFrom(invoke->GetLocations()->Out()),
+                  MemOperand(tr, Thread::CurrentPeerOffset<kArm64PointerSize>().Int32Value()));
++#endif
+ }
+
+ #ifdef ART_USE_RESTRICTED_MODE
+@@ -2563,6 +2584,11 @@ void IntrinsicLocationsBuilderARM64::VisitStringEquals(HInvoke* invoke) {
+   // TODO: If the String.equals() is used only for an immediately following HIf, we can
+   // mark it as emitted-at-use-site and emit branches directly to the appropriate blocks.
+   // Then we shall need an extra temporary register instead of the output register.
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  // Keep both encoded inputs intact while comparing their contents.
++  locations->AddTemp(Location::RequiresCoreRegister());
++  locations->AddTemp(Location::RequiresCoreRegister());
++#endif
+   locations->SetOut(Location::RequiresCoreRegister(), Location::kOutputOverlap);
+ }
+
+@@ -2601,6 +2627,14 @@ void IntrinsicCodeGeneratorARM64::VisitStringEquals(HInvoke* invoke) {
+   __ Cmp(str, arg);
+   __ B(&return_true, eq);
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  Register left = XRegisterFrom(locations->GetTemp(locations->GetTempCount() - 2));
++  Register right = XRegisterFrom(locations->GetTemp(locations->GetTempCount() - 1));
++  darwin_heap::DecodeNonNull(masm, left, str);
++  darwin_heap::DecodeNonNull(masm, right, arg);
++  str = left;
++  arg = right;
++#endif
+   if (!optimizations.GetArgumentIsString()) {
+     // Instanceof check for the argument by comparing class fields.
+     // All string objects must have the same type since String cannot be subclassed.
+diff --git a/art/compiler/optimizing/jit_patches_arm64.cc b/art/compiler/optimizing/jit_patches_arm64.cc
+index 193e913..3c5cf68 100644
+--- a/art/compiler/optimizing/jit_patches_arm64.cc
++++ b/art/compiler/optimizing/jit_patches_arm64.cc
+@@ -42,13 +42,14 @@ vixl::aarch64::Literal<uint64_t>* JitPatchesARM64::DeduplicateUint64Literal(
+
+ static void PatchJitRootUse(uint8_t* code,
+                             const uint8_t* roots_data,
+-                            vixl::aarch64::Literal<uint32_t>* literal,
++                            vixl::aarch64::Literal<JitRootAddress>* literal,
+                             uint64_t index_in_table) {
+   uint32_t literal_offset = literal->GetOffset();
+   uintptr_t address =
+       reinterpret_cast<uintptr_t>(roots_data) + index_in_table * sizeof(GcRoot<mirror::Object>);
+   uint8_t* data = code + literal_offset;
+-  reinterpret_cast<uint32_t*>(data)[0] = dchecked_integral_cast<uint32_t>(address);
++  JitRootAddress target = dchecked_integral_cast<JitRootAddress>(address);
++  memcpy(data, &target, sizeof(target));
+ }
+
+ void JitPatchesARM64::EmitJitRootPatches(
+@@ -57,19 +58,19 @@ void JitPatchesARM64::EmitJitRootPatches(
+     const CodeGenerationData& code_generation_data) const {
+   for (const auto& entry : jit_string_patches_) {
+     const StringReference& string_reference = entry.first;
+-    vixl::aarch64::Literal<uint32_t>* table_entry_literal = entry.second;
++    vixl::aarch64::Literal<JitRootAddress>* table_entry_literal = entry.second;
+     uint64_t index_in_table = code_generation_data.GetJitStringRootIndex(string_reference);
+     PatchJitRootUse(code, roots_data, table_entry_literal, index_in_table);
+   }
+   for (const auto& entry : jit_class_patches_) {
+     const TypeReference& type_reference = entry.first;
+-    vixl::aarch64::Literal<uint32_t>* table_entry_literal = entry.second;
++    vixl::aarch64::Literal<JitRootAddress>* table_entry_literal = entry.second;
+     uint64_t index_in_table = code_generation_data.GetJitClassRootIndex(type_reference);
+     PatchJitRootUse(code, roots_data, table_entry_literal, index_in_table);
+   }
+   for (const auto& entry : jit_method_type_patches_) {
+     const ProtoReference& proto_reference = entry.first;
+-    vixl::aarch64::Literal<uint32_t>* table_entry_literal = entry.second;
++    vixl::aarch64::Literal<JitRootAddress>* table_entry_literal = entry.second;
+     uint64_t index_in_table = code_generation_data.GetJitMethodTypeRootIndex(proto_reference);
+     PatchJitRootUse(code, roots_data, table_entry_literal, index_in_table);
+   }
+@@ -80,7 +81,7 @@ vixl::aarch64::Literal<uint32_t>* JitPatchesARM64::DeduplicateBootImageAddressLi
+   return DeduplicateUint32Literal(dchecked_integral_cast<uint32_t>(address));
+ }
+
+-vixl::aarch64::Literal<uint32_t>* JitPatchesARM64::DeduplicateJitStringLiteral(
++vixl::aarch64::Literal<JitRootAddress>* JitPatchesARM64::DeduplicateJitStringLiteral(
+     const DexFile& dex_file,
+     dex::StringIndex string_index,
+     Handle<mirror::String> handle,
+@@ -89,11 +90,11 @@ vixl::aarch64::Literal<uint32_t>* JitPatchesARM64::DeduplicateJitStringLiteral(
+   return jit_string_patches_.GetOrCreate(
+       StringReference(&dex_file, string_index),
+       [this]() {
+-        return GetVIXLAssembler()->CreateLiteralDestroyedWithPool<uint32_t>(/* value= */ 0u);
++        return GetVIXLAssembler()->CreateLiteralDestroyedWithPool<JitRootAddress>(/* value= */ 0u);
+       });
+ }
+
+-vixl::aarch64::Literal<uint32_t>* JitPatchesARM64::DeduplicateJitClassLiteral(
++vixl::aarch64::Literal<JitRootAddress>* JitPatchesARM64::DeduplicateJitClassLiteral(
+     const DexFile& dex_file,
+     dex::TypeIndex type_index,
+     Handle<mirror::Class> handle,
+@@ -102,11 +103,11 @@ vixl::aarch64::Literal<uint32_t>* JitPatchesARM64::DeduplicateJitClassLiteral(
+   return jit_class_patches_.GetOrCreate(
+       TypeReference(&dex_file, type_index),
+       [this]() {
+-        return GetVIXLAssembler()->CreateLiteralDestroyedWithPool<uint32_t>(/* value= */ 0u);
++        return GetVIXLAssembler()->CreateLiteralDestroyedWithPool<JitRootAddress>(/* value= */ 0u);
+       });
+ }
+
+-vixl::aarch64::Literal<uint32_t>* JitPatchesARM64::DeduplicateJitMethodTypeLiteral(
++vixl::aarch64::Literal<JitRootAddress>* JitPatchesARM64::DeduplicateJitMethodTypeLiteral(
+     const DexFile& dex_file,
+     dex::ProtoIndex proto_index,
+     Handle<mirror::MethodType> handle,
+@@ -115,7 +116,7 @@ vixl::aarch64::Literal<uint32_t>* JitPatchesARM64::DeduplicateJitMethodTypeLiter
+   return jit_method_type_patches_.GetOrCreate(
+       ProtoReference(&dex_file, proto_index),
+       [this]() {
+-        return GetVIXLAssembler()->CreateLiteralDestroyedWithPool<uint32_t>(/* value= */ 0u);
++        return GetVIXLAssembler()->CreateLiteralDestroyedWithPool<JitRootAddress>(/* value= */ 0u);
+       });
+ }
+
+diff --git a/art/compiler/optimizing/jit_patches_arm64.h b/art/compiler/optimizing/jit_patches_arm64.h
+index e130602..2ed50f3 100644
+--- a/art/compiler/optimizing/jit_patches_arm64.h
++++ b/art/compiler/optimizing/jit_patches_arm64.h
+@@ -47,6 +47,14 @@ namespace arm64 {
+  * Helper for emitting string or class literals into JIT generated code,
+  * which can be shared between different compilers.
+  */
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++// The JIT data mapping can lie above 4 GiB. Each slot still contains a
++// 32-bit GcRoot. Only the address of the slot requires a native literal.
++using JitRootAddress = uintptr_t;
++#else
++using JitRootAddress = uint32_t;
++#endif
++
+ class JitPatchesARM64 {
+  public:
+   JitPatchesARM64(Arm64Assembler* assembler, ArenaAllocator* allocator) :
+@@ -66,29 +74,29 @@ class JitPatchesARM64 {
+   using Uint64ToLiteralMap = ArenaSafeMap<uint64_t, vixl::aarch64::Literal<uint64_t>*>;
+   using Uint32ToLiteralMap = ArenaSafeMap<uint32_t, vixl::aarch64::Literal<uint32_t>*>;
+   using StringToLiteralMap = ArenaSafeMap<StringReference,
+-                                          vixl::aarch64::Literal<uint32_t>*,
++                                          vixl::aarch64::Literal<JitRootAddress>*,
+                                           StringReferenceValueComparator>;
+   using TypeToLiteralMap = ArenaSafeMap<TypeReference,
+-                                        vixl::aarch64::Literal<uint32_t>*,
++                                        vixl::aarch64::Literal<JitRootAddress>*,
+                                         TypeReferenceValueComparator>;
+   using ProtoToLiteralMap = ArenaSafeMap<ProtoReference,
+-                                         vixl::aarch64::Literal<uint32_t>*,
++                                         vixl::aarch64::Literal<JitRootAddress>*,
+                                          ProtoReferenceValueComparator>;
+
+   vixl::aarch64::Literal<uint32_t>* DeduplicateUint32Literal(uint32_t value);
+   vixl::aarch64::Literal<uint64_t>* DeduplicateUint64Literal(uint64_t value);
+   vixl::aarch64::Literal<uint32_t>* DeduplicateBootImageAddressLiteral(uint64_t address);
+-  vixl::aarch64::Literal<uint32_t>* DeduplicateJitStringLiteral(
++  vixl::aarch64::Literal<JitRootAddress>* DeduplicateJitStringLiteral(
+       const DexFile& dex_file,
+       dex::StringIndex string_index,
+       Handle<mirror::String> handle,
+       CodeGenerationData* code_generation_data);
+-  vixl::aarch64::Literal<uint32_t>* DeduplicateJitClassLiteral(
++  vixl::aarch64::Literal<JitRootAddress>* DeduplicateJitClassLiteral(
+       const DexFile& dex_file,
+       dex::TypeIndex type_index,
+       Handle<mirror::Class> handle,
+       CodeGenerationData* code_generation_data);
+-  vixl::aarch64::Literal<uint32_t>* DeduplicateJitMethodTypeLiteral(
++  vixl::aarch64::Literal<JitRootAddress>* DeduplicateJitMethodTypeLiteral(
+       const DexFile& dex_file,
+       dex::ProtoIndex proto_index,
+       Handle<mirror::MethodType> handle,
+diff --git a/art/compiler/optimizing/optimizing_compiler.cc b/art/compiler/optimizing/optimizing_compiler.cc
+index 6188f7b..3f102b3 100644
+--- a/art/compiler/optimizing/optimizing_compiler.cc
++++ b/art/compiler/optimizing/optimizing_compiler.cc
+@@ -15,6 +15,9 @@
+  */
+
+ #include "optimizing_compiler.h"
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++#include "arch/arm64/instruction_set_features_arm64.h"
++#endif
+
+ #include <fstream>
+ #include <memory>
+@@ -971,6 +974,54 @@ CodeGenerator* OptimizingCompiler::TryCompile(ArenaAllocator* allocator,
+     return nullptr;
+   }
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  // Check lowering after optimization and register allocation.
++  if (codegen->EmitReadBarrier() || kPoisonHeapReferences ||
++      (graph->HasSIMD() &&
++       codegen->GetCompilerOptions().GetInstructionSetFeatures()
++           ->AsArm64InstructionSetFeatures()->HasSVE()) ||
++      codegen->GetCompilerOptions().ShouldCompileWithClinitCheck(graph->GetArtMethod())) {
++    return nullptr;
++  }
++  // Unsupported lowering is deterministic. Do not requeue every hot
++  // method entry. Leave transient failures such as code-cache pressure alone.
++  auto reject = [method](HInstruction* unsupported) -> CodeGenerator* {
++    ScopedObjectAccess soa(Thread::Current());
++    if (method != nullptr && !method->IsIntrinsic() && !method->IsMiranda() &&
++        !method->IsPreCompiled()) {
++      method->SetDontCompile();
++      VLOG(jit) << "Darwin rejected " << unsupported->DebugName() << " in "
++                << method->PrettyMethod();
++    }
++    return nullptr;
++  };
++  for (HBasicBlock* block : graph->GetReversePostOrder()) {
++    for (HInstructionIterator it(block->GetInstructions()); !it.Done(); it.Advance()) {
++      HInstruction* inst = it.Current();
++      if (inst->IsInvokeStaticOrDirect() &&
++          inst->AsInvokeStaticOrDirect()->GetCodePtrLocation() ==
++              CodePtrLocation::kCallCriticalNative) {
++        return reject(inst);
++      }
++      LocationSummary* loc = inst->GetLocations();
++      if (loc != nullptr && loc->CanCall() && !inst->IsSuspendCheck() &&
++          !inst->IsNullCheck() && !inst->IsBoundsCheck() && !inst->IsArraySet() &&
++          !inst->IsLoadClass() && !inst->IsLoadString() && !inst->IsClinitCheck() &&
++          !inst->IsLoadMethodHandle() && !inst->IsLoadMethodType() && !inst->IsStringBuilderAppend() &&
++          !inst->IsInstanceOf() && !inst->IsCheckCast() && !inst->IsMonitorOperation() &&
++          !inst->IsDivZeroCheck() && !inst->IsRem() && !inst->IsThrow() && !inst->IsDeoptimize() &&
++          !inst->IsNewArray() && !inst->IsNewInstance() && !inst->IsInvoke() &&
++          !inst->IsUnresolvedInstanceFieldGet() && !inst->IsUnresolvedInstanceFieldSet() &&
++          !inst->IsUnresolvedStaticFieldGet() && !inst->IsUnresolvedStaticFieldSet()) {
++        return reject(inst);
++      }
++    }
++  }
++  if (graph->HasSIMD() && VLOG_IS_ON(jit) && method != nullptr) {
++    ScopedObjectAccess soa(Thread::Current());
++    VLOG(jit) << "Darwin NEON " << method->PrettyMethod();
++  }
++#endif
+   codegen->Compile();
+   pass_observer.DumpDisassembly();
+
+diff --git a/art/compiler/optimizing/sharpening.cc b/art/compiler/optimizing/sharpening.cc
+index 151e935..99b8c3a 100644
+--- a/art/compiler/optimizing/sharpening.cc
++++ b/art/compiler/optimizing/sharpening.cc
+@@ -337,6 +337,10 @@ HLoadClass::LoadKind HSharpening::ComputeLoadClassKind(
+
+ static inline bool CanUseTypeCheckBitstring(ObjPtr<mirror::Class> klass, CodeGenerator* codegen)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  // Preserve the class operand for the normal ART assignability check.
++  return false;
++#endif
+   DCHECK(!klass->IsProxyClass());
+   DCHECK(!klass->IsArrayClass());
+
+diff --git a/art/compiler/utils/arm64/jni_macro_assembler_arm64.cc b/art/compiler/utils/arm64/jni_macro_assembler_arm64.cc
+index 8d74383..37f1145 100644
+--- a/art/compiler/utils/arm64/jni_macro_assembler_arm64.cc
++++ b/art/compiler/utils/arm64/jni_macro_assembler_arm64.cc
+@@ -360,6 +360,27 @@ void Arm64JNIMacroAssembler::MoveArguments(ArrayRef<ArgumentLocation> dests,
+     const ArgumentLocation& src = srcs[i];
+     const ArgumentLocation& dest = dests[i];
+     const FrameOffset ref = refs[i];
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++    // A narrow argument occupies a full managed slot but may share a
++    // native word with other arguments. Never overwrite its neighbours.
++    if (!dest.IsRegister() && dest.GetSize() < sizeof(uint32_t)) {
++      DCHECK_EQ(src.GetSize(), sizeof(uint32_t));
++      UseScratchRegisterScope temps(asm_.GetVIXLAssembler());
++      Register value = src.IsRegister() ? reg_w(src.GetRegister().AsArm64().AsWRegister())
++                                        : temps.AcquireW();
++      if (!src.IsRegister()) {
++        ___ Ldr(value, MEM_OP(sp, src.GetFrameOffset().Int32Value()));
++      }
++      MemOperand slot = MEM_OP(sp, dest.GetFrameOffset().Int32Value());
++      if (dest.GetSize() == 1u) {
++        ___ Strb(value, slot);
++      } else {
++        DCHECK_EQ(dest.GetSize(), 2u);
++        ___ Strh(value, slot);
++      }
++      continue;
++    }
++#endif
+     if (ref != kInvalidReferenceOffset) {
+       DCHECK_EQ(src.GetSize(), kObjectReferenceSize);
+       DCHECK_EQ(dest.GetSize(), static_cast<size_t>(kArm64PointerSize));
+@@ -403,6 +424,7 @@ void Arm64JNIMacroAssembler::MoveArguments(ArrayRef<ArgumentLocation> dests,
+                 srcs[i + 1u].GetRegister().AsArm64().IsGPRegister() &&
+             refs[i + 1u] == kInvalidReferenceOffset &&
+             !dests[i + 1u].IsRegister() &&
++            dests[i + 1u].GetSize() == dest.GetSize() &&
+             dests[i + 1u].GetFrameOffset().SizeValue() ==
+                 dest.GetFrameOffset().SizeValue() + dest.GetSize() &&
+             IsAlignedParam(dest.GetFrameOffset().SizeValue(), dest.GetSize()) &&
+@@ -641,6 +663,14 @@ void Arm64JNIMacroAssembler::Call(ManagedRegister m_base, Offset offs) {
+ }
+
+ void Arm64JNIMacroAssembler::CallFromThread(ThreadOffset64 offset) {
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  if (offset.Int32Value() == QUICK_ENTRYPOINT_OFFSET(kArm64PointerSize, pJniLockObject).Int32Value() ||
++      offset.Int32Value() == QUICK_ENTRYPOINT_OFFSET(kArm64PointerSize, pJniUnlockObject).Int32Value()) {
++    // x15 carries a non-null class/receiver reloaded from a compressed slot.
++    ___ Mov(lr, HeapReferenceBase());
++    ___ Add(x15, lr, Operand(w15, UXTW));
++  }
++#endif
+   // Call *(TR + offset)
+   ___ Ldr(lr, MEM_OP(reg_x(TR), offset.Int32Value()));
+   ___ Blr(lr);
+diff --git a/art/runtime/arch/arm64/quick_entrypoints_arm64.S b/art/runtime/arch/arm64/quick_entrypoints_arm64.S
+index 8215fdb..b09dae9 100644
+--- a/art/runtime/arch/arm64/quick_entrypoints_arm64.S
++++ b/art/runtime/arch/arm64/quick_entrypoints_arm64.S
+@@ -1094,6 +1094,18 @@ TWO_ARG_RUNTIME_EXCEPTION_FROM_SIGNAL_SAVE_EVERYTHING \
+ #endif  // USE_READ_BARRIER
+
+ ENTRY art_quick_aput_obj
++#if defined(__APPLE__)
++    // The Darwin compiler passes decoded array and value pointers. The
++    // helper performs the checked compressed store without a safepoint.
++    SAVE_TWO_REGS_INCREASE_FRAME x0, x1, 32
++    SAVE_TWO_REGS x2, xLR, 16
++    CALL_SYMBOL artDarwinTryAputObject
++    CFI_REMEMBER_STATE
++    cbz w0, .Laput_obj_throw_array_store_exception
++    RESTORE_TWO_REGS x2, xLR, 16
++    RESTORE_TWO_REGS_DECREASE_FRAME x0, x1, 32
++    ret
++#else
+     cbz x2, .Laput_obj_null
+ #if defined(USE_READ_BARRIER) && !defined(USE_BAKER_READ_BARRIER)
+     READ_BARRIER_SLOW x3, w3, x0, MIRROR_OBJECT_CLASS_OFFSET
+@@ -1152,6 +1164,7 @@ ENTRY art_quick_aput_obj
+     strb w3, [x3, x0]
+     ret
+
++#endif
+ .Laput_obj_throw_array_store_exception:
+     CFI_RESTORE_STATE_AND_DEF_CFA sp, 32
+     RESTORE_TWO_REGS x2, xLR, 16
+@@ -1263,8 +1276,13 @@ ENTRY \name
+     mov   x0, xIP1                    // Pass the one argument from IP1.
+     mov   x1, xSELF                   // Pass thread.
+     CALL_SYMBOL \entrypoint           // (int32_t index, Thread* self)
++#if defined(__APPLE__)
++    cbz   x0, 1f
++    mov   xIP1, x0                    // Compiler encodes the native result.
++#else
+     cbz   w0, 1f                      // If result is null, deliver the OOME.
+     mov   wIP1, w0                    // Move the result to IP1.
++#endif
+     DEOPT_OR_RESTORE_SAVE_EVERYTHING_FRAME_AND_RETURN_IP1 temp = wIP0, is_ref = 1
+ 1:
+     DELIVER_PENDING_EXCEPTION_FRAME_READY
+@@ -1278,7 +1296,7 @@ END \name
+
+ .macro RETURN_OR_DEOPT_IF_RESULT_IS_NON_NULL_OR_DELIVER
+     CFI_REMEMBER_STATE
+-    cbz w0, 1f                       // result zero branch over
++    cbz x0, 1f                       // Test the complete allocation pointer.
+     DEOPT_OR_RETURN w1, /*is_ref=*/1 // check for deopt or return
+ 1:
+     CFI_RESTORE_STATE_AND_DEF_CFA sp, 0
+@@ -1473,10 +1491,12 @@ ART_QUICK_ALLOC_OBJECT_ROSALLOC art_quick_alloc_object_initialized_rosalloc, \
+ // Caller must execute a constructor fence after this.
+ .macro GENERATE_ALLOC_OBJECT_RESOLVED_TLAB name, entrypoint
+ ENTRY \name
++#if !defined(__APPLE__)
+     // Fast path region tlab allocation.
+     // x0: type, xSELF(x19): Thread::Current
+     // x1-x7: free.
+     ALLOC_OBJECT_TLAB_FAST_PATH_RESOLVED .Lslow_path\name
++#endif  // Darwin uses the allocator that encodes the class slot.
+ .Lslow_path\name:
+     SETUP_SAVE_REFS_ONLY_FRAME                 // Save callee saves in case of GC.
+     mov    x1, xSELF                           // Pass Thread::Current.
+@@ -1546,6 +1566,7 @@ GENERATE_ALLOC_OBJECT_RESOLVED_TLAB \
+ // Caller must execute a constructor fence after this.
+ .macro GENERATE_ALLOC_ARRAY_TLAB name, entrypoint, size_setup
+ ENTRY \name
++#if !defined(__APPLE__)
+     // Fast path array allocation for region tlab allocation.
+     // x0: mirror::Class* type
+     // x1: int32_t component_count
+@@ -1554,6 +1575,7 @@ ENTRY \name
+     \size_setup x3, w3, x1, w1, x4, w4, x5, w5, x6, w6
+     ALLOC_ARRAY_TLAB_FAST_PATH_RESOLVED_WITH_SIZE \
+         .Lslow_path\name, x3, w3, x1, w1, x4, w4, x5, w5, x6, w6
++#endif  // Darwin uses the allocator that encodes the class slot.
+ .Lslow_path\name:
+     // x0: mirror::Class* klass
+     // x1: int32_t component_count
+diff --git a/art/runtime/art_method.cc b/art/runtime/art_method.cc
+index 6bfbadc..2c660c5 100644
+--- a/art/runtime/art_method.cc
++++ b/art/runtime/art_method.cc
+@@ -436,6 +436,13 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
+             << "Don't call compiled code when -Xint " << PrettyMethod();
+       }
+
++#if defined(__APPLE__)
++      // Sample completed compiled invocations only for -verbose:jit. The
++      // entrypoint can change while a method is being interpreted.
++      const void* traced_jit_entry = UNLIKELY(VLOG_IS_ON(jit)) && runtime->GetJit() != nullptr &&
++              runtime->GetJit()->CanInvokeCompiledCode(this)
++          ? GetEntryPointFromQuickCompiledCode() : nullptr;
++#endif
+ #ifdef ART_USE_SIMULATOR
+       DCHECK(Runtime::IsSimulatorMode());
+       CodeSimulator* simulator = Thread::Current()->GetSimExecutor();
+@@ -446,6 +453,19 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
+       } else {
+         (*art_quick_invoke_static_stub)(this, args, args_size, self, result, shorty);
+       }
++#endif
++#if defined(__APPLE__)
++      if (UNLIKELY(traced_jit_entry != nullptr) &&
++          traced_jit_entry == GetEntryPointFromQuickCompiledCode() && !self->IsExceptionPending()) {
++        static thread_local uint64_t returns = 0;
++        ++returns;
++        // Sample a short run of consecutive returns as well. Sampling only
++        // powers of two aliases periodic call sequences in tight loops.
++        constexpr uint64_t kSampleInterval = 1u << 17;
++        if ((returns & (returns - 1)) == 0u || returns % kSampleInterval < 16u) {
++          VLOG(jit) << "JIT return #" << returns << " from " << PrettyMethod();
++        }
++      }
+ #endif
+       if (UNLIKELY(self->GetException() == Thread::GetDeoptimizationException())) {
+         // Unusual case where we were running generated code and an
+diff --git a/art/runtime/entrypoints/quick/quick_throw_entrypoints.cc b/art/runtime/entrypoints/quick/quick_throw_entrypoints.cc
+index a3ac287..fa6777f 100644
+--- a/art/runtime/entrypoints/quick/quick_throw_entrypoints.cc
++++ b/art/runtime/entrypoints/quick/quick_throw_entrypoints.cc
+@@ -21,6 +21,7 @@
+ #include "dex/dex_instruction-inl.h"
+ #include "common_throws.h"
+ #include "mirror/object-inl.h"
++#include "mirror/object_array-inl.h"
+ #include "nth_caller_visitor.h"
+ #include "thread.h"
+ #include "well_known_classes.h"
+@@ -172,6 +173,21 @@ extern "C" Context* artThrowClassCastExceptionForObject(mirror::Object* obj,
+   return artThrowClassCastException(dest_type, obj->GetClass(), self);
+ }
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++// The normal ARM64 stub dereferences 32-bit class fields as pointers.
++// No suspension is allowed between the type check and the barriered store.
++extern "C" bool artDarwinTryAputObject(mirror::ObjectArray<mirror::Object>* array,
++                                       int32_t index, mirror::Object* value)
++    REQUIRES_SHARED(Locks::mutator_lock_) {
++  ScopedAssertNoThreadSuspension no_suspend("Darwin checked object array store");
++  if (value != nullptr && !value->InstanceOf(array->GetClass()->GetComponentType())) {
++    return false;
++  }
++  array->SetWithoutChecks<false>(index, value);
++  return true;
++}
++#endif
++
+ extern "C" Context* artThrowArrayStoreException(mirror::Object* array,
+                                                 mirror::Object* value,
+                                                 Thread* self)
+diff --git a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
+index 41016ce..1d9c788 100644
+--- a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
++++ b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
+@@ -18,6 +18,7 @@
+ #include "arch/context.h"
+ #include "arch/instruction_set.h"
+ #include "art_method-inl.h"
++#include "base/heap_reference.h"
+ #if defined(__APPLE__) && defined(__aarch64__)
+ #include "art_apple/native_call_frame.h"
+ #endif
+@@ -1299,6 +1300,11 @@ extern "C" const void* artQuickResolutionTrampoline(
+   visitor.VisitArguments();
+   self->EndAssertNoThreadSuspension(old_cause);
+   const bool virtual_or_interface = invoke_type == kVirtual || invoke_type == kInterface;
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  if (virtual_or_interface) {
++    receiver = QuickArgumentVisitor::GetThisObjectReference(sp)->AsMirrorPtr();
++  }
++#endif
+   // Resolve method filling in dex cache.
+   if (!called_method_known_on_entry) {
+     StackHandleScope<1> hs(self);
+@@ -2365,7 +2371,12 @@ extern "C" TwoWordReturn artInvokeWithAccessCheck(
+
+   // For static, raw_this_object is not required and may be random garbage.
+   // Don't pass it down so that it doesn't cause ObjPtr alignment failure check.
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  ObjPtr<mirror::Object> this_object = (type == kStatic)
++      ? nullptr : QuickArgumentVisitor::GetThisObjectReference(sp)->AsMirrorPtr();
++#else
+   ObjPtr<mirror::Object> this_object = (type == kStatic) ? nullptr : raw_this_object;
++#endif
+
+   bool string_init = false;
+   ArtMethod* method = FindMethodToCall(self,
+@@ -2427,6 +2438,9 @@ extern "C" TwoWordReturn artInvokeInterfaceTrampoline(ArtMethod* interface_metho
+     REQUIRES_SHARED(Locks::mutator_lock_) {
+   ScopedQuickEntrypointChecks sqec(self);
+
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  raw_this_object = QuickArgumentVisitor::GetThisObjectReference(sp)->AsMirrorPtr();
++#endif
+   Runtime* runtime = Runtime::Current();
+   bool resolve_method = ((interface_method == nullptr) || interface_method->IsRuntimeMethod());
+   if (UNLIKELY(resolve_method)) {
+@@ -2543,6 +2557,9 @@ extern "C" TwoWordReturn artInvokeInterfaceTrampoline(ArtMethod* interface_metho
+ extern "C" uint64_t artInvokePolymorphic(mirror::Object* raw_receiver, Thread* self, ArtMethod** sp)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
+   ScopedQuickEntrypointChecks sqec(self);
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++  raw_receiver = QuickArgumentVisitor::GetThisObjectReference(sp)->AsMirrorPtr();
++#endif
+   DCHECK(raw_receiver != nullptr);
+   DCHECK_EQ(*sp, Runtime::Current()->GetCalleeSaveMethod(CalleeSaveType::kSaveRefsAndArgs));
+
+diff --git a/art/runtime/interpreter/interpreter_switch_impl-inl.h b/art/runtime/interpreter/interpreter_switch_impl-inl.h
+index e993bfa..4c53d27 100644
+--- a/art/runtime/interpreter/interpreter_switch_impl-inl.h
++++ b/art/runtime/interpreter/interpreter_switch_impl-inl.h
+@@ -462,6 +462,7 @@ class InstructionHandler {
+       InstrumentationHandler::Branch(
+           Self(), shadow_frame_.GetMethod(), DexPC(), offset, Instrumentation());
+     }
++#if !defined(__APPLE__)
+     if (!transaction_active) {
+       // TODO: Do OSR only on back-edges and check if OSR code is ready here.
+       JValue result;
+@@ -475,12 +476,29 @@ class InstructionHandler {
+         return false;
+       }
+     }
++#endif
+     SetNextInstruction(inst_->RelativeAt(offset));
+     if (offset <= 0) {  // Back-edge.
+-      // Hotness update.
++      // Only sample back edges on Darwin. Poll the code cache at hotness
++      // rollover instead of taking a JIT lock for every loop iteration.
+       jit::Jit* jit = Runtime::Current()->GetJit();
+       if (jit != nullptr) {
++#if defined(__APPLE__)
++        ArtMethod* method = shadow_frame_.GetMethod();
++        if (!method->IsIntrinsic() && method->IsCompilable()) {
++          if (UNLIKELY(method->CounterIsHot()) && !transaction_active) {
++            JValue result;
++            if (jit::Jit::MaybeDoOnStackReplacement(Self(), method, DexPC(), offset, &result)) {
++              ctx_->result = result;
++              ExitInterpreterLoop();
++              return false;
++            }
++          }
++          jit->AddSamples(Self(), method);
++        }
++#else
+         jit->AddSamples(Self(), shadow_frame_.GetMethod());
++#endif
+       }
+       // Record new dex pc early to have consistent suspend point at loop header.
+       shadow_frame_.SetDexPC(next_->GetDexPc(Insns()));
+diff --git a/art/runtime/jit/jit.cc b/art/runtime/jit/jit.cc
+index 70d0252..2c3d008 100644
+--- a/art/runtime/jit/jit.cc
++++ b/art/runtime/jit/jit.cc
+@@ -33,6 +33,8 @@
+ #include "compilation_kind.h"
+ #include "debugger.h"
+ #include "dex/type_lookup_table.h"
++#include "dex/code_item_accessors-inl.h"
++#include "dex/dex_instruction-inl.h"
+ #include "entrypoints/entrypoint_utils-inl.h"
+ #include "entrypoints/runtime_asm_entrypoints.h"
+ #include "gc/space/image_space.h"
+@@ -158,6 +160,14 @@ std::unique_ptr<Jit> Jit::Create(JitCodeCache* code_cache, JitOptions* options)
+ }
+
+
++#if defined(__APPLE__)
++// Leave signature-polymorphic dispatch to ART's dedicated entrypoints.
++static bool DarwinCanCompile(ArtMethod* method) REQUIRES_SHARED(Locks::mutator_lock_) {
++  return !method->IsProxyMethod() && !method->IsAbstract() &&
++         (method->IsNative() ? !method->IsSignaturePolymorphic() : method->GetCodeItem() != nullptr);
++}
++#endif
++
+ bool Jit::TryPatternMatch(ArtMethod* method_to_compile, CompilationKind compilation_kind) {
+   // Try to pattern match the method. Only on arm and arm64 for now as we have
+   // sufficiently similar calling convention between C++ and managed code.
+@@ -269,9 +279,17 @@ bool Jit::CompileMethodInternal(ArtMethod* method,
+     }
+   }
+
++#if defined(__APPLE__)
++  // SmallPatternMatcher passes offsets as native Object* arguments.
++  // Do not publish a fast-compiler entry using the low-heap ABI.
++  if (compilation_kind == CompilationKind::kFast || !DarwinCanCompile(method_to_compile)) {
++    return false;
++  }
++#else
+   if (TryPatternMatch(method_to_compile, compilation_kind)) {
+     return true;
+   }
++#endif
+
+   if (code_cache_->HasCompiledCodeFor(method_to_compile, self, compilation_kind)) {
+     VLOG(jit) << "Not compiling "
+@@ -1315,9 +1333,14 @@ void Jit::RegisterDexFiles(const std::vector<std::unique_ptr<const DexFile>>& de
+ }
+
+ static bool SupportsFastCompiler() {
++#ifdef __APPLE__
++  // Only the optimizing backend knows about the Darwin reference window.
++  return false;
++#else
+   return kRuntimeISA == InstructionSet::kArm64 &&
+       !Runtime::Current()->IsJavaDebuggableAtInit() &&
+       com::android::art::flags::fast_baseline_compiler();
++#endif
+ }
+
+ uint16_t Jit::GetInitialHotnessThreshold() {
+@@ -1836,6 +1859,14 @@ void Jit::MaybeEnqueueCompilation(ArtMethod* method, Thread* self) {
+
+   if (GetCodeCache()->ContainsPc(method->GetEntryPointFromQuickCompiledCode())) {
+     if (!method->IsNative() && !code_cache_->IsOsrCompiled(method)) {
++#if defined(__APPLE__)
++      // Diagnostic mode for checking interpreter-to-quick returns separately
++      // from a compiled caller or an inlined call after on-stack replacement.
++      static const bool disable_osr = getenv("ARTLET_JIT_DISABLE_OSR") != nullptr;
++      if (disable_osr) {
++        return;
++      }
++#endif
+       // If we already have compiled code for it, nterp may be stuck in a loop.
+       // Compile OSR.
+       AddCompileTask(self, method, CompilationKind::kOsr);
+@@ -1843,6 +1874,16 @@ void Jit::MaybeEnqueueCompilation(ArtMethod* method, Thread* self) {
+     return;
+   }
+
++#if defined(__APPLE__)
++  if (!DarwinCanCompile(method)) {
++    // kAccCompileDontBother overlaps with the intrinsic id.
++    if (!method->IsIntrinsic() && !method->IsMiranda() && !method->IsPreCompiled()) {
++      method->SetDontCompile();
++    }
++    return;
++  }
++#endif
++
+   // Check if we have precompiled this method.
+   if (UNLIKELY(method->IsPreCompiled())) {
+     if (!method->StillNeedsClinitCheck()) {
+diff --git a/art/runtime/jit/jit_memory_region.cc b/art/runtime/jit/jit_memory_region.cc
+index 5b12316..d816650 100644
+--- a/art/runtime/jit/jit_memory_region.cc
++++ b/art/runtime/jit/jit_memory_region.cc
+@@ -17,6 +17,10 @@
+ #include "jit_memory_region.h"
+
+ #include <fcntl.h>
++#ifdef __APPLE__
++#include <libkern/OSCacheControl.h>
++#include <pthread.h>
++#endif
+ #include <unistd.h>
+
+ #include <android-base/unique_fd.h>
+@@ -72,6 +76,40 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
+   MemMap non_exec_pages;
+   MemMap writable_data_pages;
+
++  // Map name specific for android_os_Debug.cpp accounting.
++  std::string data_cache_name = is_zygote ? "zygote-data-code-cache" : "data-code-cache";
++  std::string exec_cache_name = is_zygote ? "zygote-jit-code-cache" : "jit-code-cache";
++
++  std::string error_str;
++
++#if defined(__APPLE__)
++  // Apple Silicon uses a single anonymous MAP_JIT region with per-thread W^X.
++  // ART writes profiling data even while executing code. Keep it outside MAP_JIT.
++  if (is_zygote || !pthread_jit_write_protect_supported_np()) {
++    *error_msg = "Darwin JIT requires a non-zygote process with per-thread write protection";
++    return false;
++  }
++  // Allocate data first. OatQuickMethodHeader stores an unsigned 32-bit
++  // backward offset from code to stack map. Do not use MAP_FIXED with MAP_JIT.
++  data_pages = MemMap::MapAnonymous(data_cache_name.c_str(), data_capacity, kProtRW,
++                                     false, error_msg);
++  if (!data_pages.IsValid()) {
++    return false;
++  }
++  if (exec_capacity != 0u) {
++    exec_pages = MemMap::MapFile(exec_capacity, kProtRWX, MAP_PRIVATE | MAP_ANON | MAP_JIT,
++                                  -1, 0, false, exec_cache_name.c_str(), error_msg);
++    if (!exec_pages.IsValid()) {
++      return false;
++    }
++    const uintptr_t data = reinterpret_cast<uintptr_t>(data_pages.Begin());
++    const uintptr_t code = reinterpret_cast<uintptr_t>(exec_pages.Begin());
++    if (code < data + data_capacity || code + exec_capacity - data > UINT32_MAX) {
++      *error_msg = "Darwin JIT stack maps out of range";
++      return false;
++    }
++  }
++#else
+   if (is_zygote) {
+     android_errorWriteLog(0x534e4554, "200284993");  // Report to SafetyNet.
+     // Because we are not going to GC code generated by the zygote, just use all available.
+@@ -101,11 +139,6 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
+     }
+   }
+
+-  // Map name specific for android_os_Debug.cpp accounting.
+-  std::string data_cache_name = is_zygote ? "zygote-data-code-cache" : "data-code-cache";
+-  std::string exec_cache_name = is_zygote ? "zygote-jit-code-cache" : "jit-code-cache";
+-
+-  std::string error_str;
+   int base_flags;
+   if (mem_fd.get() >= 0) {
+     // Dual view of JIT code cache case. Create an initial mapping of data pages large enough
+@@ -251,6 +284,7 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
+     // Profiling only. No memory for code required.
+   }
+
++#endif  // __APPLE__
+   data_pages_ = std::move(data_pages);
+   exec_pages_ = std::move(exec_pages);
+   non_exec_pages_ = std::move(non_exec_pages);
+@@ -394,6 +428,9 @@ const uint8_t* JitMemoryRegion::CommitCode(ArrayRef<const uint8_t> reserved_code
+   // For reference, this behavior is caused by this commit:
+   // https://android.googlesource.com/kernel/msm/+/3fbe6bc28a6b9939d0650f2f17eb5216c719950c
+   //
++#if defined(__APPLE__)
++  sys_icache_invalidate(x_memory, total_size);
++#else
+   bool cache_flush_success = true;
+   if (HasDualCodeMapping()) {
+     // Flush d-cache for the non-executable mapping.
+@@ -422,6 +459,7 @@ const uint8_t* JitMemoryRegion::CommitCode(ArrayRef<const uint8_t> reserved_code
+   // address this (see mbarrier(2)). The membarrier here will fail on prior kernels and on
+   // platforms lacking the appropriate support.
+   art::membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE);
++#endif
+
+   return result;
+ }
+diff --git a/art/runtime/jit/jit_scoped_code_cache_write.h b/art/runtime/jit/jit_scoped_code_cache_write.h
+index ed21cf9..971c4d6 100644
+--- a/art/runtime/jit/jit_scoped_code_cache_write.h
++++ b/art/runtime/jit/jit_scoped_code_cache_write.h
+@@ -18,6 +18,9 @@
+ #define ART_RUNTIME_JIT_JIT_SCOPED_CODE_CACHE_WRITE_H_
+
+ #include <sys/mman.h>
++#ifdef __APPLE__
++#include <pthread.h>
++#endif
+
+ #include "base/systrace.h"
+ #include "base/utils.h"  // For CheckedCall
+@@ -38,6 +41,11 @@ class ScopedCodeCacheWrite : ScopedTrace {
+   explicit ScopedCodeCacheWrite(const JitMemoryRegion& region)
+       : ScopedTrace("ScopedCodeCacheWrite"),
+         region_(region) {
++#if defined(__APPLE__)
++    if (depth_++ == 0) {
++      pthread_jit_write_protect_np(0);
++    }
++#else
+     if (kIsDebugBuild || !region.HasDualCodeMapping()) {
+       ScopedTrace trace("mprotect all");
+       const MemMap* const updatable_pages = region.GetUpdatableCodeMapping();
+@@ -46,9 +54,15 @@ class ScopedCodeCacheWrite : ScopedTrace {
+         CheckedCall(mprotect, "Cache +W", updatable_pages->Begin(), updatable_pages->Size(), prot);
+       }
+     }
++#endif
+   }
+
+   ~ScopedCodeCacheWrite() {
++#if defined(__APPLE__)
++    if (--depth_ == 0) {
++      pthread_jit_write_protect_np(1);
++    }
++#else
+     if (kIsDebugBuild || !region_.HasDualCodeMapping()) {
+       ScopedTrace trace("mprotect code");
+       const MemMap* const updatable_pages = region_.GetUpdatableCodeMapping();
+@@ -57,9 +71,13 @@ class ScopedCodeCacheWrite : ScopedTrace {
+         CheckedCall(mprotect, "Cache -W", updatable_pages->Begin(), updatable_pages->Size(), prot);
+       }
+     }
++#endif
+   }
+
+  private:
++#if defined(__APPLE__)
++  inline static thread_local unsigned depth_ = 0;
++#endif
+   const JitMemoryRegion& region_;
+
+   DISALLOW_COPY_AND_ASSIGN(ScopedCodeCacheWrite);
+diff --git a/art/runtime/method_handles.cc b/art/runtime/method_handles.cc
+index de6459d..2ac2e19 100644
+--- a/art/runtime/method_handles.cc
++++ b/art/runtime/method_handles.cc
+@@ -339,7 +339,7 @@ inline void CopyArgumentsFromCallerFrame(const ShadowFrame& caller_frame,
+     // If both register locations contains the same value, the register probably holds a reference.
+     // Note: As an optimization, non-moving collectors leave a stale reference value
+     // in the references array even after the original vreg was overwritten to a non-reference.
+-    if (src_value == reinterpret_cast<uintptr_t>(o.Ptr())) {
++    if (src_value == EncodeHeapReference(o.Ptr())) {
+       callee_frame->SetVRegReference(dst_reg, o);
+     } else {
+       callee_frame->SetVReg(dst_reg, src_value);
+diff --git a/art/runtime/oat/string_builder_append.cc b/art/runtime/oat/string_builder_append.cc
+index 7f3413b..5133097 100644
+--- a/art/runtime/oat/string_builder_append.cc
++++ b/art/runtime/oat/string_builder_append.cc
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+
++#include "base/heap_reference.h"
+ #include "string_builder_append.h"
+
+ #include "base/casts.h"
+@@ -315,7 +316,7 @@ inline int32_t StringBuilderAppend::Builder::CalculateLengthWithFlag() {
+     DCHECK_LE(f & kArgMask, static_cast<uint32_t>(Argument::kLast));
+     switch (static_cast<Argument>(f & kArgMask)) {
+       case Argument::kString: {
+-        ObjPtr<mirror::String> str(reinterpret_cast32<mirror::String*>(*current_arg));
++        ObjPtr<mirror::String> str(DecodeHeapReference<mirror::String>(*current_arg));
+         if (str != nullptr) {
+           length += str->GetLength();
+           compressible = compressible && str->IsCompressed();
+@@ -398,7 +399,7 @@ inline void StringBuilderAppend::Builder::StoreData(ObjPtr<mirror::String> new_s
+     DCHECK_LE(f & kArgMask, static_cast<uint32_t>(Argument::kLast));
+     switch (static_cast<Argument>(f & kArgMask)) {
+       case Argument::kString: {
+-        ObjPtr<mirror::String> str(reinterpret_cast32<mirror::String*>(*current_arg));
++        ObjPtr<mirror::String> str(DecodeHeapReference<mirror::String>(*current_arg));
+         if (str != nullptr) {
+           data = AppendString(new_string, data, str);
+         } else {
+diff --git a/art/runtime/quick_exception_handler.cc b/art/runtime/quick_exception_handler.cc
+index df07b12..2defda5 100644
+--- a/art/runtime/quick_exception_handler.cc
++++ b/art/runtime/quick_exception_handler.cc
+@@ -22,6 +22,7 @@
+
+ #include "arch/context.h"
+ #include "art_method-inl.h"
++#include "base/heap_reference.h"
+ #include "base/array_ref.h"
+ #include "base/globals.h"
+ #include "base/logging.h"  // For VLOG_IS_ON.
+@@ -679,7 +680,7 @@ class DeoptimizeStackVisitor final : public StackVisitor {
+         }
+       }
+       if (is_reference) {
+-        new_frame->SetVRegReference(vreg, reinterpret_cast<mirror::Object*>(value));
++        new_frame->SetVRegReference(vreg, DecodeHeapReference<mirror::Object>(value));
+       } else {
+         new_frame->SetVReg(vreg, value);
+       }
+diff --git a/art/runtime/runtime_common.cc b/art/runtime/runtime_common.cc
+index bc4d605..3a3a5bb 100644
+--- a/art/runtime/runtime_common.cc
++++ b/art/runtime/runtime_common.cc
+@@ -280,6 +280,20 @@ void UContext::Dump(std::ostream& os) const {
+   DumpRegister64(os, "pstate", context.pstate);
+   DumpArmStatusRegister(os, context.pstate);
+   os << '\n';
++#elif defined(__APPLE__) && defined(__aarch64__)
++  const auto& state = context->__ss;
++  for (size_t i = 0; i < 29; ++i) {
++    DumpRegister64(os, ("x" + std::to_string(i)).c_str(), state.__x[i]);
++    if (i % 4 == 3) {
++      os << '\n';
++    }
++  }
++  DumpRegister64(os, "fp", state.__fp);
++  DumpRegister64(os, "lr", state.__lr);
++  DumpRegister64(os, "sp", state.__sp);
++  os << '\n';
++  DumpRegister64(os, "pc", state.__pc);
++  DumpRegister64(os, "cpsr", state.__cpsr);
+ #else
+   os << "Unknown architecture/word size/OS in ucontext dump";
+ #endif
+diff --git a/art/runtime/stack.cc b/art/runtime/stack.cc
+index 2ff3d7f..94f7d12 100644
+--- a/art/runtime/stack.cc
++++ b/art/runtime/stack.cc
+@@ -21,6 +21,7 @@
+
+ #include "arch/context.h"
+ #include "art_method-inl.h"
++#include "base/heap_reference.h"
+ #include "base/callee_save_type.h"
+ #include "base/hex_dump.h"
+ #include "base/indenter.h"
+@@ -213,7 +214,7 @@ ObjPtr<mirror::Object> StackVisitor::GetThisObject() const {
+       if (!GetVReg(m, reg, kReferenceVReg, &value)) {
+         return nullptr;
+       }
+-      return reinterpret_cast<mirror::Object*>(value);
++      return DecodeHeapReference<mirror::Object>(value);
+     }
+   }
+ }
+@@ -234,8 +235,7 @@ bool StackVisitor::GetVRegFromDebuggerShadowFrame(uint16_t vreg,
+     if (updated_vreg_flags[vreg]) {
+       // Value is set by the debugger.
+       if (kind == kReferenceVReg) {
+-        *val = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+-            shadow_frame->GetVRegReference(vreg)));
++        *val = EncodeHeapReference(shadow_frame->GetVRegReference(vreg));
+       } else {
+         *val = shadow_frame->GetVReg(vreg);
+       }
+@@ -279,19 +279,16 @@ bool StackVisitor::GetVReg(ArtMethod* m,
+         result = GetVRegFromOptimizedCode(m, vreg, kind, val, need_full_register_list);
+       }
+     }
+-    if (kind == kReferenceVReg) {
+-      // Perform a read barrier in case we are in a different thread and GC is ongoing.
+-      mirror::Object* out = reinterpret_cast<mirror::Object*>(static_cast<uintptr_t>(*val));
+-      uintptr_t ptr_out = reinterpret_cast<uintptr_t>(GcRoot<mirror::Object>(out).Read());
+-      DCHECK_LT(ptr_out, std::numeric_limits<uint32_t>::max());
+-      *val = static_cast<uint32_t>(ptr_out);
++    if (result && kind == kReferenceVReg) {
++      // Stack maps describe the encoded vreg, GC APIs operate on pointers.
++      mirror::Object* out = DecodeHeapReference<mirror::Object>(*val);
++      *val = EncodeHeapReference(GcRoot<mirror::Object>(out).Read());
+     }
+     return result;
+   } else {
+     DCHECK(cur_shadow_frame_ != nullptr);
+     if (kind == kReferenceVReg) {
+-      *val = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+-          cur_shadow_frame_->GetVRegReference(vreg)));
++      *val = EncodeHeapReference(cur_shadow_frame_->GetVRegReference(vreg));
+     } else {
+       *val = cur_shadow_frame_->GetVReg(vreg);
+     }
+diff --git a/art/runtime/thread.cc b/art/runtime/thread.cc
+index f2ce02e..748e039 100644
+--- a/art/runtime/thread.cc
++++ b/art/runtime/thread.cc
+@@ -43,6 +43,7 @@
+ #include "arch/context.h"
+ #include "art_field-inl.h"
+ #include "art_method-inl.h"
++#include "base/heap_reference.h"
+ #include "base/atomic.h"
+ #include "base/bit_utils.h"
+ #include "base/casts.h"
+@@ -4532,8 +4533,8 @@ class ReferenceMapVisitor : public StackVisitor {
+       uint32_t register_mask = code_info.GetRegisterMaskOf(map);
+       for (uint32_t i = 0; i < BitSizeOf<uint32_t>(); ++i) {
+         if (register_mask & (1 << i)) {
+-          mirror::Object** ref_addr = reinterpret_cast<mirror::Object**>(GetGPRAddress(i));
+-          if (kIsDebugBuild && ref_addr == nullptr) {
++          uintptr_t* slot = GetGPRAddress(i);
++          if (kIsDebugBuild && slot == nullptr) {
+             std::string thread_name;
+             GetThread()->GetThreadName(thread_name);
+             LOG(FATAL_WITHOUT_ABORT) << "On thread " << thread_name;
+@@ -4541,9 +4542,20 @@ class ReferenceMapVisitor : public StackVisitor {
+             LOG(FATAL) << "Found an unsaved callee-save register " << i << " (null GPRAddress) "
+                        << "set in register_mask=" << register_mask << " at " << DescribeLocation();
+           }
++#if defined(__APPLE__) && defined(ART_HEAP_BASE_RELATIVE)
++          // The spill is a full GPR, but its Java value is a heap offset.
++          // Visit the decoded root and re-encode any move before resumption.
++          mirror::Object* root = DecodeHeapReference<mirror::Object>(static_cast<uint32_t>(*slot));
++          if (root != nullptr) {
++            vreg_info.VisitRegister(&root, i, this);
++            *slot = EncodeHeapReference(root);
++          }
++#else
++          auto** ref_addr = reinterpret_cast<mirror::Object**>(slot);
+           if (*ref_addr != nullptr) {
+             vreg_info.VisitRegister(ref_addr, i, this);
+           }
++#endif
+         }
+       }
+     } else if (!m->IsRuntimeMethod() && m->IsProxyMethod()) {

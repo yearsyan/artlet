@@ -1,0 +1,706 @@
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index cec7813..65a67f9 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -5,6 +5,12 @@
+
+ #include "dynarmic/backend/x64/a64_emit_x64.h"
+
++#include <algorithm>
++#include <new>
++#ifdef __linux__
++#    include <sys/mman.h>
++#endif
++
+ #include <fmt/format.h>
+ #include <fmt/ostream.h>
+ #include <mcl/assert.hpp>
+@@ -50,16 +56,25 @@ FP::FPCR A64EmitContext::FPCR(bool fpcr_controlled) const {
+ }
+
+ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface)
+-        : EmitX64(code), conf(conf), jit_interface{jit_interface} {
++        : EmitX64(code, !conf.direct_host_memory), conf(conf), jit_interface{jit_interface} {
+     GenMemory128Accessors();
+-    GenFastmemFallbacks();
++    // Direct, mirrored fastmem never produces a fault patch or an out-of-range
++    // branch. Keep the stubs for page tables and checked address spaces.
++    if (!conf.direct_host_memory || !conf.fastmem_pointer || conf.page_table ||
++        !conf.silently_mirror_fastmem || !conf.fastmem_exclusive_access) {
++        GenFastmemFallbacks();
++    }
++    if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
++        AllocateFastDispatchTable();
++    }
+     GenTerminalHandlers();
+     code.PreludeComplete();
+-    ClearFastDispatchTable();
+
+-    exception_handler.SetFastmemCallback([this](u64 rip_) {
+-        return FastmemCallback(rip_);
+-    });
++    if (!conf.direct_host_memory) {
++        exception_handler.SetFastmemCallback([this](u64 rip_) {
++            return FastmemCallback(rip_);
++        });
++    }
+ }
+
+ A64EmitX64::~A64EmitX64() = default;
+@@ -160,10 +175,42 @@ void A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& rang
+     InvalidateBasicBlocks(block_ranges.InvalidateRanges(ranges));
+ }
+
++void A64EmitX64::AllocateFastDispatchTable() {
++    // The dispatcher embeds the base address. Reserve its full range once, but
++    // let short-lived JNI workers fault in only the buckets they actually use.
++#ifdef __linux__
++    void* mem = mmap(nullptr, fast_dispatch_bytes, PROT_READ | PROT_WRITE,
++                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (mem == MAP_FAILED) {
++        throw std::bad_alloc{};
++    }
++    // A single random bucket should not commit a whole transparent huge page.
++    madvise(mem, fast_dispatch_bytes, MADV_NOHUGEPAGE);
++    fast_dispatch_table.reset(::new (mem) FastDispatchEntry[fast_dispatch_table_size]);
++#else
++    fast_dispatch_table.reset(new FastDispatchEntry[fast_dispatch_table_size]{});
++#endif
++}
++
++void A64EmitX64::FreeTable::operator()(FastDispatchEntry* table) const {
++#ifdef __linux__
++    munmap(table, fast_dispatch_bytes);
++#else
++    delete[] table;
++#endif
++}
++
+ void A64EmitX64::ClearFastDispatchTable() {
+-    if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+-        fast_dispatch_table.fill({});
++    if (!fast_dispatch_table) {
++        return;
++    }
++#ifdef __linux__
++    // Private anonymous pages read back as zero, at the same embedded address.
++    if (madvise(fast_dispatch_table.get(), fast_dispatch_bytes, MADV_DONTNEED) == 0) {
++        return;
+     }
++#endif
++    std::fill_n(fast_dispatch_table.get(), fast_dispatch_table_size, FastDispatchEntry{});
+ }
+
+ void A64EmitX64::GenTerminalHandlers() {
+@@ -204,18 +251,23 @@ void A64EmitX64::GenTerminalHandlers() {
+         terminal_handler_fast_dispatch_hint = code.getCurr<const void*>();
+         calculate_location_descriptor();
+         code.L(rsb_cache_miss);
+-        code.mov(r12, reinterpret_cast<u64>(fast_dispatch_table.data()));
++        code.mov(r12, reinterpret_cast<u64>(fast_dispatch_table.get()));
+         code.mov(rbp, rbx);
+         if (code.HasHostFeature(HostFeature::SSE42)) {
+             code.crc32(rbp, r12);
+         }
+         code.and_(ebp, fast_dispatch_table_mask);
+         code.lea(rbp, ptr[r12 + rbp]);
+-        code.cmp(rbx, qword[rbp + offsetof(FastDispatchEntry, location_descriptor)]);
++        // Zero marks a vacant bucket, including for a guest PC of zero.
++        // Invert only after hashing so Unpatch still indexes the original key.
++        static_assert((A64::LocationDescriptor::pc_mask |
++                       (u64{A64::LocationDescriptor::fpcr_mask} << A64::LocationDescriptor::fpcr_shift)) != ~u64{0});
++        code.not_(rbx);
++        code.cmp(rbx, qword[rbp + offsetof(FastDispatchEntry, inverted_descriptor)]);
+         code.jne(fast_dispatch_cache_miss);
+         code.jmp(ptr[rbp + offsetof(FastDispatchEntry, code_ptr)]);
+         code.L(fast_dispatch_cache_miss);
+-        code.mov(qword[rbp + offsetof(FastDispatchEntry, location_descriptor)], rbx);
++        code.mov(qword[rbp + offsetof(FastDispatchEntry, inverted_descriptor)], rbx);
+         code.LookupBlock();
+         code.mov(ptr[rbp + offsetof(FastDispatchEntry, code_ptr)], rax);
+         code.jmp(rax);
+@@ -223,7 +275,7 @@ void A64EmitX64::GenTerminalHandlers() {
+
+         code.align();
+         fast_dispatch_table_lookup = code.getCurr<FastDispatchEntry& (*)(u64)>();
+-        code.mov(code.ABI_PARAM2, reinterpret_cast<u64>(fast_dispatch_table.data()));
++        code.mov(code.ABI_PARAM2, reinterpret_cast<u64>(fast_dispatch_table.get()));
+         if (code.HasHostFeature(HostFeature::SSE42)) {
+             code.crc32(code.ABI_PARAM1, code.ABI_PARAM2);
+         }
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
+index ed49315..84b0152 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.h
++++ b/src/dynarmic/backend/x64/a64_emit_x64.h
+@@ -7,6 +7,7 @@
+
+ #include <array>
+ #include <map>
++#include <memory>
+ #include <optional>
+ #include <tuple>
+
+@@ -57,13 +58,18 @@ protected:
+     BlockRangeInformation<u64> block_ranges;
+
+     struct FastDispatchEntry {
+-        u64 location_descriptor = 0xFFFF'FFFF'FFFF'FFFFull;
+-        const void* code_ptr = nullptr;
++        u64 inverted_descriptor;
++        const void* code_ptr;
+     };
+     static_assert(sizeof(FastDispatchEntry) == 0x10);
+-    static constexpr u64 fast_dispatch_table_mask = 0xFFFFF0;
+     static constexpr size_t fast_dispatch_table_size = 0x100000;
+-    std::array<FastDispatchEntry, fast_dispatch_table_size> fast_dispatch_table;
++    static constexpr size_t fast_dispatch_bytes = fast_dispatch_table_size * sizeof(FastDispatchEntry);
++    static constexpr u64 fast_dispatch_table_mask = fast_dispatch_bytes - sizeof(FastDispatchEntry);
++    struct FreeTable {
++        void operator()(FastDispatchEntry* table) const;
++    };
++    std::unique_ptr<FastDispatchEntry[], FreeTable> fast_dispatch_table;
++    void AllocateFastDispatchTable();
+     void ClearFastDispatchTable();
+
+     void (*memory_read_128)();
+diff --git a/src/dynarmic/backend/x64/block_of_code.cpp b/src/dynarmic/backend/x64/block_of_code.cpp
+index 22d9868..5c89ffc 100644
+--- a/src/dynarmic/backend/x64/block_of_code.cpp
++++ b/src/dynarmic/backend/x64/block_of_code.cpp
+@@ -513,6 +513,10 @@ size_t BlockOfCode::GetTotalCodeSize() const {
+ }
+
+ void* BlockOfCode::AllocateFromCodeSpace(size_t alloc_size) {
++    return std::memset(ReserveFromCodeSpace(alloc_size), 0, alloc_size);
++}
++
++void* BlockOfCode::ReserveFromCodeSpace(size_t alloc_size) {
+     if (size_ + alloc_size >= maxSize_) {
+         throw Xbyak::Error(Xbyak::ERR_CODE_IS_TOO_BIG);
+     }
+@@ -521,7 +525,6 @@ void* BlockOfCode::AllocateFromCodeSpace(size_t alloc_size) {
+
+     void* ret = getCurr<void*>();
+     size_ += alloc_size;
+-    memset(ret, 0, alloc_size);
+     return ret;
+ }
+
+diff --git a/src/dynarmic/backend/x64/block_of_code.h b/src/dynarmic/backend/x64/block_of_code.h
+index 3f7573a..721bad0 100644
+--- a/src/dynarmic/backend/x64/block_of_code.h
++++ b/src/dynarmic/backend/x64/block_of_code.h
+@@ -148,6 +148,8 @@ public:
+     /// This is useful for objects that need to be placed close to or within code.
+     /// The lifetime of this memory is the same as the code around it.
+     void* AllocateFromCodeSpace(size_t size);
++    /// Reserve space for data fully written by the caller before first use.
++    void* ReserveFromCodeSpace(size_t size);
+
+     void SetCodePtr(CodePtr code_ptr);
+     void EnsurePatchLocationSize(CodePtr begin, size_t size);
+diff --git a/src/dynarmic/backend/x64/constant_pool.cpp b/src/dynarmic/backend/x64/constant_pool.cpp
+index ba00326..6635822 100644
+--- a/src/dynarmic/backend/x64/constant_pool.cpp
++++ b/src/dynarmic/backend/x64/constant_pool.cpp
+@@ -19,7 +19,7 @@ ConstantPool::ConstantPool(BlockOfCode& code, size_t size)
+     code.int3();
+     code.align(align_size);
+     pool = std::span<ConstantT>(
+-        reinterpret_cast<ConstantT*>(code.AllocateFromCodeSpace(size)), size / align_size);
++        reinterpret_cast<ConstantT*>(code.ReserveFromCodeSpace(size)), size / align_size);
+ }
+
+ Xbyak::Address ConstantPool::GetConstant(const Xbyak::AddressFrame& frame, u64 lower, u64 upper) {
+diff --git a/src/dynarmic/backend/x64/emit_x64.cpp b/src/dynarmic/backend/x64/emit_x64.cpp
+index 902ddef..c0f1264 100644
+--- a/src/dynarmic/backend/x64/emit_x64.cpp
++++ b/src/dynarmic/backend/x64/emit_x64.cpp
+@@ -40,9 +40,11 @@ void EmitContext::EraseInstruction(IR::Inst* inst) {
+     inst->ClearArgs();
+ }
+
+-EmitX64::EmitX64(BlockOfCode& code)
++EmitX64::EmitX64(BlockOfCode& code, bool register_exception_handler)
+         : code(code) {
+-    exception_handler.Register(code);
++    if (register_exception_handler) {
++        exception_handler.Register(code);
++    }
+ }
+
+ EmitX64::~EmitX64() = default;
+diff --git a/src/dynarmic/backend/x64/emit_x64.h b/src/dynarmic/backend/x64/emit_x64.h
+index 5a46f04..ee08a2b 100644
+--- a/src/dynarmic/backend/x64/emit_x64.h
++++ b/src/dynarmic/backend/x64/emit_x64.h
+@@ -78,7 +78,7 @@ public:
+         size_t size;         // Length in bytes of emitted code
+     };
+
+-    explicit EmitX64(BlockOfCode& code);
++    explicit EmitX64(BlockOfCode& code, bool register_exception_handler = true);
+     virtual ~EmitX64();
+
+     /// Looks up an emitted host block in the cache.
+diff --git a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+index 272b896..d952bc7 100644
+--- a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -15,7 +15,7 @@ using Vector = std::array<u64, 2>;
+ }
+
+ std::optional<AxxEmitX64::DoNotFastmemMarker> AxxEmitX64::ShouldFastmem(AxxEmitContext& ctx, IR::Inst* inst) const {
+-    if (!conf.fastmem_pointer || !exception_handler.SupportsFastmem()) {
++    if (!conf.fastmem_pointer || (!conf.direct_host_memory && !exception_handler.SupportsFastmem())) {
+         return std::nullopt;
+     }
+
+@@ -89,33 +89,39 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
+     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
+     const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ScratchGpr().getIdx();
+
+-    const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
++    const auto fallback = [this, key = std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)] {
++        return read_fallbacks.at(key);
++    };
+
+     SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
+
+     if (fastmem_marker) {
+         // Use fastmem
+-        bool require_abort_handling;
++        bool require_abort_handling = false;
+         const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+
+-        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+-
+-        ctx.deferred_emits.emplace_back([=, this, &ctx] {
+-            code.L(*abort);
+-            code.call(wrapped_fn);
++        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered, conf.direct_host_memory);
+
+-            fastmem_patch_info.emplace(
+-                mcl::bit_cast<u64>(location),
+-                FastmemPatchInfo{
+-                    mcl::bit_cast<u64>(code.getCurr()),
+-                    mcl::bit_cast<u64>(wrapped_fn),
+-                    *fastmem_marker,
+-                    conf.recompile_on_fastmem_failure,
+-                });
+-
+-            EmitCheckMemoryAbort(ctx, inst, end.get());
+-            code.jmp(*end, code.T_NEAR);
+-        });
++        if (!conf.direct_host_memory || require_abort_handling) {
++            ctx.deferred_emits.emplace_back([=, this, &ctx] {
++                code.L(*abort);
++                code.call(fallback());
++
++                if (!conf.direct_host_memory) {
++                    fastmem_patch_info.emplace(
++                        mcl::bit_cast<u64>(location),
++                        FastmemPatchInfo{
++                            mcl::bit_cast<u64>(code.getCurr()),
++                            mcl::bit_cast<u64>(fallback()),
++                            *fastmem_marker,
++                            conf.recompile_on_fastmem_failure,
++                        });
++                }
++
++                EmitCheckMemoryAbort(ctx, inst, end.get());
++                code.jmp(*end, code.T_NEAR);
++            });
++        }
+     } else {
+         // Use page table
+         ASSERT(conf.page_table);
+@@ -124,7 +130,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
+
+         ctx.deferred_emits.emplace_back([=, this, &ctx] {
+             code.L(*abort);
+-            code.call(wrapped_fn);
++            code.call(fallback());
+             EmitCheckMemoryAbort(ctx, inst, end.get());
+             code.jmp(*end, code.T_NEAR);
+         });
+@@ -176,33 +182,39 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
+                             ? ctx.reg_alloc.UseXmm(args[2]).getIdx()
+                             : (ordered ? ctx.reg_alloc.UseScratchGpr(args[2]).getIdx() : ctx.reg_alloc.UseGpr(args[2]).getIdx());
+
+-    const auto wrapped_fn = write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
++    const auto fallback = [this, key = std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)] {
++        return write_fallbacks.at(key);
++    };
+
+     SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
+
+     if (fastmem_marker) {
+         // Use fastmem
+-        bool require_abort_handling;
++        bool require_abort_handling = false;
+         const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+
+         const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+
+-        ctx.deferred_emits.emplace_back([=, this, &ctx] {
+-            code.L(*abort);
+-            code.call(wrapped_fn);
+-
+-            fastmem_patch_info.emplace(
+-                mcl::bit_cast<u64>(location),
+-                FastmemPatchInfo{
+-                    mcl::bit_cast<u64>(code.getCurr()),
+-                    mcl::bit_cast<u64>(wrapped_fn),
+-                    *fastmem_marker,
+-                    conf.recompile_on_fastmem_failure,
+-                });
+-
+-            EmitCheckMemoryAbort(ctx, inst, end.get());
+-            code.jmp(*end, code.T_NEAR);
+-        });
++        if (!conf.direct_host_memory || require_abort_handling) {
++            ctx.deferred_emits.emplace_back([=, this, &ctx] {
++                code.L(*abort);
++                code.call(fallback());
++
++                if (!conf.direct_host_memory) {
++                    fastmem_patch_info.emplace(
++                        mcl::bit_cast<u64>(location),
++                        FastmemPatchInfo{
++                            mcl::bit_cast<u64>(code.getCurr()),
++                            mcl::bit_cast<u64>(fallback()),
++                            *fastmem_marker,
++                            conf.recompile_on_fastmem_failure,
++                        });
++                }
++
++                EmitCheckMemoryAbort(ctx, inst, end.get());
++                code.jmp(*end, code.T_NEAR);
++            });
++        }
+     } else {
+         // Use page table
+         ASSERT(conf.page_table);
+@@ -211,7 +223,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
+
+         ctx.deferred_emits.emplace_back([=, this, &ctx] {
+             code.L(*abort);
+-            code.call(wrapped_fn);
++            code.call(fallback());
+             EmitCheckMemoryAbort(ctx, inst, end.get());
+             code.jmp(*end, code.T_NEAR);
+         });
+@@ -333,7 +345,7 @@ void AxxEmitX64::EmitExclusiveWriteMemory(AxxEmitContext& ctx, IR::Inst* inst) {
+ template<std::size_t bitsize, auto callback>
+ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* inst) {
+     ASSERT(conf.global_monitor && conf.fastmem_pointer);
+-    if (!exception_handler.SupportsFastmem()) {
++    if (!conf.direct_host_memory && !exception_handler.SupportsFastmem()) {
+         EmitExclusiveReadMemory<bitsize, callback>(ctx, inst);
+         return;
+     }
+@@ -354,7 +366,9 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
+     const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
+     const Xbyak::Reg64 tmp2 = ctx.reg_alloc.ScratchGpr();
+
+-    const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
++    const auto fallback = [this, key = std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)] {
++        return read_fallbacks.at(key);
++    };
+
+     EmitExclusiveLock(code, conf, tmp, tmp2.cvt32());
+
+@@ -369,28 +383,30 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
+
+         const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
+
+-        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
++        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered, conf.direct_host_memory);
+
+-        fastmem_patch_info.emplace(
+-            mcl::bit_cast<u64>(location),
+-            FastmemPatchInfo{
+-                mcl::bit_cast<u64>(code.getCurr()),
+-                mcl::bit_cast<u64>(wrapped_fn),
+-                *fastmem_marker,
+-                conf.recompile_on_exclusive_fastmem_failure,
+-            });
++        if (!conf.direct_host_memory) {
++            fastmem_patch_info.emplace(
++                mcl::bit_cast<u64>(location),
++                FastmemPatchInfo{
++                    mcl::bit_cast<u64>(code.getCurr()),
++                    mcl::bit_cast<u64>(fallback()),
++                    *fastmem_marker,
++                    conf.recompile_on_exclusive_fastmem_failure,
++                });
++        }
+
+         code.L(*end);
+
+         if (require_abort_handling) {
+             ctx.deferred_emits.emplace_back([=, this] {
+                 code.L(*abort);
+-                code.call(wrapped_fn);
++                code.call(fallback());
+                 code.jmp(*end, code.T_NEAR);
+             });
+         }
+     } else {
+-        code.call(wrapped_fn);
++        code.call(fallback());
+     }
+
+     code.mov(tmp, mcl::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)));
+@@ -410,7 +426,7 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
+ template<std::size_t bitsize, auto callback>
+ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* inst) {
+     ASSERT(conf.global_monitor && conf.fastmem_pointer);
+-    if (!exception_handler.SupportsFastmem()) {
++    if (!conf.direct_host_memory && !exception_handler.SupportsFastmem()) {
+         EmitExclusiveWriteMemory<bitsize, callback>(ctx, inst);
+         return;
+     }
+@@ -434,7 +450,9 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
+     const Xbyak::Reg32 status = ctx.reg_alloc.ScratchGpr().cvt32();
+     const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
+
+-    const auto wrapped_fn = exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value.getIdx())];
++    const auto fallback = [this, key = std::make_tuple(ordered, bitsize, vaddr.getIdx(), value.getIdx())] {
++        return exclusive_write_fallbacks.at(key);
++    };
+
+     EmitExclusiveLock(code, conf, tmp, eax);
+
+@@ -505,26 +523,30 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
+
+         code.setnz(status.cvt8());
+
+-        ctx.deferred_emits.emplace_back([=, this] {
+-            code.L(*abort);
+-            code.call(wrapped_fn);
+-
+-            fastmem_patch_info.emplace(
+-                mcl::bit_cast<u64>(location),
+-                FastmemPatchInfo{
+-                    mcl::bit_cast<u64>(code.getCurr()),
+-                    mcl::bit_cast<u64>(wrapped_fn),
+-                    *fastmem_marker,
+-                    conf.recompile_on_exclusive_fastmem_failure,
+-                });
+-
+-            code.cmp(al, 0);
+-            code.setz(status.cvt8());
+-            code.movzx(status.cvt32(), status.cvt8());
+-            code.jmp(*end, code.T_NEAR);
+-        });
++        if (!conf.direct_host_memory || require_abort_handling) {
++            ctx.deferred_emits.emplace_back([=, this] {
++                code.L(*abort);
++                code.call(fallback());
++
++                if (!conf.direct_host_memory) {
++                    fastmem_patch_info.emplace(
++                        mcl::bit_cast<u64>(location),
++                        FastmemPatchInfo{
++                            mcl::bit_cast<u64>(code.getCurr()),
++                            mcl::bit_cast<u64>(fallback()),
++                            *fastmem_marker,
++                            conf.recompile_on_exclusive_fastmem_failure,
++                        });
++                }
++
++                code.cmp(al, 0);
++                code.setz(status.cvt8());
++                code.movzx(status.cvt32(), status.cvt8());
++                code.jmp(*end, code.T_NEAR);
++            });
++        }
+     } else {
+-        code.call(wrapped_fn);
++        code.call(fallback());
+         code.cmp(al, 0);
+         code.setz(status.cvt8());
+         code.movzx(status.cvt32(), status.cvt8());
+diff --git a/src/dynarmic/backend/x64/emit_x64_memory.h b/src/dynarmic/backend/x64/emit_x64_memory.h
+index c99980d..fc4e211 100644
+--- a/src/dynarmic/backend/x64/emit_x64_memory.h
++++ b/src/dynarmic/backend/x64/emit_x64_memory.h
+@@ -200,7 +200,16 @@ template<>
+ }
+
+ template<std::size_t bitsize>
+-const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::RegExp& addr, bool ordered) {
++const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::RegExp& addr, bool ordered, bool direct_host_memory = false) {
++    // A locked XADD writes even when adding zero. Android applications use
++    // scalar acquire loads on read-only mappings (e.g. Dart VM snapshots).
++    // Match the callback path's StoreLoad fence and issue a genuine load.
++    // Keep the atomic CMPXCHG16B path for 128-bit pairs.
++    if (ordered && direct_host_memory && bitsize <= 64) {
++        code.mfence();
++        ordered = false;
++    }
++
+     if (ordered) {
+         if constexpr (bitsize != 128) {
+             code.xor_(Xbyak::Reg32{value_idx}, Xbyak::Reg32{value_idx});
+diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
+index 360df06..5d2a2d5 100644
+--- a/src/dynarmic/interface/A32/config.h
++++ b/src/dynarmic/interface/A32/config.h
+@@ -183,6 +183,7 @@ struct UserConfig {
+     // what you wish for emulated memory to be. If the host page faults on an address, the JIT
+     // will fallback to calling the MemoryRead*/MemoryWrite* callbacks.
+     std::optional<uintptr_t> fastmem_pointer = std::nullopt;
++    bool direct_host_memory = false;
+     /// Determines if instructions that pagefault should cause recompilation of that block
+     /// with fastmem disabled.
+     /// Recompiled code will use the page_table if this is available, otherwise memory
+diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
+index c8ed623..6c39e1a 100644
+--- a/src/dynarmic/interface/A64/config.h
++++ b/src/dynarmic/interface/A64/config.h
+@@ -242,6 +242,10 @@ struct UserConfig {
+     /// be. If the host page faults on an address, the JIT will fallback to calling the
+     /// MemoryRead*/MemoryWrite* callbacks.
+     std::optional<uintptr_t> fastmem_pointer = std::nullopt;
++    /// Direct host-memory fastmem mode: emit direct fastmem loads/stores without
++    /// installing Dynarmic signal handlers, sigaltstack, or fault backpatching.
++    /// Intended for shared host/guest userspace address spaces (e.g. ART + libsigchain).
++    bool direct_host_memory = false;
+     /// Determines if instructions that pagefault should cause recompilation of that block
+     /// with fastmem disabled.
+     /// Recompiled code will use the page_table if this is available, otherwise memory
+diff --git a/src/dynarmic/frontend/A64/decoder/a64.h b/src/dynarmic/frontend/A64/decoder/a64.h
+--- a/src/dynarmic/frontend/A64/decoder/a64.h
++++ b/src/dynarmic/frontend/A64/decoder/a64.h
+@@ -57,12 +57,20 @@
+     });
+
+     DecodeTable<V> table{};
+-    for (size_t i = 0; i < table.size(); ++i) {
+-        for (auto matcher : list) {
+-            const auto expect = detail::ToFastLookupIndex(matcher.GetExpected());
+-            const auto mask = detail::ToFastLookupIndex(matcher.GetMask());
+-            if ((i & mask) == expect) {
+-                table[i].push_back(matcher);
++    // Visit the matching buckets in matcher order. Enumerating the subsets
++    // of the unconstrained index bits avoids copying every matcher 4096 times
++    // on the first translated block. Each bucket keeps its original priority.
++    for (const auto& matcher : list) {
++        const size_t expect = detail::ToFastLookupIndex(matcher.GetExpected());
++        const size_t mask = detail::ToFastLookupIndex(matcher.GetMask());
++        if (expect & ~mask) {
++            continue;
++        }
++        const size_t free_bits = (table.size() - 1) & ~mask;
++        for (size_t bits = free_bits;; bits = (bits - 1) & free_bits) {
++            table[expect | bits].push_back(matcher);
++            if (bits == 0) {
++                break;
+             }
+         }
+     }
+diff --git a/src/dynarmic/backend/x64/reg_alloc.cpp b/src/dynarmic/backend/x64/reg_alloc.cpp
+--- a/src/dynarmic/backend/x64/reg_alloc.cpp
++++ b/src/dynarmic/backend/x64/reg_alloc.cpp
+@@ -6,6 +6,7 @@
+ #include "dynarmic/backend/x64/reg_alloc.h"
+
+ #include <algorithm>
++#include <array>
+ #include <numeric>
+ #include <utility>
+
+@@ -254,10 +255,14 @@
+ }
+
+ RegAlloc::RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order)
+-        : gpr_order(gpr_order)
+-        , xmm_order(xmm_order)
+-        , hostloc_info(NonSpillHostLocCount + SpillCount)
+-        , code(code) {}
++        : gpr_order(std::move(gpr_order))
++        , xmm_order(std::move(xmm_order))
++        , code(code) {
++    // Keep references stable. Only construct and scan spill slots that
++    // this block actually uses, preserving the original spill order.
++    hostloc_info.reserve(NonSpillHostLocCount + SpillCount);
++    hostloc_info.resize(NonSpillHostLocCount);
++}
+
+ RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
+     ArgumentInfo ret = {Argument{*this}, Argument{*this}, Argument{*this}, Argument{*this}};
+@@ -265,8 +270,9 @@
+         const IR::Value arg = inst->GetArg(i);
+         ret[i].value = arg;
+         if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
+-            ASSERT_MSG(ValueLocation(arg.GetInst()), "argument must already been defined");
+-            LocInfo(*ValueLocation(arg.GetInst())).AddArgReference();
++            const auto location = ValueLocation(arg.GetInst());
++            ASSERT_MSG(location, "argument must already been defined");
++            LocInfo(*location).AddArgReference();
+         }
+     }
+     return ret;
+@@ -520,19 +526,22 @@
+ }
+
+ HostLoc RegAlloc::SelectARegister(const std::vector<HostLoc>& desired_locations) const {
+-    std::vector<HostLoc> candidates = desired_locations;
++    // Preserve both partitions (and the spill heuristic) without a heap
++    // allocation on every instruction. All candidates are register lists.
++    ASSERT_MSG(desired_locations.size() <= NonSpillHostLocCount, "too many register candidates");
++    std::array<HostLoc, NonSpillHostLocCount> candidates;
++    const auto end = std::copy(desired_locations.begin(), desired_locations.end(), candidates.begin());
+
+     // Find all locations that have not been allocated..
+-    const auto allocated_locs = std::partition(candidates.begin(), candidates.end(), [this](auto loc) {
++    const auto allocated_locs = std::partition(candidates.begin(), end, [this](auto loc) {
+         return !this->LocInfo(loc).IsLocked();
+     });
+-    candidates.erase(allocated_locs, candidates.end());
+-    ASSERT_MSG(!candidates.empty(), "All candidate registers have already been allocated");
++    ASSERT_MSG(allocated_locs != candidates.begin(), "All candidate registers have already been allocated");
+
+     // Selects the best location out of the available locations.
+     // TODO: Actually do LRU or something. Currently we just try to pick something without a value if possible.
+
+-    std::partition(candidates.begin(), candidates.end(), [this](auto loc) {
++    std::partition(candidates.begin(), allocated_locs, [this](auto loc) {
+         return this->LocInfo(loc).IsEmpty();
+     });
+
+@@ -654,7 +663,7 @@
+     Move(new_loc, loc);
+ }
+
+-HostLoc RegAlloc::FindFreeSpill() const {
++HostLoc RegAlloc::FindFreeSpill() {
+     for (size_t i = static_cast<size_t>(HostLoc::FirstSpill); i < hostloc_info.size(); i++) {
+         const auto loc = static_cast<HostLoc>(i);
+         if (LocInfo(loc).IsEmpty()) {
+@@ -662,6 +671,10 @@
+         }
+     }
+
++    if (hostloc_info.size() < NonSpillHostLocCount + SpillCount) {
++        hostloc_info.emplace_back();
++        return static_cast<HostLoc>(hostloc_info.size() - 1);
++    }
+     ASSERT_FALSE("All spill locations are full");
+ }
+
+diff --git a/src/dynarmic/backend/x64/reg_alloc.h b/src/dynarmic/backend/x64/reg_alloc.h
+--- a/src/dynarmic/backend/x64/reg_alloc.h
++++ b/src/dynarmic/backend/x64/reg_alloc.h
+@@ -171,7 +171,7 @@
+     void MoveOutOfTheWay(HostLoc reg);
+
+     void SpillRegister(HostLoc loc);
+-    HostLoc FindFreeSpill() const;
++    HostLoc FindFreeSpill();
+
+     std::vector<HostLocInfo> hostloc_info;
+     HostLocInfo& LocInfo(HostLoc loc);

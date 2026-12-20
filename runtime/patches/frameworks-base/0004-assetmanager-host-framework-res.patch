@@ -1,0 +1,30 @@
+diff --git a/core/java/android/content/res/AssetManager.java b/core/java/android/content/res/AssetManager.java
+index 3c02c8abe..a0c290643 100644
+--- a/core/java/android/content/res/AssetManager.java
++++ b/core/java/android/content/res/AssetManager.java
+@@ -269,7 +269,9 @@ public final class AssetManager implements AutoCloseable {
+ 
+     @RavenwoodReplace
+     private static String getFrameworkApkPath() {
+-        return FRAMEWORK_APK_PATH_DEVICE;
++        String overridePath = System.getProperty("artlet.framework_res");
++        return (overridePath != null && !overridePath.isEmpty())
++                ? overridePath : FRAMEWORK_APK_PATH_DEVICE;
+     }
+ 
+     private static String getFrameworkApkPath$ravenwood() {
+@@ -344,9 +346,12 @@ public final class AssetManager implements AutoCloseable {
+             apkAssets.add(ApkAssets.loadFromPath(frameworkPath, ApkAssets.PROPERTY_SYSTEM));
+ 
+             // TODO(Ravenwood): overlay support?
++            final String hostFrameworkRes = System.getProperty("artlet.framework_res");
+             final String[] systemIdmapPaths =
+-                    RavenwoodHelper.isRunningOnRavenwood() ? new String[0] :
+-                    OverlayConfig.getZygoteInstance().createImmutableFrameworkIdmapsInZygote();
++                    (RavenwoodHelper.isRunningOnRavenwood()
++                            || (hostFrameworkRes != null && !hostFrameworkRes.isEmpty()))
++                    ? new String[0]
++                    : OverlayConfig.getZygoteInstance().createImmutableFrameworkIdmapsInZygote();
+             for (String idmapPath : systemIdmapPaths) {
+                 apkAssets.add(ApkAssets.loadOverlayFromPath(idmapPath, ApkAssets.PROPERTY_SYSTEM));
+             }

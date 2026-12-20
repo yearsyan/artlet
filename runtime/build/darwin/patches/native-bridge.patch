@@ -1,0 +1,29 @@
+Artlet modifications to Android source files
+SPDX-License-Identifier: Apache-2.0
+
+diff --git a/art/runtime/native_bridge_art_interface.cc b/art/runtime/native_bridge_art_interface.cc
+--- a/art/runtime/native_bridge_art_interface.cc
++++ b/art/runtime/native_bridge_art_interface.cc
+@@ -104,8 +104,6 @@ void PreInitializeNativeBridge(const std::string& dir) {
+   if (unshare(CLONE_NEWNS) == -1) {
+     LOG(WARNING) << "Could not create mount namespace.";
+   }
+-  android::PreInitializeNativeBridge(dir.c_str(), GetInstructionSetString(kRuntimeISA));
+-#else
+-  UNUSED(dir);
+ #endif
++  android::PreInitializeNativeBridge(dir.c_str(), GetInstructionSetString(kRuntimeISA));
+ }
+diff --git a/art/libnativeloader/native_loader.cpp b/art/libnativeloader/native_loader.cpp
+--- a/art/libnativeloader/native_loader.cpp
++++ b/art/libnativeloader/native_loader.cpp
+@@ -499,2 +499,9 @@
+     void* handle = dlopen(path_arg, RTLD_NOW);
++    // System.mapLibraryName returns Android .so names. For bare boot JNI
++    // names reuse a preloaded host dylib, never search for a new dylib.
++    if (handle == nullptr && complete_path.find('/') == std::string::npos &&
++        complete_path.size() > 3 && complete_path.ends_with(".so")) {
++      const auto host = complete_path.substr(0, complete_path.size() - 3) + ".dylib";
++      handle = dlopen(host.c_str(), RTLD_NOW | RTLD_NOLOAD);
++    }
+     if (handle != nullptr) {

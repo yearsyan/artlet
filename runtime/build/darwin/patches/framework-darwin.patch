@@ -1,0 +1,583 @@
+diff --git a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
+index afd1204..41016ce 100644
+--- a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
++++ b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
+@@ -904,6 +904,9 @@ void BuildQuickArgumentVisitor::Visit() {
+ extern "C" uint64_t artQuickProxyInvokeHandler(
+     ArtMethod* proxy_method, mirror::Object* receiver, Thread* self, ArtMethod** sp)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
++  // The arm64 managed calling convention passes the encoded stack reference in w1.
++  // Read the saved receiver just as BuildQuickArgumentVisitor does for the arguments.
++  receiver = QuickArgumentVisitor::GetThisObjectReference(sp)->AsMirrorPtr();
+   DCHECK(proxy_method->IsProxyMethod()) << proxy_method->PrettyMethod();
+   DCHECK(receiver->GetClass()->IsProxyClass()) << proxy_method->PrettyMethod();
+   // Ensure we don't get thread suspension until the object arguments are safely in jobjects.
+diff --git a/art/runtime/monitor.cc b/art/runtime/monitor.cc
+index bc71087..5c68d7f 100644
+--- a/art/runtime/monitor.cc
++++ b/art/runtime/monitor.cc
+@@ -1726,7 +1726,7 @@ void Monitor::VisitLocks(StackVisitor* stack_visitor,
+       // not be optimized out.
+       success = stack_visitor->GetVReg(m, dex_reg, kReferenceVReg, &value);
+       if (success) {
+-        mirror::Object* mp = reinterpret_cast<mirror::Object*>(value);
++        mirror::Object* mp = DecodeHeapReference<mirror::Object>(value);
+         // TODO(b/299577730) Remove the extra checks here once the underlying bug is fixed.
+         const gc::Verification* v = Runtime::Current()->GetHeap()->GetVerification();
+         if (v->IsValidObject(mp)) {
+diff --git a/frameworks/base/core/jni/android_os_Parcel.cpp b/frameworks/base/core/jni/android_os_Parcel.cpp
+index f776f8c..c61115c 100644
+--- a/frameworks/base/core/jni/android_os_Parcel.cpp
++++ b/frameworks/base/core/jni/android_os_Parcel.cpp
+@@ -849,25 +849,9 @@ static void android_os_Parcel_enforceInterface(JNIEnv* env, jclass clazz, jlong
+     Parcel* parcel = reinterpret_cast<Parcel*>(nativePtr);
+     if (parcel != nullptr) {
+         InterfaceDescriptorString descriptor(env, name);
+-        IPCThreadState* threadState = IPCThreadState::self();
+-        const int32_t oldPolicy = threadState->getStrictModePolicy();
+-        const bool isValid =
+-                parcel->enforceInterface(reinterpret_cast<const char16_t*>(descriptor.str()),
+-                                         descriptor.size(), threadState);
+-        if (isValid) {
+-            const int32_t newPolicy = threadState->getStrictModePolicy();
+-            if (oldPolicy != newPolicy) {
+-                // Need to keep the Java-level thread-local strict
+-                // mode policy in sync for the libcore
+-                // enforcements, which involves an upcall back
+-                // into Java.  (We can't modify the
+-                // Parcel.enforceInterface signature, as it's
+-                // pseudo-public, and used via AIDL
+-                // auto-generation...)
+-                set_dalvik_blockguard_policy(env, newPolicy);
+-            }
+-            return; // everything was correct -> return silently
+-        }
++        // Local dispatch stays on the caller's thread and preserves its StrictMode policy.
++        if (parcel->enforceInterface(reinterpret_cast<const char16_t*>(descriptor.str()),
++                                     descriptor.size(), nullptr)) return;
+     }
+
+     // all error conditions wind up here
+diff --git a/frameworks/base/core/jni/core_jni_helpers.h b/frameworks/base/core/jni/core_jni_helpers.h
+index 8b0b775..823ad91 100644
+--- a/frameworks/base/core/jni/core_jni_helpers.h
++++ b/frameworks/base/core/jni/core_jni_helpers.h
+@@ -28,7 +28,7 @@
+ // and they need all the JNI methods to have JNIEnv* and jclass/jobject as their first two arguments.
+ // The following macro allows to have those arguments when compiling for host while omitting them when
+ // compiling for Android.
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(ARTLET_HOST_ART)
+ #define CRITICAL_JNI_PARAMS
+ #define CRITICAL_JNI_PARAMS_COMMA
+ #else
+diff --git a/frameworks/native/libs/binder/OS_unix_base.cpp b/frameworks/native/libs/binder/OS_unix_base.cpp
+index 0a05083..950678b 100644
+--- a/frameworks/native/libs/binder/OS_unix_base.cpp
++++ b/frameworks/native/libs/binder/OS_unix_base.cpp
+@@ -126,7 +126,7 @@ ssize_t receiveMessageFromSocket(const RpcTransportFd& socket, iovec* iovs, int
+                 .msg_control = msgControlBuf,
+                 .msg_controllen = sizeof(msgControlBuf),
+         };
+-        ssize_t processSize = TEMP_FAILURE_RETRY(recvmsg(socket.fd.get(), &msg, MSG_CMSG_CLOEXEC));
++        ssize_t processSize = TEMP_FAILURE_RETRY(recvmsg(socket.fd.get(), &msg, 0));
+         if (processSize < 0) {
+             return -1;
+         }
+@@ -141,6 +141,10 @@ ssize_t receiveMessageFromSocket(const RpcTransportFd& socket, iovec* iovs, int
+                 size_t fdCount = dataLen / sizeof(int);
+                 ancillaryFds->reserve(ancillaryFds->size() + fdCount);
+                 for (size_t i = 0; i < fdCount; i++) {
++                    if (fcntl(fdBuffer[i], F_SETFD, FD_CLOEXEC) < 0) {
++                        for (; i < fdCount; ++i) close(fdBuffer[i]);
++                        return -1;
++                    }
+                     ancillaryFds->emplace_back(unique_fd(fdBuffer[i]));
+                 }
+                 break;
+diff --git a/frameworks/native/libs/binder/Parcel.cpp b/frameworks/native/libs/binder/Parcel.cpp
+index 0d8ae10..d770085 100644
+--- a/frameworks/native/libs/binder/Parcel.cpp
++++ b/frameworks/native/libs/binder/Parcel.cpp
+@@ -17,7 +17,7 @@
+ #define LOG_TAG "libbinder.Parcel"
+ //#define LOG_NDEBUG 0
+
+-#include <endian.h>
++#include <machine/endian.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <inttypes.h>
+@@ -101,7 +101,7 @@ using binder::unique_fd;
+
+ // many things compile this into prebuilts on the stack
+ #ifdef __LP64__
+-static_assert(sizeof(Parcel) == 120);
++static_assert(sizeof(Parcel) == 128); // Private Darwin build with local refs.
+ #else
+ static_assert(sizeof(Parcel) == 60);
+ #endif
+@@ -340,8 +340,14 @@ status_t Parcel::flattenBinder(const sp<IBinder>& binder) {
+
+     return finishFlattenBinder(binder);
+ #else  // BINDER_WITH_KERNEL_IPC
+-    LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
+-    return INVALID_OPERATION;
++    auto& refs = maybeKernelFields()->localRefs;
++    const size_t pos = mDataPos;
++    status_t status = writeInt32(binder ? 1 : 0);
++    if (status == OK && binder) {
++        if (!refs) refs = std::make_unique<KernelFields::LocalRefs>();
++        refs->emplace(pos, binder);
++    }
++    return status;
+ #endif // BINDER_WITH_KERNEL_IPC
+ }
+
+@@ -458,8 +464,24 @@ status_t Parcel::unflattenBinder(sp<IBinder>* out) const
+     }
+     return BAD_TYPE;
+ #else  // BINDER_WITH_KERNEL_IPC
+-    LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
+-    return INVALID_OPERATION;
++    const auto& refs = maybeKernelFields()->localRefs;
++    if (mDataPos > mDataSize || mDataSize - mDataPos < sizeof(int32_t)) return BAD_VALUE;
++    const size_t pos = mDataPos;
++    mDataPos += sizeof(int32_t);
++    if (refs) {
++        auto it = refs->find(pos);
++        if (it != refs->end()) {
++            auto* binder = std::get_if<sp<IBinder>>(&it->second);
++            if (!binder) return BAD_TYPE;
++            *out = *binder;
++            return OK;
++        }
++    }
++    int32_t marker;
++    memcpy(&marker, mData + pos, sizeof(marker));
++    if (marker != 0) return BAD_VALUE;
++    *out = nullptr;
++    return OK;
+ #endif // BINDER_WITH_KERNEL_IPC
+ }
+
+@@ -603,7 +625,6 @@ status_t Parcel::appendFrom(const Parcel* parcel, size_t offset, size_t len) {
+     }
+
+     status_t err;
+-    const uint8_t* data = parcel->mData;
+     int startPos = mDataPos;
+
+     if (len == 0) {
+@@ -623,6 +644,12 @@ status_t Parcel::appendFrom(const Parcel* parcel, size_t offset, size_t len) {
+         return BAD_VALUE;
+     }
+
++    if (!mAllowFds && !isForRpc()) {
++        bool present = false;
++        if ((err = parcel->hasFileDescriptorsInRange(offset, len, &present)) != OK) return err;
++        if (present) return FDS_NOT_ALLOWED;
++    }
++
+     // Make sure we aren't appending over objects.
+     if (status_t status = validateReadData(mDataPos + len); status != OK) {
+         return status;
+@@ -637,7 +664,8 @@ status_t Parcel::appendFrom(const Parcel* parcel, size_t offset, size_t len) {
+     }
+
+     // append data
+-    memcpy(mData + mDataPos, data + offset, len);
++    // growData can relocate the source when appending part of this same parcel.
++    memmove(mData + mDataPos, parcel->mData + offset, len);
+     mDataPos += len;
+     if (mDataPos > mDataSize) mDataSize = mDataPos;
+
+@@ -724,9 +752,16 @@ status_t Parcel::appendFrom(const Parcel* parcel, size_t offset, size_t len) {
+             kernelFields->mObjectsSorted = false;
+         }
+ #else
+-        LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
+-        (void)kernelFields;
+-        return INVALID_OPERATION;
++        const auto* src = parcel->maybeKernelFields();
++        if (src && src->localRefs) {
++            auto& dst = kernelFields->localRefs;
++            if (!dst) dst = std::make_unique<KernelFields::LocalRefs>();
++            kernelFields->mFdsKnown = false;
++            for (const auto& [pos, ref] : *src->localRefs) {
++                if (pos >= offset && pos + sizeof(int32_t) <= offset + len)
++                    dst->emplace(mDataPos - len + pos - offset, ref);
++            }
++        }
+ #endif // BINDER_WITH_KERNEL_IPC
+     } else {
+         auto* rpcFields = maybeRpcFields();
+@@ -947,8 +982,12 @@ std::vector<int> Parcel::debugReadAllFileDescriptors() const {
+         }
+         setDataPosition(initPosition);
+ #else
+-        LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
+-        (void)kernelFields;
++        if (kernelFields->localRefs) {
++            for (const auto& entry : *kernelFields->localRefs) {
++                if (auto fd = std::get_if<KernelFields::LocalFd>(&entry.second))
++                    ret.push_back((*fd)->get());
++            }
++        }
+ #endif
+     } else if (const auto* rpcFields = maybeRpcFields(); rpcFields && rpcFields->mImpl) {
+         for (const auto& fd : rpcFields->mImpl->mFds) {
+@@ -990,9 +1029,16 @@ status_t Parcel::hasBindersInRange(size_t offset, size_t len, bool* result) cons
+             }
+         }
+ #else
+-        LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
+-        (void)kernelFields;
+-        return INVALID_OPERATION;
++        if (kernelFields->localRefs) {
++            const auto& refs = *kernelFields->localRefs;
++            for (auto it = refs.lower_bound(offset);
++                 it != refs.end() && it->first + sizeof(int32_t) <= limit; ++it) {
++                if (std::holds_alternative<sp<IBinder>>(it->second)) {
++                    *result = true;
++                    break;
++                }
++            }
++        }
+ #endif // BINDER_WITH_KERNEL_IPC
+     } else if (maybeRpcFields()) {
+         return INVALID_OPERATION;
+@@ -1031,9 +1077,16 @@ status_t Parcel::hasFileDescriptorsInRange(size_t offset, size_t len, bool* resu
+             }
+         }
+ #else
+-        LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
+-        (void)kernelFields;
+-        return INVALID_OPERATION;
++        if (kernelFields->localRefs) {
++            const auto& refs = *kernelFields->localRefs;
++            for (auto it = refs.lower_bound(offset);
++                 it != refs.end() && it->first + sizeof(int32_t) <= limit; ++it) {
++                if (std::holds_alternative<KernelFields::LocalFd>(it->second)) {
++                    *result = true;
++                    break;
++                }
++            }
++        }
+ #endif // BINDER_WITH_KERNEL_IPC
+     } else if (const auto* rpcFields = maybeRpcFields()) {
+         for (uint32_t pos : rpcFields->mObjectPositions) {
+@@ -1124,9 +1177,7 @@ status_t Parcel::writeInterfaceToken(const char16_t* str, size_t len) {
+                                                             : IPCThreadState::kUnsetWorkSource);
+         writeInt32(kHeader);
+ #else  // BINDER_WITH_KERNEL_IPC
+-        LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
+-        (void)kernelFields;
+-        return INVALID_OPERATION;
++        (void)kernelFields; // Descriptor only, no driver headers.
+ #endif // BINDER_WITH_KERNEL_IPC
+     }
+
+@@ -1220,10 +1271,8 @@ bool Parcel::enforceInterface(const char16_t* interface,
+             return false;
+         }
+ #else  // BINDER_WITH_KERNEL_IPC
+-        LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
+         (void)threadState;
+         (void)kernelFields;
+-        return false;
+ #endif // BINDER_WITH_KERNEL_IPC
+     }
+
+@@ -1279,7 +1328,7 @@ binder::Status Parcel::enforceNoDataAvail() const {
+ size_t Parcel::objectsCount() const
+ {
+     if (const auto* kernelFields = maybeKernelFields()) {
+-        return kernelFields->mObjectsSize;
++        return kernelFields->localRefs ? kernelFields->localRefs->size() : 0;
+     } else if (auto* rpcFields = maybeRpcFields()) {
+         return rpcFields->mObjectPositions.size();
+     }
+@@ -1767,10 +1816,18 @@ status_t Parcel::writeFileDescriptor(int fd, bool takeOwnership) {
+     obj.cookie = takeOwnership ? 1 : 0;
+     return writeObject(obj, true);
+ #else  // BINDER_WITH_KERNEL_IPC
+-    LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
+-    (void)fd;
+-    (void)takeOwnership;
+-    return INVALID_OPERATION;
++    if (!mAllowFds) return FDS_NOT_ALLOWED;
++    if (!takeOwnership) return writeDupFileDescriptor(fd);
++    // writeDupFileDescriptor retains ownership on failure. Never store the fd
++    // in mData, including for local-only parcels.
++    const size_t pos = mDataPos;
++    if (status_t status = writeInt32(2); status != OK) return status;
++    auto* fields = maybeKernelFields();
++    auto& refs = fields->localRefs;
++    if (!refs) refs = std::make_unique<KernelFields::LocalRefs>();
++    refs->emplace(pos, std::make_shared<unique_fd>(fd));
++    fields->mHasFds = fields->mFdsKnown = true;
++    return OK;
+ #endif // BINDER_WITH_KERNEL_IPC
+ }
+
+@@ -2009,7 +2066,7 @@ restart_write:
+
+     goto restart_write;
+ #else  // BINDER_WITH_KERNEL_IPC
+-    LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
++
+     (void)val;
+     (void)nullMetaData;
+     return INVALID_OPERATION;
+@@ -2126,7 +2183,11 @@ data_unsorted:
+     kernelFields->mObjectsSorted = true;
+     goto data_sorted;
+ #else  // BINDER_WITH_KERNEL_IPC
+-    (void)upperBound;
++    if (kernelFields->localRefs && mDataPos < upperBound) {
++        const auto& refs = *kernelFields->localRefs;
++        auto it = refs.lower_bound(mDataPos >= 3 ? mDataPos - 3 : 0);
++        if (it != refs.end() && it->first < upperBound) return PERMISSION_DENIED;
++    }
+     return NO_ERROR;
+ #endif // BINDER_WITH_KERNEL_IPC
+ }
+@@ -2650,8 +2711,15 @@ int Parcel::readFileDescriptor() const {
+
+     return BAD_TYPE;
+ #else  // BINDER_WITH_KERNEL_IPC
+-    LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
+-    return INVALID_OPERATION;
++    const auto& refs = maybeKernelFields()->localRefs;
++    if (mDataPos > mDataSize || mDataSize - mDataPos < sizeof(int32_t)) return BAD_VALUE;
++    size_t pos = mDataPos;
++    mDataPos += sizeof(int32_t);
++    if (!refs) return BAD_TYPE;
++    auto it = refs->find(pos);
++    if (it == refs->end()) return BAD_TYPE;
++    auto* fd = std::get_if<KernelFields::LocalFd>(&it->second);
++    return fd ? (*fd)->get() : BAD_TYPE;
+ #endif // BINDER_WITH_KERNEL_IPC
+ }
+
+@@ -2916,8 +2984,14 @@ void Parcel::closeFileDescriptors(size_t newObjectsSize) {
+         }
+ #else  // BINDER_WITH_KERNEL_IPC
+         (void)newObjectsSize;
+-        LOG_ALWAYS_FATAL("Binder kernel driver disabled at build time");
+-        (void)kernelFields;
++        if (kernelFields->localRefs) {
++            auto& refs = *kernelFields->localRefs;
++            for (auto it = refs.begin(); it != refs.end();) {
++                if (std::holds_alternative<KernelFields::LocalFd>(it->second)) it = refs.erase(it);
++                else ++it;
++            }
++            kernelFields->mFdsKnown = false;
++        }
+ #endif // BINDER_WITH_KERNEL_IPC
+     } else if (auto* rpcFields = maybeRpcFields()) {
+         if (rpcFields->mImpl) {
+@@ -2947,7 +3021,7 @@ uintptr_t Parcel::ipcObjects() const
+ size_t Parcel::ipcObjectsCount() const
+ {
+     if (const auto* kernelFields = maybeKernelFields()) {
+-        return kernelFields->mObjectsSize;
++        return kernelFields->localRefs ? kernelFields->localRefs->size() : 0;
+     }
+     return 0;
+ }
+@@ -3423,6 +3497,7 @@ status_t Parcel::restartWrite(size_t desired)
+     if (auto* kernelFields = maybeKernelFields()) {
+         free(kernelFields->mObjects);
+         kernelFields->mObjects = nullptr;
++        kernelFields->localRefs.reset();
+         kernelFields->mObjectsSize = kernelFields->mObjectsCapacity = 0;
+         kernelFields->mNextObjectHint = 0;
+         kernelFields->mObjectsSorted = false;
+@@ -3454,6 +3529,11 @@ status_t Parcel::continueWrite(size_t desired)
+     size_t objectsSize =
+             kernelFields ? kernelFields->mObjectsSize : rpcFields->mObjectPositions.size();
+     if (desired < mDataSize) {
++        if (kernelFields && kernelFields->localRefs) {
++            auto& refs = *kernelFields->localRefs;
++            refs.erase(refs.lower_bound(desired >= 3 ? desired - 3 : 0), refs.end());
++            kernelFields->mFdsKnown = false;
++        }
+         if (desired == 0) {
+             objectsSize = 0;
+         } else {
+diff --git a/frameworks/native/libs/binder/RpcServer.cpp b/frameworks/native/libs/binder/RpcServer.cpp
+index 11e6c31..bcaf7a7 100644
+--- a/frameworks/native/libs/binder/RpcServer.cpp
++++ b/frameworks/native/libs/binder/RpcServer.cpp
+@@ -16,6 +16,7 @@
+
+ #define LOG_TAG "libbinder.RpcServer"
+
++#include "darwin_rpc.h"
+ #include <inttypes.h>
+ #include <netinet/tcp.h>
+ #include <poll.h>
+@@ -246,7 +247,7 @@ void RpcServer::start() {
+
+ status_t RpcServer::acceptSocketConnection(const RpcServer& server, RpcTransportFd* out) {
+     RpcTransportFd clientSocket(unique_fd(TEMP_FAILURE_RETRY(
+-            accept4(server.mServer.fd.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK))));
++            darwin::configure(accept(server.mServer.fd.get(), nullptr, nullptr)))));
+     if (!clientSocket.fd.ok()) {
+         int savedErrno = errno;
+         ALOGE("Could not accept4 socket: %s", strerror(savedErrno));
+@@ -654,7 +655,7 @@ status_t RpcServer::setupSocketServer(const RpcSocketAddress& addr) {
+     LOG_ALWAYS_FATAL_IF(hasServer(), "Each RpcServer can only have one server.");
+
+     unique_fd socket_fd(TEMP_FAILURE_RETRY(
+-            socket(addr.addr()->sa_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)));
++            darwin::configure(socket(addr.addr()->sa_family, SOCK_STREAM, 0))));
+     if (!socket_fd.ok()) {
+         int savedErrno = errno;
+         ALOGE("Could not create socket at %s: %s", addr.toString().c_str(), strerror(savedErrno));
+diff --git a/frameworks/native/libs/binder/RpcSession.cpp b/frameworks/native/libs/binder/RpcSession.cpp
+index e7aaec9..da03256 100644
+--- a/frameworks/native/libs/binder/RpcSession.cpp
++++ b/frameworks/native/libs/binder/RpcSession.cpp
+@@ -16,6 +16,7 @@
+
+ #define LOG_TAG "libbinder.RpcSession"
+
++#include "darwin_rpc.h"
+ #include <binder/RpcSession.h>
+
+ #include <inttypes.h>
+@@ -158,7 +159,7 @@ status_t RpcSession::setupUnixDomainSocketBootstrapClient(unique_fd bootstrapFd)
+             mCtx->newTransport(RpcTransportFd(std::move(bootstrapFd)), mShutdownTrigger.get());
+     return setupClient([&](const std::vector<uint8_t>& sessionId, bool incoming) {
+         int socks[2];
+-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, socks) < 0) {
++        if (darwin::socketPair(socks) < 0) {
+             int savedErrno = errno;
+             ALOGE("Failed socketpair: %s", strerror(savedErrno));
+             return -savedErrno;
+@@ -604,7 +605,7 @@ status_t singleSocketConnection(const RpcSocketAddress& addr,
+         if (tries > 0) usleep(10000);
+
+         unique_fd serverFd(TEMP_FAILURE_RETRY(
+-                socket(addr.addr()->sa_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)));
++                darwin::configure(socket(addr.addr()->sa_family, SOCK_STREAM, 0))));
+         if (!serverFd.ok()) {
+             int savedErrno = errno;
+             ALOGE("Could not create socket at %s: %s", addr.toString().c_str(),
+diff --git a/frameworks/native/libs/binder/include/binder/Parcel.h b/frameworks/native/libs/binder/include/binder/Parcel.h
+index 0331691..76a3fc6 100644
+--- a/frameworks/native/libs/binder/include/binder/Parcel.h
++++ b/frameworks/native/libs/binder/include/binder/Parcel.h
+@@ -1377,6 +1377,12 @@ private:
+     // Fields only needed when parcelling for "kernel Binder".
+     struct KernelFields {
+         KernelFields() {}
++        // Local object identity belongs to this parcel, never to the wire bytes.
++        // Only the typed entry conveys authority. appendFrom shares its lifetime,
++        // and every Java read duplicates the descriptor with close-on-exec.
++        using LocalFd = std::shared_ptr<binder::unique_fd>;
++        using LocalRefs = std::map<size_t, std::variant<sp<IBinder>, LocalFd>>;
++        std::unique_ptr<LocalRefs> localRefs;
+         binder_size_t* mObjects = nullptr;
+         size_t mObjectsSize = 0;
+         size_t mObjectsCapacity = 0;
+diff --git a/system/core/libutils/Looper.cpp b/system/core/libutils/Looper.cpp
+index ace43b5..d489bfd 100644
+--- a/system/core/libutils/Looper.cpp
++++ b/system/core/libutils/Looper.cpp
+@@ -18,7 +18,7 @@
+ #endif
+
+ #include <log/log.h>
+-#include <sys/eventfd.h>
++#include <fcntl.h>
+ #include <utils/Looper.h>
+ #include <atomic>
+ #include <cinttypes>
+@@ -82,8 +82,14 @@ Looper::Looper(bool allowNonCallbacks)
+       mNextRequestSeq(WAKE_EVENT_FD_SEQ + 1),
+       mResponseIndex(0),
+       mNextMessageUptime(LLONG_MAX) {
+-    mWakeEventFd.reset(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+-    LOG_ALWAYS_FATAL_IF(mWakeEventFd.get() < 0, "Could not make wake event fd: %s", strerror(errno));
++    int wake[2];
++    LOG_ALWAYS_FATAL_IF(pipe(wake) != 0, "wake pipe: %s", strerror(errno));
++    for (int fd : wake) {
++        LOG_ALWAYS_FATAL_IF(fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
++                            fcntl(fd, F_SETFL, O_NONBLOCK) < 0, "wake fcntl: %s", strerror(errno));
++    }
++    mWakeEventFd.reset(wake[0]);
++    mWakeWriteFd.reset(wake[1]);
+
+     std::scoped_lock _l(mLock);
+     rebuildEpollLocked();
+@@ -416,11 +422,11 @@ void Looper::wake() {
+ #endif
+
+     uint64_t inc = 1;
+-    ssize_t nWrite = TEMP_FAILURE_RETRY(write(mWakeEventFd.get(), &inc, sizeof(uint64_t)));
++    ssize_t nWrite = TEMP_FAILURE_RETRY(write(mWakeWriteFd.get(), &inc, sizeof(uint64_t)));
+     if (nWrite != sizeof(uint64_t)) {
+         if (errno != EAGAIN) {
+             LOG_ALWAYS_FATAL("Could not write wake signal to fd %d (returned %zd): %s",
+-                             mWakeEventFd.get(), nWrite, strerror(errno));
++                             mWakeWriteFd.get(), nWrite, strerror(errno));
+         }
+     }
+ }
+@@ -430,8 +436,8 @@ void Looper::awoken() {
+     ALOGD("%p ~ awoken", this);
+ #endif
+
+-    uint64_t counter;
+-    TEMP_FAILURE_RETRY(read(mWakeEventFd.get(), &counter, sizeof(uint64_t)));
++    uint64_t counter[128];
++    TEMP_FAILURE_RETRY(read(mWakeEventFd.get(), counter, sizeof(counter)));
+ }
+
+ int Looper::addFd(int fd, int ident, int events, Looper_callbackFunc callback, void* data) {
+diff --git a/system/core/libutils/Timers.cpp b/system/core/libutils/Timers.cpp
+index 98082c9..fc1eb78 100644
+--- a/system/core/libutils/Timers.cpp
++++ b/system/core/libutils/Timers.cpp
+@@ -29,12 +29,12 @@ static void checkClockId(int clock) {
+     LOG_ALWAYS_FATAL_IF(clock < 0 || clock >= clock_id_max, "invalid clock id");
+ }
+
+-#if defined(__linux__)
++#if defined(__linux__) || defined(__APPLE__)
+ nsecs_t systemTime(int clock) {
+     checkClockId(clock);
+     static constexpr clockid_t clocks[] = {CLOCK_REALTIME, CLOCK_MONOTONIC,
+                                            CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID,
+-                                           CLOCK_BOOTTIME};
++                                           CLOCK_MONOTONIC};
+     static_assert(clock_id_max == arraysize(clocks));
+     timespec t = {};
+     clock_gettime(clocks[clock], &t);
+diff --git a/system/core/libutils/include/utils/Looper.h b/system/core/libutils/include/utils/Looper.h
+index a910420..11cff6f 100644
+--- a/system/core/libutils/include/utils/Looper.h
++++ b/system/core/libutils/include/utils/Looper.h
+@@ -17,7 +17,7 @@
+ #ifndef UTILS_LOOPER_H
+ #define UTILS_LOOPER_H
+
+-#include <sys/epoll.h>
++#include "darwin_poller.h"
+ #include <utils/RefBase.h>
+ #include <utils/Timers.h>
+ #include <utils/Vector.h>
+@@ -490,7 +490,8 @@ public:
+
+     const bool mAllowNonCallbacks; // immutable
+
+-    android::base::unique_fd mWakeEventFd;  // immutable
++    android::base::unique_fd mWakeEventFd;
++    android::base::unique_fd mWakeWriteFd;
+     mutable std::mutex mLock;
+
+     std::vector<MessageEnvelope> mMessageEnvelopes GUARDED_BY(mLock);

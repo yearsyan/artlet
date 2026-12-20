@@ -1,0 +1,2155 @@
+diff --git a/art/libartbase/base/endian_utils.h b/art/libartbase/base/endian_utils.h
+index 414668c..582244f 100644
+--- a/art/libartbase/base/endian_utils.h
++++ b/art/libartbase/base/endian_utils.h
+@@ -18,7 +18,14 @@
+ #define ART_LIBARTBASE_BASE_ENDIAN_UTILS_H_
+
+ #include <stdint.h>
++#ifdef __APPLE__
++#include <libkern/OSByteOrder.h>
++#define htobe16 OSSwapHostToBigInt16
++#define htobe32 OSSwapHostToBigInt32
++#define htobe64 OSSwapHostToBigInt64
++#else
+ #include <endian.h>
++#endif
+ #include <vector>
+
+ namespace art {
+diff --git a/art/libartbase/base/globals.h b/art/libartbase/base/globals.h
+index 3ecde7d..5c5b0a6 100644
+--- a/art/libartbase/base/globals.h
++++ b/art/libartbase/base/globals.h
+@@ -18,6 +18,9 @@
+ #define ART_LIBARTBASE_BASE_GLOBALS_H_
+
+ #include <stddef.h>
++#if defined(__APPLE__) || defined(__linux__)
++#include <unistd.h>
++#endif
+ #include <stdint.h>
+
+ #include "base/macros.h"
+@@ -126,7 +129,7 @@ static constexpr bool kHostStaticBuildEnabled = false;
+ #ifdef ART_PAGE_SIZE_AGNOSTIC
+ inline ALWAYS_INLINE size_t GetPageSizeSlow() {
+   static_assert(kPageSizeAgnostic, "The dynamic version is only for page size agnostic build");
+-#ifdef __linux__
++#if defined(__linux__) || defined(__APPLE__)
+   static const size_t page_size = sysconf(_SC_PAGE_SIZE);
+ #else
+   static const size_t page_size = 4096;
+diff --git a/art/libartbase/base/heap_reference.h b/art/libartbase/base/heap_reference.h
+new file mode 100644
+index 0000000..0b2ccee
+--- /dev/null
++++ b/art/libartbase/base/heap_reference.h
+@@ -0,0 +1,73 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef ART_LIBARTBASE_BASE_HEAP_REFERENCE_H_
++#define ART_LIBARTBASE_BASE_HEAP_REFERENCE_H_
++
++#include <cstddef>
++#include <cstdint>
++
++#include "globals.h"
++#include "logging.h"
++#include "macros.h"
++
++namespace art {
++
++// An immutable process-wide window, single Runtime, no serialized heap images.
++// The upper bound is exclusive. The first actual host page remains PROT_NONE.
++constexpr uint64_t kHeapReferenceWindowSize = uint64_t{1} << 32;
++
++#ifdef ART_HEAP_BASE_RELATIVE
++EXPORT uintptr_t HeapReferenceBase();
++EXPORT size_t HeapReferencePageSize();
++#else
++inline uintptr_t HeapReferenceBase() { return 0u; }
++inline size_t HeapReferencePageSize() { return GetPageSizeSlow(); }
++#endif
++
++// This codec does not poison. HeapReference applies poisoning to encoded bits;
++// StackReference, GcRoot and reference-valued DEX registers use these bits directly.
++inline uint32_t EncodeHeapReference(const void* ptr) {
++  if (ptr == nullptr) {
++    return 0u;
++  }
++  uintptr_t value = reinterpret_cast<uintptr_t>(ptr);
++#ifdef ART_HEAP_BASE_RELATIVE
++  uintptr_t base = HeapReferenceBase();
++  CHECK_GT(base, UINT32_MAX);
++  CHECK_GE(value, base + HeapReferencePageSize());
++  CHECK_LT(value - base, kHeapReferenceWindowSize);
++  value -= base;
++#endif
++  CHECK_LE(value, UINT32_MAX);
++  return static_cast<uint32_t>(value);
++}
++
++template <typename T>
++inline T* DecodeHeapReference(uint32_t ref) {
++  if (ref == 0u) {
++    return nullptr;
++  }
++#ifdef ART_HEAP_BASE_RELATIVE
++  CHECK_GE(ref, HeapReferencePageSize());
++  CHECK_GT(HeapReferenceBase(), UINT32_MAX);
++#endif
++  return reinterpret_cast<T*>(HeapReferenceBase() + static_cast<uintptr_t>(ref));
++}
++
++}  // namespace art
++
++#endif  // ART_LIBARTBASE_BASE_HEAP_REFERENCE_H_
+diff --git a/art/libartbase/base/mem_map.cc b/art/libartbase/base/mem_map.cc
+index d4f0049..ebac928 100644
+--- a/art/libartbase/base/mem_map.cc
++++ b/art/libartbase/base/mem_map.cc
+@@ -18,6 +18,9 @@
+
+ #include <inttypes.h>
+ #include <stdlib.h>
++#if defined(ART_HEAP_BASE_RELATIVE)
++#include <unistd.h>
++#endif
+ #if !defined(ANDROID_OS) && !defined(__Fuchsia__) && !defined(_WIN32)
+ #include <sys/resource.h>
+ #endif
+@@ -36,6 +39,7 @@
+ #include "android-base/unique_fd.h"
+ #include "bit_utils.h"
+ #include "globals.h"
++#include "heap_reference.h"
+ #include "logging.h"  // For VLOG_IS_ON.
+ #include "memory_tool.h"
+ #include "mman.h"  // For the PROT_* and MAP_* constants.
+@@ -94,6 +98,161 @@ std::mutex* MemMap::mem_maps_lock_ = nullptr;
+ size_t MemMap::page_size_ = 0;
+ #endif
+
++#ifdef ART_HEAP_BASE_RELATIVE
++namespace {
++uintptr_t g_heap_reference_base = 0u;
++size_t g_heap_reference_page_size = 0u;
++std::mutex g_heap_window_lock;
++// Free intervals stay mapped PROT_NONE. Allocation/remapping never opens a hole
++// that a concurrent, unrelated mmap could claim. Values are byte lengths.
++std::map<uintptr_t, size_t> g_heap_window_free;
++}  // namespace
++
++uintptr_t HeapReferenceBase() { return g_heap_reference_base; }
++size_t HeapReferencePageSize() { return g_heap_reference_page_size; }
++
++void MemMap::InitHeapReferenceWindow() {
++  std::lock_guard<std::mutex> lock(g_heap_window_lock);
++  if (g_heap_reference_base != 0u) {
++    return;
++  }
++  long page_size = sysconf(_SC_PAGESIZE);
++  CHECK_GT(page_size, 0);
++  CHECK(IsPowerOfTwo(static_cast<size_t>(page_size)));
++  CHECK_EQ(static_cast<size_t>(page_size), GetPageSize());
++  void* reservation = TargetMMap(nullptr, kHeapReferenceWindowSize, PROT_NONE,
++                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  CHECK(reservation != MAP_FAILED) << "Reserve ART reference window: " << strerror(errno);
++  uintptr_t base = reinterpret_cast<uintptr_t>(reservation);
++  CHECK_GT(base, UINT32_MAX) << "ART requires a high-address heap";
++  CHECK_LE(base, UINTPTR_MAX - kHeapReferenceWindowSize);
++  CHECK(IsAlignedParam(base, static_cast<size_t>(page_size)));
++  g_heap_reference_page_size = static_cast<size_t>(page_size);
++  g_heap_window_free.emplace(base + page_size, kHeapReferenceWindowSize - page_size);
++  // Publication precedes Runtime initialization and all managed worker threads.
++  g_heap_reference_base = base;
++  LOG(INFO) << "ART reference window [" << reservation << ", "
++            << reinterpret_cast<void*>(base + kHeapReferenceWindowSize)
++            << "), host page " << page_size;
++}
++
++void* MemMap::MapHeapReferenceWindow(void* addr, size_t length, int prot,
++                                   int flags, int fd, off_t offset) {
++  std::lock_guard<std::mutex> lock(g_heap_window_lock);
++  CHECK_NE(g_heap_reference_base, 0u);
++  uintptr_t start = reinterpret_cast<uintptr_t>(addr);
++  uintptr_t limit = g_heap_reference_base + kHeapReferenceWindowSize;
++  const size_t page = g_heap_reference_page_size;
++  if (length == 0u || !IsAlignedParam(length, page) ||
++      !IsAlignedParam(start, page) || !IsAlignedParam(offset, page)) {
++    errno = EINVAL;
++    return MAP_FAILED;
++  }
++  if (addr != nullptr && (start < g_heap_reference_base + page ||
++                         start >= limit || length > limit - start)) {
++    errno = ENOMEM;
++    return MAP_FAILED;
++  }
++#ifdef MAP_32BIT
++  flags &= ~MAP_32BIT;
++#endif
++  if ((flags & MAP_FIXED) != 0) {
++    // Remap only a subrange already allocated to a MemMap, never a free range.
++    if (addr == nullptr) {
++      errno = EINVAL;
++      return MAP_FAILED;
++    }
++    auto next = g_heap_window_free.lower_bound(start);
++    if ((next != g_heap_window_free.end() && next->first < start + length) ||
++        (next != g_heap_window_free.begin() &&
++         std::prev(next)->first + std::prev(next)->second > start)) {
++      errno = EINVAL;
++      return MAP_FAILED;
++    }
++    return TargetMMap(addr, length, prot, flags, fd, offset);
++  }
++  auto slot = g_heap_window_free.end();
++  if (addr == nullptr) {
++    for (auto it = g_heap_window_free.begin(); it != g_heap_window_free.end(); ++it) {
++      if (it->second >= length) {
++        slot = it;
++        start = it->first;
++        break;
++      }
++    }
++  } else {
++    auto next = g_heap_window_free.upper_bound(start);
++    if (next != g_heap_window_free.begin()) {
++      auto it = std::prev(next);
++      if (start - it->first <= it->second && length <= it->second - (start - it->first)) {
++        slot = it;
++      }
++    }
++  }
++  if (slot == g_heap_window_free.end()) {
++    errno = ENOMEM;
++    return MAP_FAILED;
++  }
++  void* actual = TargetMMap(reinterpret_cast<void*>(start), length, prot,
++                           flags | MAP_FIXED, fd, offset);
++  if (actual == MAP_FAILED) {
++    return MAP_FAILED;
++  }
++  CHECK_EQ(reinterpret_cast<uintptr_t>(actual), start);
++  uintptr_t old_start = slot->first;
++  uintptr_t old_end = old_start + slot->second;
++  g_heap_window_free.erase(slot);
++  if (old_start < start) {
++    g_heap_window_free.emplace(old_start, start - old_start);
++  }
++  if (start + length < old_end) {
++    g_heap_window_free.emplace(start + length, old_end - start - length);
++  }
++  return actual;
++}
++#endif  // ART_HEAP_BASE_RELATIVE
++
++int MemMap::UnmapInternal(void* start, size_t len) {
++#ifdef ART_HEAP_BASE_RELATIVE
++  uintptr_t address = reinterpret_cast<uintptr_t>(start);
++  const uintptr_t base = g_heap_reference_base;
++  if (base != 0u && address >= base && address < base + kHeapReferenceWindowSize) {
++    std::lock_guard<std::mutex> lock(g_heap_window_lock);
++    const size_t page = g_heap_reference_page_size;
++    if (address < base + page || len == 0u || len > base + kHeapReferenceWindowSize - address ||
++        !IsAlignedParam(address, page) || !IsAlignedParam(len, page)) {
++      errno = EINVAL;
++      return -1;
++    }
++    auto next = g_heap_window_free.lower_bound(address);
++    CHECK(next == g_heap_window_free.end() || next->first >= address + len);
++    CHECK(next == g_heap_window_free.begin() ||
++          std::prev(next)->first + std::prev(next)->second <= address);
++    void* actual = TargetMMap(start, len, PROT_NONE,
++                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
++    if (actual == MAP_FAILED) {
++      return -1;
++    }
++    CHECK_EQ(actual, start);
++    if (next != g_heap_window_free.end() && next->first == address + len) {
++      len += next->second;
++      next = g_heap_window_free.erase(next);
++    }
++    if (next != g_heap_window_free.begin()) {
++      auto previous = std::prev(next);
++      if (previous->first + previous->second == address) {
++        previous->second += len;
++        return 0;
++      }
++    }
++    g_heap_window_free.emplace(address, len);
++    return 0;
++  }
++#endif
++  return TargetMUnmap(start, len);
++}
++
++
+ #if USE_ART_LOW_4G_ALLOCATOR
+ // Handling mem_map in 32b address range for 64b architectures that do not support MAP_32BIT.
+
+@@ -203,7 +362,7 @@ bool MemMap::CheckMapRequest(uint8_t* expected_ptr, void* actual_ptr, size_t byt
+   }
+
+   // We asked for an address but didn't get what we wanted, all paths below here should fail.
+-  int result = TargetMUnmap(actual_ptr, byte_count);
++  int result = UnmapInternal(actual_ptr, byte_count);
+   if (result == -1) {
+     PLOG(WARNING) << StringPrintf("munmap(%p, %zd) failed", actual_ptr, byte_count);
+   }
+@@ -270,7 +429,7 @@ void* MemMap::TryMemMapLow4GB(void* ptr,
+     // Since we didn't use MAP_FIXED the kernel may have mapped it somewhere not in the low
+     // 4GB. If this is the case, unmap and retry.
+     if (reinterpret_cast<uintptr_t>(actual) + page_aligned_byte_count >= 4 * GB) {
+-      TargetMUnmap(actual, page_aligned_byte_count);
++      UnmapInternal(actual, page_aligned_byte_count);
+       actual = MAP_FAILED;
+     }
+   }
+@@ -749,7 +908,7 @@ void MemMap::DoReset() {
+   if (!reuse_) {
+     MEMORY_TOOL_MAKE_UNDEFINED(base_begin_, base_size_);
+     if (!already_unmapped_) {
+-      int result = TargetMUnmap(base_begin_, real_base_size);
++      int result = UnmapInternal(base_begin_, real_base_size);
+       if (result == -1) {
+         PLOG(FATAL) << "munmap failed";
+       }
+@@ -1137,6 +1296,9 @@ void MemMap::Init() {
+   gMaps = new Maps;
+
+   TargetMMapInit();
++#ifdef ART_HEAP_BASE_RELATIVE
++  InitHeapReferenceWindow();
++#endif
+ }
+
+ bool MemMap::IsInitialized() { return mem_maps_lock_ != nullptr; }
+@@ -1173,7 +1335,7 @@ void MemMap::SetSize(size_t new_size) {
+       reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(BaseBegin()) +
+                               new_base_size),
+       base_size_ - new_base_size);
+-  CHECK_EQ(TargetMUnmap(reinterpret_cast<void*>(
++  CHECK_EQ(UnmapInternal(reinterpret_cast<void*>(
+                         reinterpret_cast<uintptr_t>(BaseBegin()) + new_base_size),
+                         base_size_ - new_base_size), 0)
+                         << new_base_size << " " << base_size_;
+@@ -1280,6 +1442,11 @@ void* MemMap::MapInternal(void* addr,
+                           int fd,
+                           off_t offset,
+                           bool low_4gb) {
++#ifdef ART_HEAP_BASE_RELATIVE
++  if (low_4gb) {
++    return MapHeapReferenceWindow(addr, length, prot, flags, fd, offset);
++  }
++#endif
+ #ifdef __LP64__
+   // When requesting low_4g memory and having an expectation, the requested range should fit into
+   // 4GB.
+@@ -1321,7 +1488,7 @@ void* MemMap::MapInternal(void* addr,
+     if (orig_prot != prot_non_exec) {
+       if (mprotect(actual, length, orig_prot) != 0) {
+         PLOG(ERROR) << "Could not protect to requested prot: " << orig_prot;
+-        TargetMUnmap(actual, length);
++        UnmapInternal(actual, length);
+         errno = ENOMEM;
+         return MAP_FAILED;
+       }
+@@ -1467,7 +1634,7 @@ void MemMap::AlignBy(size_t alignment, bool align_both_ends) {
+   CHECK_LE(base_begin, aligned_base_begin);
+   if (base_begin < aligned_base_begin) {
+     MEMORY_TOOL_MAKE_UNDEFINED(base_begin, aligned_base_begin - base_begin);
+-    CHECK_EQ(TargetMUnmap(base_begin, aligned_base_begin - base_begin), 0)
++    CHECK_EQ(UnmapInternal(base_begin, aligned_base_begin - base_begin), 0)
+         << "base_begin=" << reinterpret_cast<void*>(base_begin)
+         << " aligned_base_begin=" << reinterpret_cast<void*>(aligned_base_begin);
+   }
+@@ -1483,7 +1650,7 @@ void MemMap::AlignBy(size_t alignment, bool align_both_ends) {
+     CHECK_GE(aligned_base_size, alignment);
+     if (aligned_base_end < base_end) {
+       MEMORY_TOOL_MAKE_UNDEFINED(aligned_base_end, base_end - aligned_base_end);
+-      CHECK_EQ(TargetMUnmap(aligned_base_end, base_end - aligned_base_end), 0)
++      CHECK_EQ(UnmapInternal(aligned_base_end, base_end - aligned_base_end), 0)
+           << "base_end=" << reinterpret_cast<void*>(base_end)
+           << " aligned_base_end=" << reinterpret_cast<void*>(aligned_base_end);
+     }
+diff --git a/art/libartbase/base/mem_map.h b/art/libartbase/base/mem_map.h
+index faeaa98..e60f933 100644
+--- a/art/libartbase/base/mem_map.h
++++ b/art/libartbase/base/mem_map.h
+@@ -420,6 +420,15 @@ class MemMap {
+                                              off_t offset)
+       REQUIRES(!MemMap::mem_maps_lock_);
+
++  // Low-4GB requests denote reference-addressable storage in the Darwin high-heap
++  // configuration. OS wrappers below remain raw mmap/munmap operations.
++  static int UnmapInternal(void* start, size_t len);
++#ifdef ART_HEAP_BASE_RELATIVE
++  static void InitHeapReferenceWindow();
++  static void* MapHeapReferenceWindow(void* addr, size_t length, int prot,
++                                    int flags, int fd, off_t offset);
++#endif
++
+   // Release memory owned by a reservation mapping.
+   void ReleaseReservedMemory(size_t byte_count);
+
+diff --git a/art/libartbase/base/membarrier.h b/art/libartbase/base/membarrier.h
+index 913338d..54fad40 100644
+--- a/art/libartbase/base/membarrier.h
++++ b/art/libartbase/base/membarrier.h
+@@ -25,6 +25,14 @@
+
+ #include <linux/membarrier.h>
+
++#elif defined(__APPLE__)
++// Command identifiers only. The existing non-Linux implementation fails with ENOSYS.
++enum {
++  MEMBARRIER_CMD_PRIVATE_EXPEDITED = 1 << 3,
++  MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED = 1 << 4,
++  MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE = 1 << 5,
++  MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE = 1 << 6,
++};
+ #endif  // __has_include(<sys/membarrier.h>)
+
+ namespace art {
+diff --git a/art/libartbase/base/pidfd.h b/art/libartbase/base/pidfd.h
+index 965a1a8..8621c53 100644
+--- a/art/libartbase/base/pidfd.h
++++ b/art/libartbase/base/pidfd.h
+@@ -17,6 +17,7 @@
+ #ifndef ART_LIBARTBASE_BASE_PIDFD_H_
+ #define ART_LIBARTBASE_BASE_PIDFD_H_
+
++#include <cerrno>
+ #include <cstdint>
+ #include <cstdio>
+
+@@ -33,6 +34,12 @@ namespace art {
+ [[maybe_unused]] static android::base::unique_fd PidfdOpen(pid_t pid, uint32_t flags) {
+ #ifdef __BIONIC__
+   return android::base::unique_fd(pidfd_open(pid, flags));
++#elif defined(__APPLE__)
++  // The caller falls back to waitid on platforms without pidfds.
++  (void)pid;
++  (void)flags;
++  errno = ENOSYS;
++  return android::base::unique_fd();
+ #else
+   // There is no glibc wrapper for pidfd_open.
+   return android::base::unique_fd(syscall(SYS_pidfd_open, pid, flags));
+diff --git a/art/libelffile/elf/elf_utils.h b/art/libelffile/elf/elf_utils.h
+index 0660e51..4664d1f 100644
+--- a/art/libelffile/elf/elf_utils.h
++++ b/art/libelffile/elf/elf_utils.h
+@@ -60,8 +60,10 @@ struct ElfTypes64 {
+ // Only bionic has ELF class generic macros; glibc/musl require you to specify
+ // ELF32 or ELF64, even though they're the same, and that makes call sites look
+ // misleadingly class-specific.
+-#ifndef __BIONIC__
++#ifndef ELF_ST_BIND
+ #define ELF_ST_BIND(x) ELF64_ST_BIND(x)
++#endif
++#ifndef ELF_ST_TYPE
+ #define ELF_ST_TYPE(x) ELF64_ST_TYPE(x)
+ #endif
+
+diff --git a/art/libprofile/profile/profile_compilation_info.cc b/art/libprofile/profile/profile_compilation_info.cc
+index d65e333..618add7 100644
+--- a/art/libprofile/profile/profile_compilation_info.cc
++++ b/art/libprofile/profile/profile_compilation_info.cc
+@@ -67,6 +67,10 @@
+ #include "android-modules-utils/sdk_level.h"
+ #endif
+
++#if defined(__APPLE__)
++static_assert(sizeof(off_t) == sizeof(int64_t));
++#define lseek64 lseek
++#endif
+ namespace art {
+
+ const uint8_t ProfileCompilationInfo::kProfileMagic[] = { 'p', 'r', 'o', '\0' };
+diff --git a/art/runtime/arch/arm64/context_arm64.cc b/art/runtime/arch/arm64/context_arm64.cc
+index 9b5afb5..05ca9b2 100644
+--- a/art/runtime/arch/arm64/context_arm64.cc
++++ b/art/runtime/arch/arm64/context_arm64.cc
+@@ -33,7 +33,7 @@ extern "C" __attribute__((weak)) void __hwasan_handle_longjmp(const void* sp_dst
+ namespace art HIDDEN {
+ namespace arm64 {
+
+-static constexpr uint64_t gZero = 0;
++static constexpr uintptr_t gZero = 0;
+
+ void Arm64Context::Reset() {
+   std::fill_n(gprs_, arraysize(gprs_), nullptr);
+@@ -83,7 +83,7 @@ void Arm64Context::SetFPR(uint32_t reg, uintptr_t value) {
+
+ void Arm64Context::SmashCallerSaves() {
+   // This needs to be 0 because we want a null/zero return value.
+-  gprs_[X0] = const_cast<uint64_t*>(&gZero);
++  gprs_[X0] = const_cast<uintptr_t*>(&gZero);
+   gprs_[X1] = nullptr;
+   gprs_[X2] = nullptr;
+   gprs_[X3] = nullptr;
+@@ -163,9 +163,11 @@ void Arm64Context::CopyContextTo(uintptr_t* gprs, uintptr_t* fprs) {
+   if (android_mallopt(M_MEMTAG_STACK_IS_ON, &memtag_stack, sizeof(memtag_stack)) && memtag_stack)
+     untag_memory(__builtin_frame_address(0), reinterpret_cast<void*>(gprs[SP]));
+ #endif
++#if !defined(__APPLE__) || __has_feature(hwaddress_sanitizer)
+   // Tell HWASan about the new stack top.
+   if (__hwasan_handle_longjmp != nullptr)
+     __hwasan_handle_longjmp(reinterpret_cast<void*>(gprs[SP]));
++#endif
+   // The Marking Register will be updated after return by art_quick_do_long_jump.
+ }
+
+diff --git a/art/runtime/arch/arm64/context_arm64.h b/art/runtime/arch/arm64/context_arm64.h
+index c537365..50d2ab8 100644
+--- a/art/runtime/arch/arm64/context_arm64.h
++++ b/art/runtime/arch/arm64/context_arm64.h
+@@ -95,7 +95,7 @@ class Arm64Context final : public Context {
+   // Pointers to register locations, initialized to null or the specific registers below. We need
+   // an additional one for the PC.
+   uintptr_t* gprs_[kNumberOfXRegisters + 1];
+-  uint64_t * fprs_[kNumberOfDRegisters];
++  uintptr_t* fprs_[kNumberOfDRegisters];
+   // Hold values for sp, pc and arg0 if they are not located within a stack frame.
+   uintptr_t sp_, pc_, arg0_;
+ };
+diff --git a/art/runtime/arch/arm64/darwin_signal_context.h b/art/runtime/arch/arm64/darwin_signal_context.h
+new file mode 100644
+index 0000000..c0a3815
+--- /dev/null
++++ b/art/runtime/arch/arm64/darwin_signal_context.h
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <sys/ucontext.h>
++#include <stdint.h>
++
++#if !defined(__APPLE__) || !defined(__aarch64__) || defined(__arm64e__)
++#error This register view targets Darwin arm64 without pointer authentication in the saved context
++#endif
++
++namespace art::darwin {
++// A borrowed view. Keep PC/SP and the integer registers as references so that
++// updates made by ART are reflected in the kernel-supplied signal frame.
++struct Arm64SignalContext {
++  struct Registers {
++    mcontext_t frame;
++    uint64_t& operator[](unsigned reg) const {
++      if (reg < 29) return frame->__ss.__x[reg];
++      if (reg == 29) return frame->__ss.__fp;
++      if (reg == 30) return frame->__ss.__lr;
++      __builtin_trap();
++    }
++  };
++  explicit Arm64SignalContext(mcontext_t frame) :
++      regs{frame}, sp(frame->__ss.__sp), pc(frame->__ss.__pc),
++      fault_address(frame->__es.__far) {}
++  const Arm64SignalContext* operator->() const { return this; }
++  Registers regs;
++  uint64_t& sp;
++  uint64_t& pc;
++  uint64_t& fault_address;
++};
++} // namespace art::darwin
+diff --git a/art/runtime/arch/arm64/fault_handler_arm64.cc b/art/runtime/arch/arm64/fault_handler_arm64.cc
+index 985a323..308b961 100644
+--- a/art/runtime/arch/arm64/fault_handler_arm64.cc
++++ b/art/runtime/arch/arm64/fault_handler_arm64.cc
+@@ -15,6 +15,9 @@
+  */
+
+ #include <sys/ucontext.h>
++#ifdef __APPLE__
++#include "darwin_signal_context.h"
++#endif
+
+ #include "arch/arm64/faulting_slow_path_arm64.h"
+ #include "arch/instruction_set.h"
+@@ -44,7 +47,16 @@ extern "C" void art_quick_throw_class_cast_from_signal();
+
+ namespace art HIDDEN {
+
++static inline auto SavedContext(ucontext_t* uc) {
++#ifdef __APPLE__
++  return darwin::Arm64SignalContext(uc->uc_mcontext);
++#else
++  return &uc->uc_mcontext;
++#endif
++}
++
+ uintptr_t FaultManager::GetFaultPc(siginfo_t* siginfo, void* context) {
++#if !defined(__APPLE__)
+   // SEGV_MTEAERR (Async MTE fault) is delivered at an arbitrary point after the actual fault.
+   // Register contents, including PC and SP, are unrelated to the fault and can only confuse ART
+   // signal handlers.
+@@ -53,8 +65,9 @@ uintptr_t FaultManager::GetFaultPc(siginfo_t* siginfo, void* context) {
+     return 0u;
+   }
+
++#endif
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  auto mc = SavedContext(uc);
+   if (mc->sp == 0) {
+     VLOG(signals) << "Missing SP";
+     return 0u;
+@@ -64,7 +77,7 @@ uintptr_t FaultManager::GetFaultPc(siginfo_t* siginfo, void* context) {
+
+ uintptr_t FaultManager::GetFaultSp(void* context) {
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  auto mc = SavedContext(uc);
+   return mc->sp;
+ }
+
+@@ -84,7 +97,7 @@ bool NullPointerHandler::Action([[maybe_unused]] int sig, siginfo_t* info, void*
+   // that the handler can get the needed data from the Nterp frame.
+
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  auto mc = SavedContext(uc);
+   ArtMethod** sp = reinterpret_cast<ArtMethod**>(mc->sp);
+   uintptr_t return_pc = mc->pc + 4u;
+   if (!IsValidMethod(*sp) || !IsValidReturnPc(sp, return_pc)) {
+@@ -126,7 +139,7 @@ bool SuspensionHandler::Action([[maybe_unused]] int sig,
+       0xf9400000 | (kSuspendCheckRegister << 5) | (kSuspendCheckRegister << 0);
+
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  auto mc = SavedContext(uc);
+
+   if (OatQuickMethodHeader::IsNterpPc(mc->pc)) {
+     // Interpreter does not do suspend check through the exception handler
+@@ -167,7 +180,7 @@ void FaultManager::SuspendFaster(siginfo_t* info, void* context) {
+     return;
+   }
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  auto mc = SavedContext(uc);
+   mc->regs[kSuspendCheckRegister] = reinterpret_cast<uintptr_t>(static_cast<void*>(nullptr));
+   VLOG(signals) << "Accelerating suspension";
+ }
+@@ -179,9 +192,9 @@ bool StackOverflowHandler::Action([[maybe_unused]] int sig,
+   // stay in sync.
+
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  auto mc = SavedContext(uc);
+   VLOG(signals) << "stack overflow handler with sp at " << std::hex << &uc;
+-  VLOG(signals) << "sigcontext: " << std::hex << mc;
++  VLOG(signals) << "ucontext: " << std::hex << uc;
+
+   uintptr_t sp = mc->sp;
+   VLOG(signals) << "sp: " << std::hex << sp;
+@@ -214,7 +227,7 @@ bool StackOverflowHandler::Action([[maybe_unused]] int sig,
+ bool FaultingSlowPathHandler::Action([[maybe_unused]] int sig, siginfo_t* info, void* context) {
+   uint32_t* instructions = reinterpret_cast<uint32_t*>(info->si_addr);
+   ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+-  mcontext_t* mc = reinterpret_cast<mcontext_t*>(&uc->uc_mcontext);
++  auto mc = SavedContext(uc);
+
+   constexpr uint32_t kUdfImmMask = 0xffff;
+   constexpr uint32_t kUdfImmFixedMask = 0xffff0000;
+diff --git a/art/runtime/base/mutex-inl.h b/art/runtime/base/mutex-inl.h
+index 9b8c803..9b2c45c 100644
+--- a/art/runtime/base/mutex-inl.h
++++ b/art/runtime/base/mutex-inl.h
+@@ -26,7 +26,9 @@
+ #include "base/value_object.h"
+ #include "thread.h"
+
+-#if ART_USE_FUTEXES
++#if defined(__APPLE__)
++#include "art_apple/futex.h"
++#elif ART_USE_FUTEXES
+ #include <linux/futex.h>
+ #include <sys/syscall.h>
+ #endif  // ART_USE_FUTEXES
+@@ -42,7 +44,12 @@ static inline int futex(uint32_t* uaddr,
+                         const struct timespec* timeout,
+                         uint32_t* uaddr2,
+                         uint32_t val3) {
++#ifdef __APPLE__
++  return apple::Futex(reinterpret_cast<int*>(uaddr), op, val, timeout,
++                      reinterpret_cast<int*>(uaddr2), val3);
++#else
+   return syscall(SYS_futex, uaddr, op, val, timeout, uaddr2, val3);
++#endif
+ }
+
+ // ReaderWriterMutex treats it state as signed, which is fine.
+@@ -52,7 +59,7 @@ static inline int futex(int32_t* uaddr,
+                         const struct timespec* timeout,
+                         uint32_t* uaddr2,
+                         uint32_t val3) {
+-  return syscall(SYS_futex, reinterpret_cast<uint32_t*>(uaddr), op, val, timeout, uaddr2, val3);
++  return futex(reinterpret_cast<uint32_t*>(uaddr), op, val, timeout, uaddr2, val3);
+ }
+ #endif  // ART_USE_FUTEXES
+
+diff --git a/art/runtime/base/mutex.h b/art/runtime/base/mutex.h
+index 00f6fee..f699e51 100644
+--- a/art/runtime/base/mutex.h
++++ b/art/runtime/base/mutex.h
+@@ -34,7 +34,7 @@
+ #include "base/macros.h"
+ #include "locks.h"
+
+-#if defined(__linux__)
++#if defined(__linux__) || defined(__APPLE__)
+ #define ART_USE_FUTEXES 1
+ #else
+ #define ART_USE_FUTEXES 0
+diff --git a/art/runtime/class_linker.cc b/art/runtime/class_linker.cc
+index eaff806..43bad1e 100644
+--- a/art/runtime/class_linker.cc
++++ b/art/runtime/class_linker.cc
+@@ -169,6 +169,10 @@
+
+ namespace art HIDDEN {
+
++#ifdef __APPLE__
++static_assert(ThreadList::kMaxThreadId < (1u << 22));
++#endif
++
+ using android::base::StringPrintf;
+ using std::string_view_literals::operator""sv;
+
+@@ -3056,7 +3060,7 @@ ObjPtr<mirror::Class> ClassLinker::EnsureResolved(Thread* self,
+         // thread has locked klass.
+         if (lock.Acquired()) {
+           // Check for circular dependencies between classes, the lock is required for SetStatus.
+-          if (!is_done(h_class.Get()) && h_class->GetClinitThreadId() == self->GetTid()) {
++          if (!is_done(h_class.Get()) && h_class->GetClinitThreadId() == mirror::ClinitOwnerId(self)) {
+             ThrowClassCircularityError(h_class.Get());
+             mirror::Class::SetStatus(h_class, ClassStatus::kErrorUnresolved, self);
+             return false;
+@@ -3761,7 +3765,7 @@ ObjPtr<mirror::Class> ClassLinker::DefineClass(Thread* self,
+   // Finish loading (if necessary) by finding parents
+   CHECK(!klass->IsLoaded());
+   // Temporarily use ClinitThreadId to find cycles in inheritance graph.
+-  klass->SetClinitThreadId(self->GetTid());
++  klass->SetClinitThreadId(mirror::ClinitOwnerId(self));
+   if (!LoadSuperAndInterfaces(klass, *new_dex_file)) {
+     // Loading failed.
+     if (!klass->IsErroneous()) {
+@@ -6161,7 +6165,7 @@ bool ClassLinker::InitializeClass(Thread* self,
+           } else {
+             // Check that another thread attempted initialization.
+             DCHECK_NE(0, klass->GetClinitThreadId());
+-            DCHECK_NE(self->GetTid(), klass->GetClinitThreadId());
++            DCHECK_NE(mirror::ClinitOwnerId(self), klass->GetClinitThreadId());
+             // Need to rethrow the previous failure now.
+             ThrowEarlierClassFailure(klass.Get(), true);
+           }
+@@ -6199,7 +6203,7 @@ bool ClassLinker::InitializeClass(Thread* self,
+         return false;
+       }
+       // We caught somebody else in the act; was it us?
+-      if (klass->GetClinitThreadId() == self->GetTid()) {
++      if (klass->GetClinitThreadId() == mirror::ClinitOwnerId(self)) {
+         // Yes. That's fine. Return so we can continue initializing.
+         return true;
+       }
+@@ -6224,12 +6228,12 @@ bool ClassLinker::InitializeClass(Thread* self,
+     self->AllowThreadSuspension();
+
+     CHECK_EQ(klass->GetStatus(), ClassStatus::kVerified) << klass->PrettyClass()
+-        << " self.tid=" << self->GetTid() << " clinit.tid=" << klass->GetClinitThreadId();
++        << " self.tid=" << mirror::ClinitOwnerId(self) << " clinit.tid=" << klass->GetClinitThreadId();
+
+     hash = klass->DescriptorHash();  // Usually cached at this point.
+     // From here out other threads may observe that we're initializing and so changes of state
+     // require the a notification.
+-    klass->SetClinitThreadId(self->GetTid());
++    klass->SetClinitThreadId(mirror::ClinitOwnerId(self));
+     mirror::Class::SetStatus(klass, ClassStatus::kInitializing, self);
+
+     t0 = stats_enabled ? NanoTime() : 0u;
+diff --git a/art/runtime/class_table-inl.h b/art/runtime/class_table-inl.h
+index 276bbab..8340a51 100644
+--- a/art/runtime/class_table-inl.h
++++ b/art/runtime/class_table-inl.h
+@@ -216,12 +216,12 @@ inline void ClassTable::TableSlot::VisitRoot(const Visitor& visitor) const {
+ }
+
+ inline ObjPtr<mirror::Class> ClassTable::TableSlot::ExtractPtr(uint32_t data) {
+-  return reinterpret_cast<mirror::Class*>(data & ~kHashMask);
++  return DecodeHeapReference<mirror::Class>(data & ~kHashMask);
+ }
+
+ inline uint32_t ClassTable::TableSlot::Encode(ObjPtr<mirror::Class> klass, uint32_t hash_bits) {
+   DCHECK_LE(hash_bits, kHashMask);
+-  return reinterpret_cast<uintptr_t>(klass.Ptr()) | hash_bits;
++  return EncodeHeapReference(klass.Ptr()) | hash_bits;
+ }
+
+ inline ClassTable::TableSlot::TableSlot(ObjPtr<mirror::Class> klass, uint32_t descriptor_hash)
+diff --git a/art/runtime/darwin_local_unwind.h b/art/runtime/darwin_local_unwind.h
+new file mode 100644
+index 0000000..561a55a
+--- /dev/null
++++ b/art/runtime/darwin_local_unwind.h
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <execinfo.h>
++#include <dlfcn.h>
++#include <sys/ucontext.h>
++#include <ostream>
++#include <cstdlib>
++#include "base/utils.h"
++
++namespace unwindstack {
++// Only the calling thread's current frames can be obtained using execinfo.
++class AndroidLocalUnwinder {
++ public:
++  void Dump(std::ostream& os, pid_t tid, const char* prefix, void* context, bool skip) const {
++    if (context != nullptr) {
++      const auto pc = static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__pc;
++      Dl_info info{};
++      if (dladdr(reinterpret_cast<void*>(pc), &info)) {
++        os << prefix << "fault PC in " << info.dli_fname << " + 0x" << std::hex
++           << (pc - reinterpret_cast<uintptr_t>(info.dli_fbase)) << std::dec << '\n';
++      }
++    }
++    if (static_cast<uint32_t>(tid) != art::GetTid()) {
++      os << prefix << "Darwin stack unavailable for a remote thread\n";
++      return;
++    }
++    if (context) os << prefix << "Current signal-handler stack\n";
++    void* pcs[96];
++    int count = backtrace(pcs, 96);
++    char** frames = backtrace_symbols(pcs, count);
++    for (int i = skip ? 2 : 0; i < count; ++i) {
++      os << prefix;
++      Dl_info di{};
++      if (dladdr(pcs[i], &di)) {
++        os << "+0x" << std::hex << (reinterpret_cast<uintptr_t>(pcs[i]) -
++                                    reinterpret_cast<uintptr_t>(di.dli_fbase)) << std::dec << " ";
++      }
++      if (frames != nullptr) os << frames[i];
++      else os << pcs[i];
++      os << '\n';
++    }
++    std::free(frames);
++  }
++};
++}  // namespace unwindstack
+diff --git a/art/runtime/entrypoints/quick/quick_alloc_entrypoints.cc b/art/runtime/entrypoints/quick/quick_alloc_entrypoints.cc
+index 5b5527c..94c9ffb 100644
+--- a/art/runtime/entrypoints/quick/quick_alloc_entrypoints.cc
++++ b/art/runtime/entrypoints/quick/quick_alloc_entrypoints.cc
+@@ -194,7 +194,7 @@ void SetQuickAllocEntryPoints##suffix(QuickEntryPoints* qpoints, bool instrument
+ }
+
+ // Generate the entrypoint functions.
+-#if !defined(__APPLE__) || !defined(__LP64__)
++#if !defined(__APPLE__) || !defined(__LP64__) || defined(__aarch64__)
+ GENERATE_ENTRYPOINTS(_dlmalloc)
+ GENERATE_ENTRYPOINTS(_rosalloc)
+ GENERATE_ENTRYPOINTS(_bump_pointer)
+@@ -215,7 +215,7 @@ void SetQuickAllocEntryPointsInstrumented(bool instrumented) {
+ }
+
+ void ResetQuickAllocEntryPoints(QuickEntryPoints* qpoints) {
+-#if !defined(__APPLE__) || !defined(__LP64__)
++#if !defined(__APPLE__) || !defined(__LP64__) || defined(__aarch64__)
+   switch (entry_points_allocator) {
+     case gc::kAllocatorTypeDlMalloc: {
+       SetQuickAllocEntryPoints_dlmalloc(qpoints, entry_points_instrumented);
+diff --git a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
+index 0bd1b31..afd1204 100644
+--- a/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
++++ b/art/runtime/entrypoints/quick/quick_trampoline_entrypoints.cc
+@@ -18,6 +18,9 @@
+ #include "arch/context.h"
+ #include "arch/instruction_set.h"
+ #include "art_method-inl.h"
++#if defined(__APPLE__) && defined(__aarch64__)
++#include "art_apple/native_call_frame.h"
++#endif
+ #include "art_method.h"
+ #include "base/callee_save_type.h"
+ #include "base/globals.h"
+@@ -1451,6 +1454,18 @@ extern "C" const void* artQuickResolutionTrampoline(
+  *
+  * void PushStack(uintptr_t): Push a value to the stack.
+  */
++#if defined(__APPLE__) && defined(__aarch64__)
++// Darwin arm64 packs fixed arguments by their natural widths after the last register.
++// A17 passes float bits in a uint32_t, while the Darwin helper accepts float values.
++template <class T>
++class BuildNativeCallFrameStateMachine : public apple::NativeCallFrame<T> {
++ public:
++  using apple::NativeCallFrame<T>::NativeCallFrame;
++  void AdvanceFloat(uint32_t bits) {
++    apple::NativeCallFrame<T>::AdvanceFloat(bit_cast<float>(bits));
++  }
++};
++#else
+ template<class T> class BuildNativeCallFrameStateMachine {
+  public:
+   static constexpr bool kNaNBoxing = QuickArgumentVisitor::NaNBoxing();
+@@ -1728,6 +1743,8 @@ template<class T> class BuildNativeCallFrameStateMachine {
+   T* const delegate_;             // What Push implementation gets called
+ };
+
++#endif
++
+ // Computes the sizes of register stacks and call stack area. Handling of references can be extended
+ // in subclasses.
+ //
+@@ -1770,7 +1787,11 @@ class ComputeNativeCallFrameSize {
+         case Primitive::kPrimChar:
+         case Primitive::kPrimShort:
+         case Primitive::kPrimInt:
++#if defined(__APPLE__) && defined(__aarch64__)
++          sm.AdvanceInt(0, Primitive::ComponentSize(cur_type_));
++#else
+           sm.AdvanceInt(0);
++#endif
+           break;
+         case Primitive::kPrimFloat:
+           sm.AdvanceFloat(0);
+@@ -1802,6 +1823,10 @@ class ComputeNativeCallFrameSize {
+     // not optimizing registers, yet
+   }
+
++#if defined(__APPLE__) && defined(__aarch64__)
++  void PushStackAt(uint64_t, size_t, size_t) {}  // The sizing walk only counts bytes.
++#endif
++
+   void PushStack(uintptr_t /* val */) {
+     // counting is already done in the superclass
+   }
+@@ -1909,6 +1934,12 @@ class FillNativeCall {
+     cur_fpr_reg_ += 2;
+   }
+
++#if defined(__APPLE__) && defined(__aarch64__)
++  void PushStackAt(uint64_t bits, size_t offset, size_t width) {
++    memcpy(reinterpret_cast<uint8_t*>(cur_stack_arg_) + offset, &bits, width);
++  }
++#endif
++
+   void PushStack(uintptr_t val) {
+     *cur_stack_arg_ = val;
+     cur_stack_arg_++;
+@@ -2046,7 +2077,11 @@ void BuildGenericJniFrameVisitor::Visit() {
+     case Primitive::kPrimChar:     // Fall-through.
+     case Primitive::kPrimShort:    // Fall-through.
+     case Primitive::kPrimInt:      // Fall-through.
++#if defined(__APPLE__) && defined(__aarch64__)
++      sm_.AdvanceInt(*reinterpret_cast<jint*>(GetParamAddress()), Primitive::ComponentSize(type));
++#else
+       sm_.AdvanceInt(*reinterpret_cast<jint*>(GetParamAddress()));
++#endif
+       current_vreg_ += 1u;
+       break;
+     case Primitive::kPrimVoid:
+diff --git a/art/runtime/exec_utils.cc b/art/runtime/exec_utils.cc
+index 927cc38..6f8d9cb 100644
+--- a/art/runtime/exec_utils.cc
++++ b/art/runtime/exec_utils.cc
+@@ -41,6 +41,7 @@
+ #include "android-base/strings.h"
+ #include "android-base/unique_fd.h"
+ #include "base/macros.h"
++#include <signal.h>
+ #include "base/pidfd.h"
+ #include "base/utils.h"
+ #include "runtime.h"
+diff --git a/art/runtime/fault_handler.cc b/art/runtime/fault_handler.cc
+index 91863b8..76034eb 100644
+--- a/art/runtime/fault_handler.cc
++++ b/art/runtime/fault_handler.cc
+@@ -118,8 +118,10 @@ static const char* SignalCodeName(int sig, int code) {
+     }
+   } else if (sig == SIGSYS) {
+     switch (code) {
++#ifdef SYS_SECCOMP
+       case SYS_SECCOMP:
+         return "SYS_SECCOMP";
++#endif
+       default:
+         return "SYS_UNKNOWN";
+     }
+@@ -134,8 +136,10 @@ static std::ostream& PrintSignalInfo(std::ostream& os, siginfo_t* info) {
+      << " (" << SignalCodeName(info->si_signo, info->si_code) << ")";
+   if (info->si_signo == SIGSEGV || info->si_signo == SIGBUS) {
+     os << "\n" << "  si_addr: " << info->si_addr;
++#if defined(__linux__)
+   } else if (info->si_signo == SIGSYS) {
+     os << "\n" << " si_syscall: " << info->si_syscall;
++#endif
+   }
+   return os;
+ }
+@@ -343,10 +347,12 @@ bool FaultManager::HandleSigbusFault(int sig, siginfo_t* info, [[maybe_unused]]
+   raise(SIGBUS);
+ #endif
+   DCHECK_EQ(gUseUserfaultfd, mark_compact_ != nullptr);
++#if !defined(__APPLE__)
+   if (mark_compact_ != nullptr && mark_compact_->SigbusHandler(info)) {
+     MaybeSuspendFaster(this, info, context);
+     return true;
+   }
++#endif
+   for (const auto& handler : other_handlers_) {
+     if (handler->CanHandle(sig) && handler->Action(sig, info, context)) {
+       return true;
+diff --git a/art/runtime/gc/accounting/card_table.cc b/art/runtime/gc/accounting/card_table.cc
+index f247f56..304a1c0 100644
+--- a/art/runtime/gc/accounting/card_table.cc
++++ b/art/runtime/gc/accounting/card_table.cc
+@@ -19,6 +19,7 @@
+ #include <sys/mman.h>
+
+ #include "base/mem_map.h"
++#include "base/heap_reference.h"
+ #include "base/systrace.h"
+ #include "base/utils.h"
+ #include "card_table-inl.h"
+@@ -53,6 +54,13 @@ namespace accounting {
+  * byte is equal to `kCardDirty`. See CardTable::Create for details.
+  */
+
++#ifdef ART_HEAP_BASE_RELATIVE
++CardTable* CardTable::CreateForReferenceWindow() {
++  const uintptr_t first = HeapReferenceBase() + HeapReferencePageSize();
++  return Create(reinterpret_cast<uint8_t*>(first), kHeapReferenceWindowSize - HeapReferencePageSize());
++}
++#endif
++
+ CardTable* CardTable::Create(const uint8_t* heap_begin, size_t heap_capacity) {
+   ScopedTrace trace(__PRETTY_FUNCTION__);
+   /* Set up the card table */
+diff --git a/art/runtime/gc/accounting/card_table.h b/art/runtime/gc/accounting/card_table.h
+index 16e8f89..0ccb90e 100644
+--- a/art/runtime/gc/accounting/card_table.h
++++ b/art/runtime/gc/accounting/card_table.h
+@@ -65,6 +65,9 @@ class CardTable {
+   static constexpr uint8_t kCardAged2 = kCardAged - 1;
+
+   static CardTable* Create(const uint8_t* heap_begin, size_t heap_capacity);
++#ifdef ART_HEAP_BASE_RELATIVE
++  static CardTable* CreateForReferenceWindow();
++#endif
+   ~CardTable();
+
+   // Set the card associated with the given address to `kCardDirty`.
+diff --git a/art/runtime/gc/collector/garbage_collector.cc b/art/runtime/gc/collector/garbage_collector.cc
+index a392c4d..c2cc4d1 100644
+--- a/art/runtime/gc/collector/garbage_collector.cc
++++ b/art/runtime/gc/collector/garbage_collector.cc
+@@ -464,7 +464,11 @@ bool GarbageCollector::ShouldEagerlyReleaseMemoryToOS() const {
+   // We have seen old kernels and custom kernel features misbehave in the
+   // presence of too much usage of MADV_FREE. So only release memory eagerly
+   // on platforms we know do not have the bug.
++#ifdef __APPLE__
++  static constexpr bool gEnableLazyRelease = !kIsTargetBuild;
++#else
+   static const bool gEnableLazyRelease = !kIsTargetBuild || IsKernelVersionAtLeast(6, 0);
++#endif
+   if (!gEnableLazyRelease) {
+     return true;
+   }
+diff --git a/art/runtime/gc/heap.cc b/art/runtime/gc/heap.cc
+index addc3c8..95ce020 100644
+--- a/art/runtime/gc/heap.cc
++++ b/art/runtime/gc/heap.cc
+@@ -451,6 +451,7 @@ Heap::Heap(size_t initial_size,
+     CHECK_EQ(foreground_collector_type_, kCollectorTypeCMC);
+     CHECK_EQ(background_collector_type_, kCollectorTypeCMCBackground);
+   } else {
++#if !defined(__APPLE__)
+     // This ensures that userfaultfd syscall is done before any seccomp filter is installed.
+     // TODO(b/266731037): Remove this when we no longer need to collect metric on userfaultfd
+     // support.
+@@ -458,6 +459,7 @@ Heap::Heap(size_t initial_size,
+     // The check is just to ensure that compiler doesn't eliminate the function call above.
+     // Userfaultfd support is certain to be there if its minor-fault feature is supported.
+     CHECK_IMPLIES(minor_fault_supported, uffd_supported);
++#endif
+   }
+
+   if (gUseReadBarrier) {
+@@ -600,10 +602,15 @@ Heap::Heap(size_t initial_size,
+     }
+     CHECK(non_moving_space_mem_map.IsValid()) << error_str;
+     DCHECK(!heap_reservation.IsValid());
++#ifdef ART_HEAP_BASE_RELATIVE
++    // The per-process window allocator picks the next available range.
++    request_begin = nullptr;
++#else
+     // Try to reserve virtual memory at a lower address if we have a separate non moving space.
+     request_begin = non_moving_space_mem_map.Begin() == kPreferredAllocSpaceBegin
+                         ? non_moving_space_mem_map.End()
+                         : kPreferredAllocSpaceBegin;
++#endif
+   }
+   // Attempt to create 2 mem maps at or after the requested begin.
+   if (foreground_collector_type_ != kCollectorTypeCC) {
+@@ -757,11 +764,15 @@ Heap::Heap(size_t initial_size,
+   // Since we don't know where in the low_4gb the app image will be located, make the card table
+   // cover the whole low_4gb. TODO: Extend the card table in AddSpace.
+   UNUSED(heap_capacity);
++#ifdef ART_HEAP_BASE_RELATIVE
++  card_table_.reset(accounting::CardTable::CreateForReferenceWindow());
++#else
+   // Start at 4 KB, we can be sure there are no spaces mapped this low since the address range is
+   // reserved by the kernel.
+   static constexpr size_t kMinHeapAddress = 4 * KB;
+   card_table_.reset(accounting::CardTable::Create(reinterpret_cast<uint8_t*>(kMinHeapAddress),
+                                                   4 * GB - kMinHeapAddress));
++#endif
+   CHECK(card_table_.get() != nullptr) << "Failed to create card table";
+   if (foreground_collector_type_ == kCollectorTypeCC && kUseTableLookupReadBarrier) {
+     rb_table_.reset(new accounting::ReadBarrierTable());
+@@ -870,6 +881,7 @@ void Heap::CreateGarbageCollectors(bool measure_gc_performance) {
+       semi_space_collector_ = new collector::SemiSpace(this);
+       garbage_collectors_.push_back(semi_space_collector_);
+     }
++#if !defined(__APPLE__)
+     if (MayUseCollector(kCollectorTypeCMC)) {
+       mark_compact_ = new collector::MarkCompact(this);
+       garbage_collectors_.push_back(mark_compact_);
+@@ -878,6 +890,10 @@ void Heap::CreateGarbageCollectors(bool measure_gc_performance) {
+         garbage_collectors_.push_back(young_mark_compact_);
+       }
+     }
++#else
++    static_assert(!gUseUserfaultfd, "No userfaultfd on Darwin");
++    CHECK(!MayUseCollector(kCollectorTypeCMC)) << "CMC unavailable on Darwin";
++#endif
+     if (MayUseCollector(kCollectorTypeCC)) {
+       concurrent_copying_collector_ = new collector::ConcurrentCopying(this,
+                                                                        /*young_gen=*/false,
+@@ -4193,7 +4209,11 @@ void Heap::ClampGrowthLimit() {
+     DCHECK(gUseUserfaultfd);
+     DCHECK_NE(mark_compact_, nullptr);
+     DCHECK_NE(bump_pointer_space_, nullptr);
++#if defined(__APPLE__)
++    LOG(FATAL) << "Cannot clamp a CMC heap on Darwin";
++#else
+     mark_compact_->ClampGrowthLimit(capacity_);
++#endif
+   }
+   // This space isn't added for performance reasons.
+   if (main_space_backup_.get() != nullptr) {
+diff --git a/art/runtime/gc/space/large_object_space.cc b/art/runtime/gc/space/large_object_space.cc
+--- a/art/runtime/gc/space/large_object_space.cc
++++ b/art/runtime/gc/space/large_object_space.cc
+@@ -649,6 +649,12 @@ mirror::Object* FreeListSpace::Alloc(Thread* self, size_t num_bytes, size_t* bytes_allocated,
+   if (kIsDebugBuild) {
+     CheckedCall(mprotect, __FUNCTION__, obj, allocation_size, PROT_READ | PROT_WRITE);
+   }
++  if (!kMadviseZeroes) {
++    // Darwin's MADV_DONTNEED may retain the previous object's bytes. Clear
++    // the lock word as well as the entire usable array before publication.
++    // A stale lock word can look like a monitor or forwarding address.
++    memset(reinterpret_cast<void*>(obj), 0, allocation_size);
++  }
+   new_info->SetPrevFreeBytes(0);  // We allocated at the beginning of a free block.
+   new_info->SetByteSize(allocation_size, false);
+   return obj;
+diff --git a/art/runtime/gc/space/space.cc b/art/runtime/gc/space/space.cc
+index 5fc09b8..6a04321 100644
+--- a/art/runtime/gc/space/space.cc
++++ b/art/runtime/gc/space/space.cc
+@@ -16,6 +16,8 @@
+
+ #include "space.h"
+
++#include "base/heap_reference.h"
++
+ #include <android-base/logging.h>
+
+ #include "base/macros.h"
+@@ -79,11 +81,12 @@ ContinuousMemMapAllocSpace* Space::AsContinuousMemMapAllocSpace() {
+ DiscontinuousSpace::DiscontinuousSpace(const std::string& name,
+                                        GcRetentionPolicy gc_retention_policy) :
+     Space(name, gc_retention_policy) {
+-  // TODO: Fix this if we ever support objects not in the low 32 bit.
++  // SweepWalk receives full pointers. Both bitmaps must cover the reference window.
++  auto* heap_begin = reinterpret_cast<uint8_t*>(HeapReferenceBase());
+   const size_t capacity = static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+-  live_bitmap_ = accounting::LargeObjectBitmap::Create("large live objects", nullptr, capacity);
++  live_bitmap_ = accounting::LargeObjectBitmap::Create("large live objects", heap_begin, capacity);
+   CHECK(live_bitmap_.IsValid());
+-  mark_bitmap_ = accounting::LargeObjectBitmap::Create("large marked objects", nullptr, capacity);
++  mark_bitmap_ = accounting::LargeObjectBitmap::Create("large marked objects", heap_begin, capacity);
+   CHECK(mark_bitmap_.IsValid());
+ }
+
+diff --git a/art/runtime/handle_scope-inl.h b/art/runtime/handle_scope-inl.h
+index 6d0bb59..adef511 100644
+--- a/art/runtime/handle_scope-inl.h
++++ b/art/runtime/handle_scope-inl.h
+@@ -44,7 +44,7 @@ inline FixedSizeHandleScope<kNumReferences>::FixedSizeHandleScope(BaseHandleScop
+   if (kIsDebugBuild) {
+     // Fill storage with "DEAD HAndleSCope", mapping H->"4" and S->"5".
+     for (size_t i = 0; i < kNumReferences; ++i) {
+-      GetReferences()[i].Assign(reinterpret_cast32<mirror::Object*>(0xdead4a5c));
++      GetReferences()[i].Assign(DecodeHeapReference<mirror::Object>(0xdead4a5c));
+     }
+   }
+ }
+diff --git a/art/runtime/interpreter/interpreter.cc b/art/runtime/interpreter/interpreter.cc
+index 81fad99..802bb75 100644
+--- a/art/runtime/interpreter/interpreter.cc
++++ b/art/runtime/interpreter/interpreter.cc
+@@ -43,7 +43,7 @@ namespace interpreter {
+
+ ALWAYS_INLINE static ObjPtr<mirror::Object> ObjArg(uint32_t arg)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
+-  return reinterpret_cast<mirror::Object*>(arg);
++  return DecodeHeapReference<mirror::Object>(arg);
+ }
+
+ static void InterpreterJni(Thread* self,
+diff --git a/art/runtime/interpreter/interpreter_common.cc b/art/runtime/interpreter/interpreter_common.cc
+index 8a2a1c0..df02ddc 100644
+--- a/art/runtime/interpreter/interpreter_common.cc
++++ b/art/runtime/interpreter/interpreter_common.cc
+@@ -307,10 +307,10 @@ void SetStringInitValueToAllAliases(ShadowFrame* shadow_frame,
+   for (uint32_t i = 0, e = shadow_frame->NumberOfVRegs(); i < e; ++i) {
+     if (shadow_frame->GetVRegReference(i) == existing) {
+       DCHECK_EQ(shadow_frame->GetVRegReference(i),
+-                reinterpret_cast32<mirror::Object*>(shadow_frame->GetVReg(i)));
++                DecodeHeapReference<mirror::Object>(shadow_frame->GetVReg(i)));
+       shadow_frame->SetVRegReference(i, result.GetL());
+       DCHECK_EQ(shadow_frame->GetVRegReference(i),
+-                reinterpret_cast32<mirror::Object*>(shadow_frame->GetVReg(i)));
++                DecodeHeapReference<mirror::Object>(shadow_frame->GetVReg(i)));
+     }
+   }
+ }
+@@ -1160,7 +1160,7 @@ static inline void AssignRegister(ShadowFrame* new_shadow_frame, const ShadowFra
+   // If both register locations contains the same value, the register probably holds a reference.
+   // Note: As an optimization, non-moving collectors leave a stale reference value
+   // in the references array even after the original vreg was overwritten to a non-reference.
+-  if (src_value == reinterpret_cast32<uint32_t>(o.Ptr())) {
++  if (src_value == EncodeHeapReference(o.Ptr())) {
+     new_shadow_frame->SetVRegReference(dest_reg, o);
+   } else {
+     new_shadow_frame->SetVReg(dest_reg, src_value);
+diff --git a/art/runtime/interpreter/interpreter_common.h b/art/runtime/interpreter/interpreter_common.h
+index 30fcd22..fbbe653 100644
+--- a/art/runtime/interpreter/interpreter_common.h
++++ b/art/runtime/interpreter/interpreter_common.h
+@@ -322,7 +322,7 @@ static inline void GetFieldInfo(Thread* self,
+   *is_volatile = (static_cast<int32_t>(tls_value) < 0);
+   *offset = MemberOffset(std::abs(static_cast<int32_t>(tls_value)));
+   if (is_static) {
+-    mirror::Class* temp = reinterpret_cast<mirror::Class*>(tls_value >> 32);
++    mirror::Class* temp = DecodeHeapReference<mirror::Class>(static_cast<uint32_t>(tls_value >> 32));
+     *cls = ReadBarrier::BarrierForRoot(&temp);
+   }
+ }
+diff --git a/art/runtime/interpreter/interpreter_switch_impl-inl.h b/art/runtime/interpreter/interpreter_switch_impl-inl.h
+index 7c950bc..e993bfa 100644
+--- a/art/runtime/interpreter/interpreter_switch_impl-inl.h
++++ b/art/runtime/interpreter/interpreter_switch_impl-inl.h
+@@ -498,7 +498,7 @@ class InstructionHandler {
+       if (lhs_ref != nullptr && lhs_ref->IsValueObject()) {
+         // `rhs` must be a reference. No need to retrieve `GetVRegReference(B)`.
+         ObjPtr<mirror::Object> rhs_ref(
+-            reinterpret_cast32<mirror::Object*>(static_cast<uint32_t>(rhs)));
++            DecodeHeapReference<mirror::Object>(static_cast<uint32_t>(rhs)));
+         result = rhs_ref != nullptr &&
+             lhs_ref->GetClass() == rhs_ref->GetClass() &&
+             art::mirror::Object::CompareStatewise(lhs_ref, rhs_ref);
+diff --git a/art/runtime/interpreter/mterp/nterp.cc b/art/runtime/interpreter/mterp/nterp.cc
+index 1aa68c2..a954070 100644
+--- a/art/runtime/interpreter/mterp/nterp.cc
++++ b/art/runtime/interpreter/mterp/nterp.cc
+@@ -43,6 +43,9 @@ inline constexpr uintptr_t NterpEncodeMethodPointer(ArtMethod* method) {
+
+ #if defined(__aarch64__) || defined(__arm__) || defined(ART_USE_SIMULATOR)
+ uintptr_t nterp_op_aget_start() {
++#if defined(__APPLE__)
++  return 0u;
++#else
+ #ifdef ART_USE_RESTRICTED_MODE
+   // In restricted mode we always use the first nterp handler set to simplify dispatch, see
+   // nterp.h for details.
+@@ -59,10 +62,14 @@ uintptr_t nterp_op_aget_start() {
+       kNterpHandlerSetSize);
+   return op_aget - num_sets_to_subtract * (kNterpHandlerSetSize + kNterpHandlerSetGap);
+ #endif
++#endif
+ }
+ #endif
+
+ bool IsNterpSupported() {
++#if defined(__APPLE__)
++  return false;
++#else
+   switch (kRuntimeQuickCodeISA) {
+     case InstructionSet::kArm:
+     case InstructionSet::kThumb2:
+@@ -76,6 +83,7 @@ bool IsNterpSupported() {
+     default:
+       return false;
+   }
++#endif
+ }
+
+ bool CanRuntimeUseNterp() REQUIRES_SHARED(Locks::mutator_lock_) {
+@@ -99,14 +107,22 @@ extern "C" void ExecuteNterpImpl() REQUIRES_SHARED(Locks::mutator_lock_);
+ extern "C" void EndExecuteNterpImpl() REQUIRES_SHARED(Locks::mutator_lock_);
+
+ const void* GetNterpEntryPoint() {
++#if defined(__APPLE__)
++  return nullptr;
++#else
+   return reinterpret_cast<const void*>(interpreter::ExecuteNterpImpl);
++#endif
+ }
+
+ ArrayRef<const uint8_t> NterpImpl() {
++#if defined(__APPLE__)
++  return {};
++#else
+   const uint8_t* entry_point = reinterpret_cast<const uint8_t*>(ExecuteNterpImpl);
+   size_t size = reinterpret_cast<const uint8_t*>(EndExecuteNterpImpl) - entry_point;
+   const uint8_t* code = reinterpret_cast<const uint8_t*>(EntryPointToCodePointer(entry_point));
+   return ArrayRef<const uint8_t>(code, size);
++#endif
+ }
+
+ // Another entrypoint, which does a clinit check at entry.
+@@ -114,14 +130,22 @@ extern "C" void ExecuteNterpWithClinitImpl() REQUIRES_SHARED(Locks::mutator_lock
+ extern "C" void EndExecuteNterpWithClinitImpl() REQUIRES_SHARED(Locks::mutator_lock_);
+
+ const void* GetNterpWithClinitEntryPoint() {
++#if defined(__APPLE__)
++  return nullptr;
++#else
+   return reinterpret_cast<const void*>(interpreter::ExecuteNterpWithClinitImpl);
++#endif
+ }
+
+ ArrayRef<const uint8_t> NterpWithClinitImpl() {
++#if defined(__APPLE__)
++  return {};
++#else
+   const uint8_t* entry_point = reinterpret_cast<const uint8_t*>(ExecuteNterpWithClinitImpl);
+   size_t size = reinterpret_cast<const uint8_t*>(EndExecuteNterpWithClinitImpl) - entry_point;
+   const uint8_t* code = reinterpret_cast<const uint8_t*>(EntryPointToCodePointer(entry_point));
+   return ArrayRef<const uint8_t>(code, size);
++#endif
+ }
+
+ /*
+@@ -129,6 +153,9 @@ ArrayRef<const uint8_t> NterpWithClinitImpl() {
+  * See comments in nterp.h for details on the layout of the nterp opcode handlers.
+  */
+ void CheckNterpAsmConstants() {
++#if defined(__APPLE__)
++  CHECK(!IsNterpSupported());
++#else
+   /*
+    * If we're using computed goto instruction transitions, make sure
+    * none of the handlers overflows the byte limit.  This won't tell
+@@ -145,6 +172,7 @@ void CheckNterpAsmConstants() {
+                << kExpectedSize << " (did an instruction handler exceed " << kNterpHandlerSize
+                << " bytes?)";
+   }
++#endif
+ }
+
+ inline void UpdateHotness(ArtMethod* method) REQUIRES_SHARED(Locks::mutator_lock_) {
+@@ -412,7 +440,7 @@ static ArtMethod* FindMethodFast(ArtMethod* caller,
+   if (registers != nullptr && type != kStatic) {
+     uint16_t this_reg =
+         (opcode >= Instruction::INVOKE_VIRTUAL_RANGE) ? inst->VRegC_3rc() : inst->VRegC_35c();
+-    mirror::Object* obj = reinterpret_cast32<mirror::Object*>(registers[this_reg]);
++    mirror::Object* obj = DecodeHeapReference<mirror::Object>(registers[this_reg]);
+     if (obj != nullptr) {
+       mirror::Class* obj_cls = obj->GetClass();
+       if (obj_cls->GetDexTypeIndex() == method_id.class_idx_ &&
+@@ -581,7 +609,7 @@ static std::pair<ObjPtr<mirror::Class>, ArtField*> FindFieldFast(ArtMethod* call
+   }
+
+   if (!kStatic) {
+-    mirror::Object* obj = reinterpret_cast32<mirror::Object*>(registers[inst->VRegB_22c()]);
++    mirror::Object* obj = DecodeHeapReference<mirror::Object>(registers[inst->VRegB_22c()]);
+     if (obj != nullptr) {
+       mirror::Class* obj_cls = obj->GetClass();
+       if (obj_cls->GetDexTypeIndex() == field_id.class_idx_ &&
+@@ -620,7 +648,7 @@ static uint64_t EncodeField(ObjPtr<mirror::Class> cls,
+                             bool is_volatile = false)
+     REQUIRES_SHARED(Locks::mutator_lock_) {
+   uint32_t offset = resolved_field->GetOffset().Uint32Value();
+-  return (static_cast<uint64_t>(reinterpret_cast32<uint32_t>(cls.Ptr())) << 32) |
++  return (static_cast<uint64_t>(EncodeHeapReference(cls.Ptr())) << 32) |
+       (is_volatile ? -offset : offset);
+ }
+
+@@ -995,7 +1023,7 @@ static mirror::Object* DoFilledNewArray(Thread* self,
+       new_array->AsIntArray()->SetWithoutChecks</* kTransactionActive= */ false>(i, regs[src_reg]);
+     } else {
+       new_array->AsObjectArray<mirror::Object>()->SetWithoutChecks</* kTransactionActive= */ false>(
+-          i, reinterpret_cast<mirror::Object*>(regs[src_reg]));
++          i, DecodeHeapReference<mirror::Object>(regs[src_reg]));
+     }
+   }
+   return new_array.Ptr();
+diff --git a/art/runtime/jit/jit.cc b/art/runtime/jit/jit.cc
+index cb20c97..70d0252 100644
+--- a/art/runtime/jit/jit.cc
++++ b/art/runtime/jit/jit.cc
+@@ -589,6 +589,10 @@ void Jit::AddMemoryUsage(ArtMethod* method, size_t bytes) {
+ }
+
+ void Jit::NotifyZygoteCompilationDone() {
++#if defined(__APPLE__)
++  CHECK(!Runtime::Current()->IsZygote()) << "No zygote boot image sharing on Darwin";
++  CHECK_EQ(fd_methods_.get(), -1);
++#else
+   if (fd_methods_ == -1) {
+     return;
+   }
+@@ -715,6 +719,7 @@ void Jit::NotifyZygoteCompilationDone() {
+   // Mark that compilation of boot classpath is done, and memory can now be
+   // shared. Other processes will pick up this information.
+   code_cache_->GetZygoteMap()->SetCompilationState(ZygoteCompilationState::kNotifiedOk);
++#endif
+ }
+
+ class JitCompileTask final : public Task {
+@@ -1041,6 +1046,10 @@ static void CopyIfDifferent(void* s1, const void* s2, size_t n) {
+ }
+
+ void Jit::MapBootImageMethods() {
++#if defined(__APPLE__)
++  CHECK(!Runtime::Current()->IsZygote()) << "No zygote boot image sharing on Darwin";
++  CHECK_EQ(fd_methods_.get(), -1);
++#else
+   if (Runtime::Current()->IsJavaDebuggable()) {
+     LOG(INFO) << "Not mapping boot image methods due to process being debuggable";
+     return;
+@@ -1161,6 +1170,7 @@ void Jit::MapBootImageMethods() {
+   }
+
+   LOG(INFO) << "Successfully mapped boot image methods";
++#endif
+ }
+
+ bool Jit::InZygoteUsingJit() {
+@@ -1198,6 +1208,9 @@ void Jit::CreateThreadPool() {
+     thread_pool_->AddTask(Thread::Current(), new ZygoteVerificationTask());
+   }
+
++#if defined(__APPLE__)
++  CHECK(!InZygoteUsingJit()) << "No zygote JIT sharing on Darwin";
++#else
+   if (InZygoteUsingJit()) {
+     // If we have an image with a profile, request a JIT task to
+     // compile all methods in that profile.
+@@ -1273,6 +1286,7 @@ void Jit::CreateThreadPool() {
+       fd_methods_size_ = total_capacity;
+     }
+   }
++#endif
+ }
+
+ void Jit::RegisterDexFiles(const std::vector<std::unique_ptr<const DexFile>>& dex_files,
+diff --git a/art/runtime/jni/local_reference_table.cc b/art/runtime/jni/local_reference_table.cc
+index 670db19..1c136fc 100644
+--- a/art/runtime/jni/local_reference_table.cc
++++ b/art/runtime/jni/local_reference_table.cc
+@@ -508,8 +508,7 @@ bool LocalReferenceTable::Remove(IndirectRef iref) {
+   }
+   if (is_top_entry) {
+     // Top-most entry. Scan up and consume holes created with the current CheckJNI setting.
+-    constexpr uint32_t kDeadLocalValue = 0xdead10c0;
+-    entry->SetReference(reinterpret_cast32<mirror::Object*>(kDeadLocalValue));
++    entry->SetDead();
+
+     // TODO: Maybe we should not prune free entries from the top of the segment
+     // because it has quadratic worst-case complexity. We could still prune while
+@@ -554,7 +553,7 @@ bool LocalReferenceTable::Remove(IndirectRef iref) {
+         DCHECK_NE(free_index, kFreeListEnd);
+         LrtEntry* pruned_entry = GetEntry(free_index);
+         free_index = pruned_entry->GetNextFree();
+-        pruned_entry->SetReference(reinterpret_cast32<mirror::Object*>(kDeadLocalValue));
++        pruned_entry->SetDead();
+         --remaining;
+       }
+       free_entries_list_ = FirstFreeField::Update(free_index, free_entries_list_);
+@@ -570,7 +569,7 @@ bool LocalReferenceTable::Remove(IndirectRef iref) {
+         }
+         LrtEntry* pruned_entry = GetEntry(free_entry->GetNextFree());
+         free_entry->SetNextFree(pruned_entry->GetNextFree());
+-        pruned_entry->SetReference(reinterpret_cast32<mirror::Object*>(kDeadLocalValue));
++        pruned_entry->SetDead();
+         --remaining;
+       }
+       DCHECK(free_index == kFreeListEnd || free_index < prune_start)
+diff --git a/art/runtime/jni/local_reference_table.h b/art/runtime/jni/local_reference_table.h
+index b5acf31..5aaca9f 100644
+--- a/art/runtime/jni/local_reference_table.h
++++ b/art/runtime/jni/local_reference_table.h
+@@ -127,6 +127,9 @@ static constexpr LRTSegmentState kLRTFirstSegment = { 0 };
+ // other three entries in the chunk is currently used.
+ class LrtEntry {
+  public:
++  // A discarded slot contains raw marker bits, not a managed heap address.
++  void SetDead() REQUIRES_SHARED(Locks::mutator_lock_) { SetVRegValue(0xdead10c0u); }
++
+   void SetReference(ObjPtr<mirror::Object> ref) REQUIRES_SHARED(Locks::mutator_lock_);
+
+   ObjPtr<mirror::Object> GetReference() REQUIRES_SHARED(Locks::mutator_lock_);
+diff --git a/art/runtime/lock_word-inl.h b/art/runtime/lock_word-inl.h
+index 4108b1a..8da4e4a 100644
+--- a/art/runtime/lock_word-inl.h
++++ b/art/runtime/lock_word-inl.h
+@@ -43,7 +43,8 @@ inline Monitor* LockWord::FatLockMonitor() const {
+
+ inline size_t LockWord::ForwardingAddress() const {
+   DCHECK_EQ(GetState(), kForwardingAddress);
+-  return value_ << kForwardingAddressShift;
++  return reinterpret_cast<size_t>(DecodeHeapReference<void>(
++      static_cast<uint32_t>(value_ << kForwardingAddressShift)));
+ }
+
+ inline LockWord::LockWord() : value_(0) {
+diff --git a/art/runtime/lock_word.h b/art/runtime/lock_word.h
+index 8289be1..351b183 100644
+--- a/art/runtime/lock_word.h
++++ b/art/runtime/lock_word.h
+@@ -17,6 +17,7 @@
+ #ifndef ART_RUNTIME_LOCK_WORD_H_
+ #define ART_RUNTIME_LOCK_WORD_H_
+
++#include "base/heap_reference.h"
+ #include <cstdint>
+ #include <iosfwd>
+
+@@ -151,7 +152,8 @@ class LockWord {
+
+   static LockWord FromForwardingAddress(size_t target) {
+     DCHECK_ALIGNED(target, (1 << kStateSize));
+-    return LockWord((target >> kForwardingAddressShift) | kStateForwardingAddressShifted);
++    uint32_t reference = EncodeHeapReference(reinterpret_cast<const void*>(target));
++    return LockWord((reference >> kForwardingAddressShift) | kStateForwardingAddressShifted);
+   }
+
+   static LockWord FromHashCode(uint32_t hash_code, uint32_t gc_state) {
+diff --git a/art/runtime/mirror/class-inl.h b/art/runtime/mirror/class-inl.h
+index 4938d25..db914e3 100644
+--- a/art/runtime/mirror/class-inl.h
++++ b/art/runtime/mirror/class-inl.h
+@@ -140,7 +140,12 @@ inline ArraySlice<ArtMethod> Class::GetCopiedMethodsSliceUnchecked(PointerSize p
+ }
+
+ inline LengthPrefixedArray<ArtMethod>* Class::GetMethodsPtr() {
++#if defined(ART_HEAP_BASE_RELATIVE)
++  // Native metadata pointers have full-width slots in java.lang.Class.
++  uint64_t methods = static_cast<uint64_t>(GetField64(OFFSET_OF_OBJECT_MEMBER(Class, methods_)));
++#else
+   uint32_t methods = static_cast<uint32_t>(GetField32(OFFSET_OF_OBJECT_MEMBER(Class, methods_)));
++#endif
+   return reinterpret_cast<LengthPrefixedArray<ArtMethod>*>(methods);
+ }
+
+@@ -195,8 +200,13 @@ inline void Class::SetMethodsPtrUnchecked(LengthPrefixedArray<ArtMethod>* new_me
+                                           [[maybe_unused]] uint32_t num_direct,
+                                           [[maybe_unused]] uint32_t num_virtual) {
+   DCHECK_LE(num_direct + num_virtual, (new_methods == nullptr) ? 0 : new_methods->size());
++#if defined(ART_HEAP_BASE_RELATIVE)
++  SetField64<false, false>(OFFSET_OF_OBJECT_MEMBER(Class, methods_),
++                           static_cast<int64_t>(reinterpret_cast<uintptr_t>(new_methods)));
++#else
+   SetField32<false, false>(OFFSET_OF_OBJECT_MEMBER(Class, methods_),
+                            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(new_methods)));
++#endif
+ }
+
+ template<VerifyObjectFlags kVerifyFlags, ReadBarrierOption kReadBarrierOption>
+@@ -573,7 +583,12 @@ inline void Class::SetIfTable(ObjPtr<IfTable> new_iftable) {
+
+ inline LengthPrefixedArray<ArtField>* Class::GetFieldsPtr() {
+   DCHECK(IsLoaded() || IsErroneous()) << GetStatus();
++#if defined(ART_HEAP_BASE_RELATIVE)
++  // Native metadata pointers have full-width slots in java.lang.Class.
++  uint64_t fields = static_cast<uint64_t>(GetField64(OFFSET_OF_OBJECT_MEMBER(Class, fields_)));
++#else
+   uint32_t fields = static_cast<uint32_t>(GetField32(OFFSET_OF_OBJECT_MEMBER(Class, fields_)));
++#endif
+   return reinterpret_cast<LengthPrefixedArray<ArtField>*>(fields);
+ }
+
+@@ -615,12 +630,22 @@ inline void Class::SetFieldsPtr(LengthPrefixedArray<ArtField>* new_fields) {
+ }
+
+ inline void Class::SetFieldsPtrUnchecked(LengthPrefixedArray<ArtField>* new_fields) {
++#if defined(ART_HEAP_BASE_RELATIVE)
++  SetField64<false, false>(OFFSET_OF_OBJECT_MEMBER(Class, fields_),
++                           static_cast<int64_t>(reinterpret_cast<uintptr_t>(new_fields)));
++#else
+   SetField32<false, false>(OFFSET_OF_OBJECT_MEMBER(Class, fields_),
+                            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(new_fields)));
++#endif
+ }
+
+ inline LengthPrefixedArray<ArtField>* Class::GetFieldsPtrUnchecked() {
++#if defined(ART_HEAP_BASE_RELATIVE)
++  // Native metadata pointers have full-width slots in java.lang.Class.
++  uint64_t fields = static_cast<uint64_t>(GetField64(OFFSET_OF_OBJECT_MEMBER(Class, fields_)));
++#else
+   uint32_t fields = static_cast<uint32_t>(GetField32(OFFSET_OF_OBJECT_MEMBER(Class, fields_)));
++#endif
+   return reinterpret_cast<LengthPrefixedArray<ArtField>*>(fields);
+ }
+
+@@ -634,7 +659,18 @@ inline uint32_t Class::GetReferenceInstanceOffsets() {
+   return GetReferenceInstanceOffsetsUnchecked<kVerifyFlags>();
+ }
+
++// Darwin native thread IDs can use the same high bits that java.lang.Class
++// reserves for descriptor hashes. ART thread IDs are unique among live threads.
++inline pid_t ClinitOwnerId(Thread* self) {
++#ifdef __APPLE__
++  return static_cast<pid_t>(self->GetThreadId());
++#else
++  return self->GetTid();
++#endif
++}
++
+ inline void Class::SetClinitThreadId(pid_t new_clinit_thread_id) {
++#if defined(__linux__)
+   if (kIsDebugBuild) {
+     static std::once_flag of;
+     auto check_unused_bits = []() {
+@@ -660,6 +696,7 @@ inline void Class::SetClinitThreadId(pid_t new_clinit_thread_id) {
+     };
+     std::call_once(of, check_unused_bits);
+   }
++#endif
+   DCHECK_EQ(uint32_t(new_clinit_thread_id) & kTidUnusedBitsMask, 0u);
+   // A relaxed store should be OK here, since we should be holding the class monitor.
+   // Concurrent accesses to the descriptor hash will either retrieve a valid value,
+@@ -980,7 +1017,7 @@ inline void Class::CacheDescriptorHash() { CacheDescriptorHash(ComputeDescriptor
+ inline void Class::AssertInitializedOrInitializingInThread(Thread* self) {
+   if (kIsDebugBuild && !IsInitialized()) {
+     CHECK(IsInitializing()) << PrettyClass() << " is not initializing: " << GetStatus();
+-    CHECK_EQ(GetClinitThreadId(), self->GetTid())
++    CHECK_EQ(GetClinitThreadId(), ClinitOwnerId(self))
+         << PrettyClass() << " is initializing in a different thread";
+   }
+ }
+diff --git a/art/runtime/mirror/object_reference.h b/art/runtime/mirror/object_reference.h
+index db8901c..4af62f1 100644
+--- a/art/runtime/mirror/object_reference.h
++++ b/art/runtime/mirror/object_reference.h
+@@ -17,6 +17,7 @@
+ #ifndef ART_RUNTIME_MIRROR_OBJECT_REFERENCE_H_
+ #define ART_RUNTIME_MIRROR_OBJECT_REFERENCE_H_
+
++#include "base/heap_reference.h"
+ #include <array>
+ #include <string_view>
+
+@@ -102,14 +103,14 @@ class PtrCompression {
+  public:
+   // Compress reference to its bit representation.
+   static uint32_t Compress(MirrorType* mirror_ptr) {
+-    uint32_t as_bits = reinterpret_cast32<uint32_t>(mirror_ptr);
++    uint32_t as_bits = EncodeHeapReference(mirror_ptr);
+     return kPoisonReferences ? -as_bits : as_bits;
+   }
+
+   // Uncompress an encoded reference from its bit representation.
+   static MirrorType* Decompress(uint32_t ref) {
+     uint32_t as_bits = kPoisonReferences ? -ref : ref;
+-    return reinterpret_cast32<MirrorType*>(as_bits);
++    return DecodeHeapReference<MirrorType>(as_bits);
+   }
+
+   // Convert an ObjPtr to a compressed reference.
+diff --git a/art/runtime/native_stack_dump.cc b/art/runtime/native_stack_dump.cc
+index f633bef..2ea7fa6 100644
+--- a/art/runtime/native_stack_dump.cc
++++ b/art/runtime/native_stack_dump.cc
+@@ -25,7 +25,11 @@
+ #include "art_method.h"
+
+ // For DumpNativeStack.
++#if defined(__APPLE__)
++#include "darwin_local_unwind.h"
++#else
+ #include <unwindstack/AndroidUnwinder.h>
++#endif
+
+ #if defined(__linux__)
+
+@@ -321,7 +325,9 @@ void DumpNativeStack(std::ostream& os,
+                      void* ucontext_ptr,
+                      bool skip_frames) {
+   unwindstack::AndroidLocalUnwinder unwinder;
++#if !defined(__APPLE__)
+   unwinder.set_use_global_elf_cache(true);
++#endif
+   DumpNativeStack(os, unwinder, tid, prefix, ucontext_ptr, skip_frames);
+ }
+
+@@ -419,20 +425,16 @@ void DumpNativeStack(std::ostream& os,
+
+ #elif defined(__APPLE__)
+
+-void DumpNativeStack([[maybe_unused]] std::ostream& os,
+-                     [[maybe_unused]] pid_t tid,
+-                     [[maybe_unused]] const char* prefix,
+-                     [[maybe_unused]] ArtMethod* current_method,
+-                     [[maybe_unused]] void* ucontext_ptr,
+-                     [[maybe_unused]] bool skip_frames) {}
+-
+-void DumpNativeStack([[maybe_unused]] std::ostream& os,
+-                     [[maybe_unused]] unwindstack::AndroidLocalUnwinder& existing_map,
+-                     [[maybe_unused]] pid_t tid,
+-                     [[maybe_unused]] const char* prefix,
+-                     [[maybe_unused]] ArtMethod* current_method,
+-                     [[maybe_unused]] void* ucontext_ptr,
+-                     [[maybe_unused]] bool skip_frames) {}
++void DumpNativeStack(std::ostream& os, pid_t tid, const char* prefix, void* context, bool skip) {
++  unwindstack::AndroidLocalUnwinder unwinder;
++  unwinder.Dump(os, tid, prefix, context, skip);
++}
++
++void DumpNativeStack(std::ostream& os,
++                     unwindstack::AndroidLocalUnwinder& unwinder,
++                     pid_t tid, const char* prefix, void* context, bool skip) {
++  unwinder.Dump(os, tid, prefix, context, skip);
++}
+
+ #else
+ #error "Unsupported architecture for native stack dumps."
+diff --git a/art/runtime/nterp_helpers.cc b/art/runtime/nterp_helpers.cc
+index 90edb54..c9167c6 100644
+--- a/art/runtime/nterp_helpers.cc
++++ b/art/runtime/nterp_helpers.cc
+@@ -221,12 +221,20 @@ uint32_t NterpGetVRegReference(ArtMethod** frame, uint16_t vreg) {
+ }
+
+ uintptr_t NterpGetCatchHandler() {
++#if defined(__APPLE__)
++  LOG(FATAL) << "nterp is disabled on Darwin";
++  UNREACHABLE();
++#else
+   // Nterp uses the same landing pad for all exceptions. The dex_pc_ptr set before
+   // longjmp will actually be used to jmp to the catch handler.
+   return reinterpret_cast<uintptr_t>(artNterpAsmInstructionEnd);
++#endif
+ }
+
+ bool CanMethodUseNterp(ArtMethod* method, InstructionSet isa) {
++#if defined(__APPLE__)
++  return false;
++#else
+   uint32_t access_flags = method->GetAccessFlags();
+   if (ArtMethod::IsNative(access_flags) ||
+       !ArtMethod::IsInvokable(access_flags) ||
+@@ -241,6 +249,7 @@ bool CanMethodUseNterp(ArtMethod* method, InstructionSet isa) {
+   DCHECK_EQ(NterpGetFrameSize(method, isa), RoundUp(frame_size_without_padding, kStackAlignment));
+   static_assert(IsAligned<kStackAlignment>(interpreter::kNterpMaxFrame));
+   return frame_size_without_padding <= interpreter::kNterpMaxFrame;
++#endif
+ }
+
+ }  // namespace art
+diff --git a/art/runtime/oat/oat_file.cc b/art/runtime/oat/oat_file.cc
+index 1546b80..27d5218 100644
+--- a/art/runtime/oat/oat_file.cc
++++ b/art/runtime/oat/oat_file.cc
+@@ -355,7 +355,12 @@ OatFileBase* OatFileBase::OpenOatFileFromSdm(const std::string& sdm_filename,
+   if (sdc_reader == nullptr) {
+     return nullptr;
+   }
+-  if (sdc_reader->GetSdmTimestampNs() != TimeSpecToNs(sdm_st.st_mtim)) {
++#ifdef __APPLE__
++  const auto sdm_mtime = sdm_st.st_mtimespec;
++#else
++  const auto sdm_mtime = sdm_st.st_mtim;
++#endif
++  if (sdc_reader->GetSdmTimestampNs() != TimeSpecToNs(sdm_mtime)) {
+     // The sdm file had been replaced after the sdc file was created.
+     *error_msg = ART_FORMAT("Obsolete sdc file '{}'", sdc_filename);
+     return nullptr;
+diff --git a/art/runtime/obj_ptr-inl.h b/art/runtime/obj_ptr-inl.h
+index 039c32b..718ff8d 100644
+--- a/art/runtime/obj_ptr-inl.h
++++ b/art/runtime/obj_ptr-inl.h
+@@ -55,8 +55,7 @@ inline uintptr_t ObjPtr<MirrorType>::Encode(MirrorType* ptr) {
+   uintptr_t ref = reinterpret_cast<uintptr_t>(ptr);
+   DCHECK_ALIGNED(ref, kObjectAlignment);
+   if (kObjPtrPoisoning && ref != 0) {
+-    DCHECK_LE(ref, 0xFFFFFFFFU);
+-    ref >>= kObjectAlignmentShift;
++    ref = EncodeHeapReference(ptr) >> kObjectAlignmentShift;
+     // Put cookie in high bits.
+     ref |= GetCurrentTrimedCookie() << kCookieShift;
+   }
+diff --git a/art/runtime/obj_ptr.h b/art/runtime/obj_ptr.h
+index 9c756a1..cb72939 100644
+--- a/art/runtime/obj_ptr.h
++++ b/art/runtime/obj_ptr.h
+@@ -17,6 +17,7 @@
+ #ifndef ART_RUNTIME_OBJ_PTR_H_
+ #define ART_RUNTIME_OBJ_PTR_H_
+
++#include "base/heap_reference.h"
+ #include <iosfwd>
+ #include <type_traits>
+
+@@ -91,8 +92,8 @@ class ObjPtr {
+   // Ptr unchecked does not check that object pointer is valid. Do not use if you can avoid it.
+   OBJPTR_INLINE MirrorType* PtrUnchecked() const {
+     if (kObjPtrPoisoning) {
+-      return reinterpret_cast<MirrorType*>(
+-          static_cast<uintptr_t>(static_cast<uint32_t>(reference_ << kObjectAlignmentShift)));
++      return DecodeHeapReference<MirrorType>(
++          static_cast<uint32_t>(reference_ << kObjectAlignmentShift));
+     } else {
+       return reinterpret_cast<MirrorType*>(reference_);
+     }
+diff --git a/art/runtime/runtime.cc b/art/runtime/runtime.cc
+index 0a422f1..ceaf121 100644
+--- a/art/runtime/runtime.cc
++++ b/art/runtime/runtime.cc
+@@ -1391,6 +1391,7 @@ void Runtime::InitNonZygoteOrPostFork(
+     // Marker used for dev tracing similar to above markers.
+     ScopedTrace tr("perfetto_javaheapprof init.");
+   }
++#if !defined(__APPLE__)
+   if (Runtime::Current()->IsSystemServer()) {
+     std::string err;
+     ScopedTrace tr("odrefresh and device stats logging");
+@@ -1400,6 +1401,7 @@ void Runtime::InitNonZygoteOrPostFork(
+       LOG(WARNING) << "Failed to upload odrefresh metrics: " << err;
+     }
+   }
++#endif
+
+   if (LIKELY(automatically_set_jni_ids_indirection_) && CanSetJniIdType()) {
+     if (IsJavaDebuggable()) {
+@@ -3584,6 +3586,7 @@ size_t Runtime::MadviseFileForRange(size_t madvise_size_limit_bytes,
+
+   size_t io_transfer_size_bytes = kDefaultIoTransferSizeBytes;
+
++#if defined(POSIX_FADV_SEQUENTIAL) && defined(POSIX_FADV_NORMAL)
+   // fadvise req 1: The target size is sufficiently large *and* we have a valid backing FD.
+   // This unlocks larger readahead and improves IO, but minimizes extra syscalls for small reads.
+   const bool should_fadvise =
+@@ -3601,6 +3604,7 @@ size_t Runtime::MadviseFileForRange(size_t madvise_size_limit_bytes,
+     // Note: We temporarily hint the entire file, resetting after madvise completes.
+     posix_fadvise(optional_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+   }
++#endif
+
+   size_t chunks = (target_pos - map_begin + io_transfer_size_bytes - 1) / io_transfer_size_bytes;
+   SCOPED_TRACE << "madvising " << file_name
+@@ -3623,10 +3627,12 @@ size_t Runtime::MadviseFileForRange(size_t madvise_size_limit_bytes,
+     }
+     madvised_bytes += madvise_length;
+   }
++#if defined(POSIX_FADV_SEQUENTIAL) && defined(POSIX_FADV_NORMAL)
+   if (should_fadvise) {
+     // Restore the default file-backed readahead behavior.
+     posix_fadvise(optional_fd, 0, 0, POSIX_FADV_NORMAL);
+   }
++#endif
+
+   DCHECK_LE(madvised_bytes, madvise_size_limit_bytes)
+       << "Madvise should not have advised more than the requested size.";
+diff --git a/art/runtime/scoped_thread_priority_change.cc b/art/runtime/scoped_thread_priority_change.cc
+index 289b4e9..c8e6274 100644
+--- a/art/runtime/scoped_thread_priority_change.cc
++++ b/art/runtime/scoped_thread_priority_change.cc
+@@ -19,7 +19,6 @@
+ #include <sys/resource.h>
+
+ #include "base/mutex.h"
+-#include "com_android_libcore.h"
+ #include "thread-inl.h"
+
+ namespace art HIDDEN {
+diff --git a/art/runtime/signal_catcher.cc b/art/runtime/signal_catcher.cc
+index 4a88fcd..cad1ed9 100644
+--- a/art/runtime/signal_catcher.cc
++++ b/art/runtime/signal_catcher.cc
+@@ -96,12 +96,19 @@ SignalCatcher::~SignalCatcher() {
+   // Since we know the thread is just sitting around waiting for signals
+   // to arrive, send it one.
+   SetHaltFlag(true);
++#if defined(__APPLE__)
++  const auto shutdown_message =
++      android::base::StringPrintf("signal catcher shutdown: %p", static_cast<void*>(pthread_));
++#else
++  const auto shutdown_message =
++      android::base::StringPrintf("signal catcher shutdown: %lu", pthread_);
++#endif
+   CHECK_PTHREAD_CALL(pthread_kill,
+                      (pthread_, SIGQUIT),
+-                     android::base::StringPrintf("signal catcher shutdown: %lu", pthread_));
++                     shutdown_message);
+   CHECK_PTHREAD_CALL(pthread_join,
+                      (pthread_, nullptr),
+-                     android::base::StringPrintf("signal catcher shutdown: %lu", pthread_));
++                     shutdown_message);
+ }
+
+ void SignalCatcher::SetHaltFlag(bool new_value) {
+diff --git a/art/runtime/signal_set.h b/art/runtime/signal_set.h
+index ceda92d..106b4a7 100644
+--- a/art/runtime/signal_set.h
++++ b/art/runtime/signal_set.h
+@@ -23,7 +23,7 @@
+
+ #include "base/macros.h"
+
+-#if defined(__GLIBC__) || defined(ANDROID_HOST_MUSL)
++#if defined(__GLIBC__) || defined(ANDROID_HOST_MUSL) || defined(__APPLE__)
+ #define sigset64_t sigset_t
+ #define sigemptyset64 sigemptyset
+ #define sigaddset64 sigaddset
+@@ -57,7 +57,17 @@ class SignalSet {
+   int Wait(siginfo_t* info) {
+     // Sleep in sigwait() until a signal arrives. gdb causes EINTR failures.
+     while (true) {
++#if defined(__APPLE__)
++      // Darwin sigwait does not provide queued signal data.
++      int signal_number = 0;
++      int rc = sigwait(&set_, &signal_number);
++      if (rc == EINTR) continue;
++      CHECK_EQ(rc, 0);
++      *info = {};
++      info->si_signo = signal_number;
++#else
+       int signal_number = TEMP_FAILURE_RETRY(sigwaitinfo64(&set_, info));
++#endif
+       if (signal_number > 0) {
+         return signal_number;
+       }
+diff --git a/art/runtime/thread.cc b/art/runtime/thread.cc
+index 0812abe..085ab83 100644
+--- a/art/runtime/thread.cc
++++ b/art/runtime/thread.cc
+@@ -125,14 +125,20 @@
+ #include "trace.h"
+ #include "trace_common.h"
+ #include "trace_profile.h"
++#if defined(__APPLE__)
++#include "darwin_local_unwind.h"
++#else
+ #include "unwindstack/AndroidUnwinder.h"
++#endif
+ #include "well_known_classes-inl.h"
+
+ #ifdef ART_TARGET_ANDROID
+ #include <android/set_abort_message.h>
+ #endif
+
+-#if ART_USE_FUTEXES
++#if defined(__APPLE__)
++#include "art_apple/futex.h"
++#elif ART_USE_FUTEXES
+ #include <linux/futex.h>
+ #include <sys/syscall.h>
+ #endif  // ART_USE_FUTEXES
+@@ -151,6 +157,10 @@ static_assert(std::is_same_v<ScopedArtUtfChars, ScopedJniUtfChars>);
+ extern "C" __attribute__((weak)) void* __hwasan_tag_pointer(const volatile void* p,
+                                                             unsigned char tag);
+
++#ifdef __APPLE__
++#include <mach/mach.h>
++#endif
++
+ namespace art_flags = com::android::art::flags;
+
+ namespace art HIDDEN {
+@@ -913,8 +923,12 @@ void Thread::InstallImplicitProtection() {
+       volatile char space[space_size] __attribute__((uninitialized));
+       [[maybe_unused]] char sink = space[zero];
+       // Remove tag from the pointer. Nop in non-hwasan builds.
++#if defined(__APPLE__) && !__has_feature(hwaddress_sanitizer)
++      uintptr_t addr = reinterpret_cast<uintptr_t>(space);
++#else
+       uintptr_t addr = reinterpret_cast<uintptr_t>(
+           __hwasan_tag_pointer != nullptr ? __hwasan_tag_pointer(space, 0) : space);
++#endif
+       if (addr >= target + kMinPageSize) {
+         Touch(target);
+       }
+@@ -1703,7 +1717,19 @@ void Thread::GetThreadName(std::string& name) const {
+ }
+
+ uint64_t Thread::GetCpuMicroTime() const {
+-#if defined(__linux__)
++#if defined(__APPLE__)
++  thread_basic_info_data_t data{};
++  mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
++  auto port = pthread_mach_thread_np(tlsPtr_.pthread_self);
++  if (thread_info(port, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&data), &count)
++      != KERN_SUCCESS) {
++    return UINT64_MAX;
++  }
++  auto micros = [](const time_value_t& t) -> uint64_t {
++    return static_cast<uint64_t>(t.seconds) * 1000000u + static_cast<uint64_t>(t.microseconds);
++  };
++  return micros(data.user_time) + micros(data.system_time);
++#elif defined(__linux__)
+   return Thread::GetCpuNanoTime() / 1000;
+ #else  // __APPLE__
+   UNIMPLEMENTED(WARNING);
+@@ -1712,7 +1738,10 @@ uint64_t Thread::GetCpuMicroTime() const {
+ }
+
+ uint64_t Thread::GetCpuNanoTime() const {
+-#if defined(__linux__)
++#if defined(__APPLE__)
++  const uint64_t us = GetCpuMicroTime();
++  return us == UINT64_MAX ? UINT64_MAX : us * 1000u;
++#elif defined(__linux__)
+   clockid_t cpu_clock_id;
+   pthread_getcpuclockid(tlsPtr_.pthread_self, &cpu_clock_id);
+   timespec now;
+@@ -2309,7 +2338,12 @@ void Thread::DumpState(std::ostream& os, const Thread* thread, pid_t tid) {
+     }
+   }
+
++#ifdef __APPLE__
++  // No sched_getscheduler(tid) on Darwin. Leave the diagnostic label empty.
++  int scheduler = -1;
++#else
+   int scheduler = sched_getscheduler(tid);
++#endif
+   const char* sched_name = nullptr;
+   if (scheduler == SCHED_FIFO) {
+     sched_name = " SCHED_FIFO!";
+@@ -2664,7 +2698,9 @@ Thread::DumpOrder Thread::DumpStack(std::ostream& os,
+                                     bool dump_native_stack,
+                                     bool force_dump_stack) const {
+   unwindstack::AndroidLocalUnwinder unwinder;
++#if !defined(__APPLE__)
+   unwinder.set_use_global_elf_cache(true);
++#endif
+   return DumpStack(os, unwinder, dump_native_stack, force_dump_stack);
+ }
+
+diff --git a/art/runtime/thread_list.cc b/art/runtime/thread_list.cc
+index 569de49..9f924ff 100644
+--- a/art/runtime/thread_list.cc
++++ b/art/runtime/thread_list.cc
+@@ -57,10 +57,16 @@
+ #include "scoped_thread_state_change-inl.h"
+ #include "thread.h"
+ #include "trace.h"
++#if defined(__APPLE__)
++#include "darwin_local_unwind.h"
++#else
+ #include "unwindstack/AndroidUnwinder.h"
++#endif
+ #include "well_known_classes.h"
+
+-#if ART_USE_FUTEXES
++#if defined(__APPLE__)
++#include "art_apple/futex.h"
++#elif ART_USE_FUTEXES
+ #include <linux/futex.h>
+ #include <sys/syscall.h>
+ #endif  // ART_USE_FUTEXES
+@@ -129,7 +135,9 @@ pid_t ThreadList::GetLockOwner() {
+ void ThreadList::DumpNativeStacks(std::ostream& os) {
+   MutexLock mu(Thread::Current(), *Locks::thread_list_lock_);
+   unwindstack::AndroidLocalUnwinder unwinder;
++#if !defined(__APPLE__)
+   unwinder.set_use_global_elf_cache(true);
++#endif
+   for (const auto& thread : list_) {
+     os << "DUMPING THREAD " << thread->GetTid() << "\n";
+     DumpNativeStack(os, unwinder, thread->GetTid(), "\t");
+@@ -201,9 +209,13 @@ class DumpCheckpoint final : public Closure {
+         // Avoid verifying count in case a thread doesn't end up passing through the barrier.
+         // This avoids a SIGABRT that would otherwise happen in the destructor.
+         barrier_(0, /*verify_count_on_shutdown=*/false),
++#if !defined(__APPLE__)
+         unwinder_(std::vector<std::string>{}, std::vector<std::string> {"oat", "odex"}),
++#endif
+         dump_native_stack_(dump_native_stack) {
++#if !defined(__APPLE__)
+     unwinder_.set_use_global_elf_cache(true);
++#endif
+   }
+
+   void Run(Thread* thread) override {
+diff --git a/art/sigchainlib/sigchain.cc b/art/sigchainlib/sigchain.cc
+index aaaa49f..cdcf769 100644
+--- a/art/sigchainlib/sigchain.cc
++++ b/art/sigchainlib/sigchain.cc
+@@ -141,6 +141,8 @@ static void lookup_libc_symbol(T* output, T wrapper, const char* name) {
+   constexpr const char* libc_name = "libc.so.6";
+ #elif defined(ANDROID_HOST_MUSL)
+   constexpr const char* libc_name = "libc_musl.so";
++#elif defined(__APPLE__)
++  constexpr const char* libc_name = "/usr/lib/libSystem.B.dylib";
+ #else
+ #error unsupported libc: not bionic or glibc?
+ #endif
+@@ -319,7 +321,7 @@ class SignalChain {
+     //
+     // [1] https://github.com/mpe/linux-fullhistory/commit/c0f806c86fc8b07ad426df023f1a4bb0e53c64f6
+     // [2] https://lore.kernel.org/linux-arm-kernel/cover.1605235762.git.pcc@google.com/
+-#if !defined(__BIONIC__)
++#if defined(__linux__) && !defined(__BIONIC__)
+ #define SA_RESTORER 0x04000000
+ #endif
+     kernel_supported_flags_ = SA_NOCLDSTOP | SA_NOCLDWAIT | SA_SIGINFO | SA_ONSTACK | SA_RESTART |
+@@ -486,10 +488,12 @@ void SignalChain::Handler(int signo, siginfo_t* siginfo, void* ucontext_raw) {
+   // For all non-GWP-ASan-recoverable crashes, or crashes where recovery is not possible,
+   // android_handle_signal returns false, and we will continue to the rest of the sigchain handler
+   // logic.
++#if !defined(__APPLE__)
+   if (android_handle_signal != nullptr && android_handle_signal(signo, siginfo, ucontext_raw)) {
+     return;
+   }
+
++#endif
+   // Forward to the user's signal handler.
+   int handler_flags = chains[signo].action_.sa_flags;
+   ucontext_t* ucontext = static_cast<ucontext_t*>(ucontext_raw);
+@@ -525,8 +529,11 @@ void SignalChain::Handler(int signo, siginfo_t* siginfo, void* ucontext_raw) {
+     chains[signo].action_.sa_sigaction(signo, siginfo, ucontext_raw);
+   } else {
+     auto handler = chains[signo].action_.sa_handler;
+-    if (handler == SIG_DFL ||
+-        (handler == SIG_IGN && signo == SIGSYS && siginfo->si_code == SYS_SECCOMP)) {
++    bool reset_default = handler == SIG_DFL;
++#if defined(__linux__)
++    reset_default |= handler == SIG_IGN && signo == SIGSYS && siginfo->si_code == SYS_SECCOMP;
++#endif
++    if (reset_default) {
+       // We'll only get here if debuggerd is disabled. In that case, whatever next tries to handle
+       // the crash will have no way to know our ucontext, and thus no way to dump the original crash
+       // stack (since we're on an alternate stack.) Let's remove our handler and return. Then the

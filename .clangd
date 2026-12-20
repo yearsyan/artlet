@@ -1,0 +1,50 @@
+# Artlet clangd configuration.
+# Picks up compile_commands.json synced to the repo root via CMake (`ARTLET_SYNC_COMPILE_COMMANDS=ON`).
+
+CompileFlags:
+  Remove:
+    - -fconserve-stack
+    - -fno-var-tracking-assignments
+
+Index:
+  Background: Build
+  StandardLibrary: Yes
+
+Diagnostics:
+  # Keep include diagnostics non-intrusive for POSIX/JNI/NDK headers;
+  # clang-tidy rules are loaded from .clang-tidy in the repository root.
+  UnusedIncludes: None
+  MissingIncludes: None
+  ClangTidy:
+    FastCheckFilter: Strict
+
+InlayHints:
+  Enabled: Yes
+  ParameterNames: Yes
+  DeducedTypes: Yes
+  Designators: Yes
+  BlockEnd: No
+
+Hover:
+  ShowAKA: Yes
+
+Completion:
+  AllScopes: Yes
+  ArgumentLists: FullPlaceholders
+  HeaderInsertion: IWYU
+
+---
+# Skip imported Apple runtime reference sources.
+If:
+  PathMatch: runtime/build/darwin/ref/.*
+
+Index:
+  Background: Skip
+
+---
+# Skip generated build and cache directories if present inside the workspace.
+If:
+  PathMatch: (build|out|cmake-build-.*|code_cache)/.*
+
+Index:
+  Background: Skip

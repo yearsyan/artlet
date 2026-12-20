@@ -1,0 +1,481 @@
+diff --git a/Android.bp b/Android.bp
+index ce54d9d..8ca79c2 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -1,5 +1,6 @@
+ build = [
+     "Android.gen.bp",
++    "Artlet.bp",
+ ]
+ 
+ cc_library_static {
+diff --git a/Artlet.bp b/Artlet.bp
+new file mode 100644
+index 0000000..99b7f78
+--- /dev/null
++++ b/Artlet.bp
+@@ -0,0 +1,308 @@
++// Artlet host Skia static target with CPU + Ganesh GLES support (no link-time EGL/GLES deps).
++
++filegroup {
++    name: "libskia_artlet_ganesh_gl_srcs",
++    srcs: [
++        "src/gpu/Blend.cpp",
++        "src/gpu/BlendFormula.cpp",
++        "src/gpu/BlurUtils.cpp",
++        "src/gpu/DataUtils.cpp",
++        "src/gpu/DitherUtils.cpp",
++        "src/gpu/GlobalResourceStats.cpp",
++        "src/gpu/GradientBitmap.cpp",
++        "src/gpu/MutableTextureState.cpp",
++        "src/gpu/RectanizerPow2.cpp",
++        "src/gpu/RectanizerSkyline.cpp",
++        "src/gpu/ResourceKey.cpp",
++        "src/gpu/ShaderErrorHandler.cpp",
++        "src/gpu/SkBackingFit.cpp",
++        "src/gpu/SkSLToBackend.cpp",
++        "src/gpu/Swizzle.cpp",
++        "src/gpu/TiledTextureUtils.cpp",
++        "src/gpu/ganesh/ClipStack.cpp",
++        "src/gpu/ganesh/Device.cpp",
++        "src/gpu/ganesh/Device_drawTexture.cpp",
++        "src/gpu/ganesh/GrAtlasTypes.cpp",
++        "src/gpu/ganesh/GrAttachment.cpp",
++        "src/gpu/ganesh/GrAuditTrail.cpp",
++        "src/gpu/ganesh/GrBackendSemaphore.cpp",
++        "src/gpu/ganesh/GrBackendSurface.cpp",
++        "src/gpu/ganesh/GrBackendTextureImageGenerator.cpp",
++        "src/gpu/ganesh/GrBackendUtils.cpp",
++        "src/gpu/ganesh/GrBlurUtils.cpp",
++        "src/gpu/ganesh/GrBufferAllocPool.cpp",
++        "src/gpu/ganesh/GrBufferTransferRenderTask.cpp",
++        "src/gpu/ganesh/GrBufferUpdateRenderTask.cpp",
++        "src/gpu/ganesh/GrCanvas.cpp",
++        "src/gpu/ganesh/GrCaps.cpp",
++        "src/gpu/ganesh/GrClientMappedBufferManager.cpp",
++        "src/gpu/ganesh/GrColorInfo.cpp",
++        "src/gpu/ganesh/GrColorSpaceXform.cpp",
++        "src/gpu/ganesh/GrContextThreadSafeProxy.cpp",
++        "src/gpu/ganesh/GrContext_Base.cpp",
++        "src/gpu/ganesh/GrCopyRenderTask.cpp",
++        "src/gpu/ganesh/GrDDLContext.cpp",
++        "src/gpu/ganesh/GrDDLTask.cpp",
++        "src/gpu/ganesh/GrDataUtils.cpp",
++        "src/gpu/ganesh/GrDefaultGeoProcFactory.cpp",
++        "src/gpu/ganesh/GrDeferredDisplayList.cpp",
++        "src/gpu/ganesh/GrDeferredDisplayListRecorder.cpp",
++        "src/gpu/ganesh/GrDirectContext.cpp",
++        "src/gpu/ganesh/GrDirectContextPriv.cpp",
++        "src/gpu/ganesh/GrDistanceFieldGenFromVector.cpp",
++        "src/gpu/ganesh/GrDrawOpAtlas.cpp",
++        "src/gpu/ganesh/GrDrawOpTest.cpp",
++        "src/gpu/ganesh/GrDrawingManager.cpp",
++        "src/gpu/ganesh/GrDriverBugWorkarounds.cpp",
++        "src/gpu/ganesh/GrDynamicAtlas.cpp",
++        "src/gpu/ganesh/GrEagerVertexAllocator.cpp",
++        "src/gpu/ganesh/GrFixedClip.cpp",
++        "src/gpu/ganesh/GrFragmentProcessor.cpp",
++        "src/gpu/ganesh/GrFragmentProcessors.cpp",
++        "src/gpu/ganesh/GrGeometryProcessor.cpp",
++        "src/gpu/ganesh/GrGpu.cpp",
++        "src/gpu/ganesh/GrGpuBuffer.cpp",
++        "src/gpu/ganesh/GrGpuResource.cpp",
++        "src/gpu/ganesh/GrImageContext.cpp",
++        "src/gpu/ganesh/GrImageInfo.cpp",
++        "src/gpu/ganesh/GrManagedResource.cpp",
++        "src/gpu/ganesh/GrMemoryPool.cpp",
++        "src/gpu/ganesh/GrMeshBuffers.cpp",
++        "src/gpu/ganesh/GrMeshDrawTarget.cpp",
++        "src/gpu/ganesh/GrOnFlushResourceProvider.cpp",
++        "src/gpu/ganesh/GrOpFlushState.cpp",
++        "src/gpu/ganesh/GrOpsRenderPass.cpp",
++        "src/gpu/ganesh/GrPaint.cpp",
++        "src/gpu/ganesh/GrPersistentCacheUtils.cpp",
++        "src/gpu/ganesh/GrPipeline.cpp",
++        "src/gpu/ganesh/GrProcessor.cpp",
++        "src/gpu/ganesh/GrProcessorAnalysis.cpp",
++        "src/gpu/ganesh/GrProcessorSet.cpp",
++        "src/gpu/ganesh/GrProcessorUnitTest.cpp",
++        "src/gpu/ganesh/GrProgramDesc.cpp",
++        "src/gpu/ganesh/GrProgramInfo.cpp",
++        "src/gpu/ganesh/GrPromiseImageTexture.cpp",
++        "src/gpu/ganesh/GrProxyProvider.cpp",
++        "src/gpu/ganesh/GrRecordingContext.cpp",
++        "src/gpu/ganesh/GrRecordingContextPriv.cpp",
++        "src/gpu/ganesh/GrRenderTarget.cpp",
++        "src/gpu/ganesh/GrRenderTargetProxy.cpp",
++        "src/gpu/ganesh/GrRenderTask.cpp",
++        "src/gpu/ganesh/GrRenderTaskCluster.cpp",
++        "src/gpu/ganesh/GrResourceAllocator.cpp",
++        "src/gpu/ganesh/GrResourceCache.cpp",
++        "src/gpu/ganesh/GrResourceProvider.cpp",
++        "src/gpu/ganesh/GrRingBuffer.cpp",
++        "src/gpu/ganesh/GrSWMaskHelper.cpp",
++        "src/gpu/ganesh/GrShaderCaps.cpp",
++        "src/gpu/ganesh/GrShaderVar.cpp",
++        "src/gpu/ganesh/GrStagingBufferManager.cpp",
++        "src/gpu/ganesh/GrStencilSettings.cpp",
++        "src/gpu/ganesh/GrStyle.cpp",
++        "src/gpu/ganesh/GrSurface.cpp",
++        "src/gpu/ganesh/GrSurfaceCharacterization.cpp",
++        "src/gpu/ganesh/GrSurfaceProxy.cpp",
++        "src/gpu/ganesh/GrSurfaceProxyView.cpp",
++        "src/gpu/ganesh/GrTestUtils.cpp",
++        "src/gpu/ganesh/GrTexture.cpp",
++        "src/gpu/ganesh/GrTextureProxy.cpp",
++        "src/gpu/ganesh/GrTextureProxyCacheAccess.cpp",
++        "src/gpu/ganesh/GrTextureRenderTargetProxy.cpp",
++        "src/gpu/ganesh/GrTextureResolveRenderTask.cpp",
++        "src/gpu/ganesh/GrThreadSafeCache.cpp",
++        "src/gpu/ganesh/GrThreadSafePipelineBuilder.cpp",
++        "src/gpu/ganesh/GrTransferFromRenderTask.cpp",
++        "src/gpu/ganesh/GrUniformDataManager.cpp",
++        "src/gpu/ganesh/GrUtil.cpp",
++        "src/gpu/ganesh/GrVertexChunkArray.cpp",
++        "src/gpu/ganesh/GrWaitRenderTask.cpp",
++        "src/gpu/ganesh/GrWritePixelsRenderTask.cpp",
++        "src/gpu/ganesh/GrXferProcessor.cpp",
++        "src/gpu/ganesh/GrYUVABackendTextures.cpp",
++        "src/gpu/ganesh/GrYUVATextureProxies.cpp",
++        "src/gpu/ganesh/PathRenderer.cpp",
++        "src/gpu/ganesh/PathRendererChain.cpp",
++        "src/gpu/ganesh/SkGr.cpp",
++        "src/gpu/ganesh/StencilMaskHelper.cpp",
++        "src/gpu/ganesh/SurfaceContext.cpp",
++        "src/gpu/ganesh/SurfaceDrawContext.cpp",
++        "src/gpu/ganesh/SurfaceFillContext.cpp",
++        "src/gpu/ganesh/effects/GrBezierEffect.cpp",
++        "src/gpu/ganesh/effects/GrBicubicEffect.cpp",
++        "src/gpu/ganesh/effects/GrBitmapTextGeoProc.cpp",
++        "src/gpu/ganesh/effects/GrBlendFragmentProcessor.cpp",
++        "src/gpu/ganesh/effects/GrColorTableEffect.cpp",
++        "src/gpu/ganesh/effects/GrConvexPolyEffect.cpp",
++        "src/gpu/ganesh/effects/GrCoverageSetOpXP.cpp",
++        "src/gpu/ganesh/effects/GrCustomXfermode.cpp",
++        "src/gpu/ganesh/effects/GrDisableColorXP.cpp",
++        "src/gpu/ganesh/effects/GrDistanceFieldGeoProc.cpp",
++        "src/gpu/ganesh/effects/GrMatrixEffect.cpp",
++        "src/gpu/ganesh/effects/GrModulateAtlasCoverageEffect.cpp",
++        "src/gpu/ganesh/effects/GrOvalEffect.cpp",
++        "src/gpu/ganesh/effects/GrPerlinNoise2Effect.cpp",
++        "src/gpu/ganesh/effects/GrPorterDuffXferProcessor.cpp",
++        "src/gpu/ganesh/effects/GrRRectEffect.cpp",
++        "src/gpu/ganesh/effects/GrShadowGeoProc.cpp",
++        "src/gpu/ganesh/effects/GrSkSLFP.cpp",
++        "src/gpu/ganesh/effects/GrTextureEffect.cpp",
++        "src/gpu/ganesh/effects/GrYUVtoRGBEffect.cpp",
++        "src/gpu/ganesh/geometry/GrAAConvexTessellator.cpp",
++        "src/gpu/ganesh/geometry/GrAATriangulator.cpp",
++        "src/gpu/ganesh/geometry/GrPathUtils.cpp",
++        "src/gpu/ganesh/geometry/GrQuad.cpp",
++        "src/gpu/ganesh/geometry/GrQuadUtils.cpp",
++        "src/gpu/ganesh/geometry/GrShape.cpp",
++        "src/gpu/ganesh/geometry/GrStyledShape.cpp",
++        "src/gpu/ganesh/geometry/GrTriangulator.cpp",
++        "src/gpu/ganesh/gl/GrGLAssembleGLESInterfaceAutogen.cpp",
++        "src/gpu/ganesh/gl/GrGLAssembleGLInterfaceAutogen.cpp",
++        "src/gpu/ganesh/gl/GrGLAssembleHelpers.cpp",
++        "src/gpu/ganesh/gl/GrGLAssembleInterface.cpp",
++        "src/gpu/ganesh/gl/GrGLAssembleWebGLInterfaceAutogen.cpp",
++        "src/gpu/ganesh/gl/GrGLAttachment.cpp",
++        "src/gpu/ganesh/gl/GrGLBackendSurface.cpp",
++        "src/gpu/ganesh/gl/GrGLBuffer.cpp",
++        "src/gpu/ganesh/gl/GrGLCaps.cpp",
++        "src/gpu/ganesh/gl/GrGLContext.cpp",
++        "src/gpu/ganesh/gl/GrGLDirectContext.cpp",
++        "src/gpu/ganesh/gl/GrGLExtensions.cpp",
++        "src/gpu/ganesh/gl/GrGLFinishCallbacks.cpp",
++        "src/gpu/ganesh/gl/GrGLGLSL.cpp",
++        "src/gpu/ganesh/gl/GrGLGpu.cpp",
++        "src/gpu/ganesh/gl/GrGLGpuProgramCache.cpp",
++        "src/gpu/ganesh/gl/GrGLInterfaceAutogen.cpp",
++        "src/gpu/ganesh/gl/GrGLOpsRenderPass.cpp",
++        "src/gpu/ganesh/gl/GrGLProgram.cpp",
++        "src/gpu/ganesh/gl/GrGLProgramDataManager.cpp",
++        "src/gpu/ganesh/gl/GrGLRenderTarget.cpp",
++        "src/gpu/ganesh/gl/GrGLSemaphore.cpp",
++        "src/gpu/ganesh/gl/GrGLTexture.cpp",
++        "src/gpu/ganesh/gl/GrGLTextureRenderTarget.cpp",
++        "src/gpu/ganesh/gl/GrGLTypesPriv.cpp",
++        "src/gpu/ganesh/gl/GrGLUniformHandler.cpp",
++        "src/gpu/ganesh/gl/GrGLUtil.cpp",
++        "src/gpu/ganesh/gl/GrGLVertexArray.cpp",
++        "src/gpu/ganesh/gl/builders/GrGLProgramBuilder.cpp",
++        "src/gpu/ganesh/gl/builders/GrGLShaderStringBuilder.cpp",
++        "src/gpu/ganesh/glsl/GrGLSLBlend.cpp",
++        "src/gpu/ganesh/glsl/GrGLSLFragmentShaderBuilder.cpp",
++        "src/gpu/ganesh/glsl/GrGLSLProgramBuilder.cpp",
++        "src/gpu/ganesh/glsl/GrGLSLProgramDataManager.cpp",
++        "src/gpu/ganesh/glsl/GrGLSLShaderBuilder.cpp",
++        "src/gpu/ganesh/glsl/GrGLSLUniformHandler.cpp",
++        "src/gpu/ganesh/glsl/GrGLSLVarying.cpp",
++        "src/gpu/ganesh/glsl/GrGLSLVertexGeoBuilder.cpp",
++        "src/gpu/ganesh/gradients/GrGradientBitmapCache.cpp",
++        "src/gpu/ganesh/gradients/GrGradientShader.cpp",
++        "src/gpu/ganesh/image/GrImageUtils.cpp",
++        "src/gpu/ganesh/image/GrMippedBitmap.cpp",
++        "src/gpu/ganesh/image/GrTextureGenerator.cpp",
++        "src/gpu/ganesh/image/SkImage_Ganesh.cpp",
++        "src/gpu/ganesh/image/SkImage_GaneshBase.cpp",
++        "src/gpu/ganesh/image/SkImage_GaneshFactories.cpp",
++        "src/gpu/ganesh/image/SkImage_GaneshYUVA.cpp",
++        "src/gpu/ganesh/image/SkImage_LazyTexture.cpp",
++        "src/gpu/ganesh/image/SkImage_RasterPinnable.cpp",
++        "src/gpu/ganesh/image/SkSpecialImage_Ganesh.cpp",
++        "src/gpu/ganesh/mock/GrMockBackendSurface.cpp",
++        "src/gpu/ganesh/mock/GrMockCaps.cpp",
++        "src/gpu/ganesh/mock/GrMockGpu.cpp",
++        "src/gpu/ganesh/mock/GrMockTypes.cpp",
++        "src/gpu/ganesh/ops/AAConvexPathRenderer.cpp",
++        "src/gpu/ganesh/ops/AAHairLinePathRenderer.cpp",
++        "src/gpu/ganesh/ops/AALinearizingConvexPathRenderer.cpp",
++        "src/gpu/ganesh/ops/AtlasInstancedHelper.cpp",
++        "src/gpu/ganesh/ops/AtlasPathRenderer.cpp",
++        "src/gpu/ganesh/ops/AtlasRenderTask.cpp",
++        "src/gpu/ganesh/ops/AtlasTextOp.cpp",
++        "src/gpu/ganesh/ops/ClearOp.cpp",
++        "src/gpu/ganesh/ops/DashLinePathRenderer.cpp",
++        "src/gpu/ganesh/ops/DashOp.cpp",
++        "src/gpu/ganesh/ops/DefaultPathRenderer.cpp",
++        "src/gpu/ganesh/ops/DrawAtlasOp.cpp",
++        "src/gpu/ganesh/ops/DrawAtlasPathOp.cpp",
++        "src/gpu/ganesh/ops/DrawMeshOp.cpp",
++        "src/gpu/ganesh/ops/DrawableOp.cpp",
++        "src/gpu/ganesh/ops/FillRRectOp.cpp",
++        "src/gpu/ganesh/ops/FillRectOp.cpp",
++        "src/gpu/ganesh/ops/GrMeshDrawOp.cpp",
++        "src/gpu/ganesh/ops/GrOp.cpp",
++        "src/gpu/ganesh/ops/GrOvalOpFactory.cpp",
++        "src/gpu/ganesh/ops/GrSimpleMeshDrawOpHelper.cpp",
++        "src/gpu/ganesh/ops/GrSimpleMeshDrawOpHelperWithStencil.cpp",
++        "src/gpu/ganesh/ops/LatticeOp.cpp",
++        "src/gpu/ganesh/ops/OpsTask.cpp",
++        "src/gpu/ganesh/ops/PathInnerTriangulateOp.cpp",
++        "src/gpu/ganesh/ops/PathStencilCoverOp.cpp",
++        "src/gpu/ganesh/ops/PathTessellateOp.cpp",
++        "src/gpu/ganesh/ops/QuadPerEdgeAA.cpp",
++        "src/gpu/ganesh/ops/RegionOp.cpp",
++        "src/gpu/ganesh/ops/ShadowRRectOp.cpp",
++        "src/gpu/ganesh/ops/SmallPathAtlasMgr.cpp",
++        "src/gpu/ganesh/ops/SmallPathRenderer.cpp",
++        "src/gpu/ganesh/ops/SmallPathShapeData.cpp",
++        "src/gpu/ganesh/ops/SoftwarePathRenderer.cpp",
++        "src/gpu/ganesh/ops/StrokeRectOp.cpp",
++        "src/gpu/ganesh/ops/StrokeTessellateOp.cpp",
++        "src/gpu/ganesh/ops/TessellationPathRenderer.cpp",
++        "src/gpu/ganesh/ops/TextureOp.cpp",
++        "src/gpu/ganesh/ops/TriangulatingPathRenderer.cpp",
++        "src/gpu/ganesh/surface/SkSurface_Ganesh.cpp",
++        "src/gpu/ganesh/tessellate/GrPathTessellationShader.cpp",
++        "src/gpu/ganesh/tessellate/GrStrokeTessellationShader.cpp",
++        "src/gpu/ganesh/tessellate/GrTessellationShader.cpp",
++        "src/gpu/ganesh/tessellate/PathTessellator.cpp",
++        "src/gpu/ganesh/tessellate/StrokeTessellator.cpp",
++        "src/gpu/ganesh/text/GlyphData.cpp",
++        "src/gpu/ganesh/text/GrAtlasManager.cpp",
++        "src/gpu/ganesh/text/TextStrike.cpp",
++        "src/gpu/tessellate/FixedCountBufferUtils.cpp",
++        "src/gpu/tessellate/Tessellation.cpp",
++        "src/sksl/codegen/SkSLGLSLCodeGenerator.cpp",
++        "src/sksl/codegen/SkSLPipelineStageCodeGenerator.cpp",
++        "src/text/gpu/DistanceFieldAdjustTable.cpp",
++        "src/text/gpu/GlyphVector.cpp",
++        "src/text/gpu/SDFMaskFilter.cpp",
++        "src/text/gpu/SkChromeRemoteGlyphCache.cpp",
++        "src/text/gpu/Slug.cpp",
++        "src/text/gpu/SlugImpl.cpp",
++        "src/text/gpu/StrikeCache.cpp",
++        "src/text/gpu/SubRunAllocator.cpp",
++        "src/text/gpu/SubRunContainer.cpp",
++        "src/text/gpu/SubRunControl.cpp",
++        "src/text/gpu/TextBlob.cpp",
++        "src/text/gpu/TextBlobRedrawCoordinator.cpp",
++        "src/text/gpu/VertexFiller.cpp",
++    ],
++}
++
++cc_library_host_static {
++    name: "libskia_artlet_gl",
++    cppflags: [
++        "-fexceptions",
++    ],
++    srcs: [
++        ":libskia_srcs",
++        ":libskia_linux_srcs",
++        ":libskia_artlet_ganesh_gl_srcs",
++    ],
++    local_include_dirs: [
++        "artlet_linux",
++    ],
++    export_include_dirs: [
++        "artlet_linux",
++    ],
++    generated_headers: [
++        "libskia_cxx_bridge_header",
++        "libskia_compat_cxx_bridge_header",
++    ],
++    generated_sources: [
++        "libskia_cxx_bridge_code",
++    ],
++    defaults: [
++        "skia_deps",
++        "skia_defaults",
++        "skia_host_deps",
++    ],
++}
+diff --git a/artlet_linux/include/config/SkUserConfig.h b/artlet_linux/include/config/SkUserConfig.h
+new file mode 100644
+index 0000000..e55976a
+--- /dev/null
++++ b/artlet_linux/include/config/SkUserConfig.h
+@@ -0,0 +1,150 @@
++// DO NOT MODIFY! This file is autogenerated by gn_to_bp.py.
++// If need to change a define, modify SkUserConfigManual.h
++#pragma once
++#include "SkUserConfigManual.h"
++
++#ifndef SK_CODEC_DECODES_BMP
++#define SK_CODEC_DECODES_BMP
++#endif
++
++#ifndef SK_CODEC_DECODES_GIF
++#define SK_CODEC_DECODES_GIF
++#endif
++
++#ifndef SK_CODEC_DECODES_ICO
++#define SK_CODEC_DECODES_ICO
++#endif
++
++#ifndef SK_CODEC_DECODES_JPEG
++#define SK_CODEC_DECODES_JPEG
++#endif
++
++#ifndef SK_CODEC_DECODES_JPEG_GAINMAPS
++#define SK_CODEC_DECODES_JPEG_GAINMAPS
++#endif
++
++#ifndef SK_CODEC_DECODES_PNG
++#define SK_CODEC_DECODES_PNG
++#endif
++
++#ifndef SK_CODEC_DECODES_PNG_WITH_LIBPNG
++#define SK_CODEC_DECODES_PNG_WITH_LIBPNG
++#endif
++
++#ifndef SK_CODEC_DECODES_PNG_WITH_RUST
++#define SK_CODEC_DECODES_PNG_WITH_RUST
++#endif
++
++#ifndef SK_CODEC_DECODES_RAW
++#define SK_CODEC_DECODES_RAW
++#endif
++
++#ifndef SK_CODEC_DECODES_WBMP
++#define SK_CODEC_DECODES_WBMP
++#endif
++
++#ifndef SK_CODEC_DECODES_WEBP
++#define SK_CODEC_DECODES_WEBP
++#endif
++
++#ifndef SK_CODEC_ENCODES_JPEG
++#define SK_CODEC_ENCODES_JPEG
++#endif
++
++#ifndef SK_CODEC_ENCODES_PNG
++#define SK_CODEC_ENCODES_PNG
++#endif
++
++#ifndef SK_CODEC_ENCODES_PNG_WITH_LIBPNG
++#define SK_CODEC_ENCODES_PNG_WITH_LIBPNG
++#endif
++
++#ifndef SK_CODEC_ENCODES_PNG_WITH_RUST
++#define SK_CODEC_ENCODES_PNG_WITH_RUST
++#endif
++
++#ifndef SK_CODEC_ENCODES_WEBP
++#define SK_CODEC_ENCODES_WEBP
++#endif
++
++#ifndef SK_CODEC_USES_PNG_WITH_RUST_FOR_ANDROID
++#define SK_CODEC_USES_PNG_WITH_RUST_FOR_ANDROID
++#endif
++
++#ifndef SK_ENABLE_ANDROID_UTILS
++#define SK_ENABLE_ANDROID_UTILS
++#endif
++
++#ifndef SK_ENABLE_AVX512_OPTS
++#define SK_ENABLE_AVX512_OPTS
++#endif
++
++#ifndef SK_ENABLE_PRECOMPILE
++#define SK_ENABLE_PRECOMPILE
++#endif
++
++#ifndef SK_FONTMGR_FREETYPE_EMPTY_AVAILABLE
++#define SK_FONTMGR_FREETYPE_EMPTY_AVAILABLE
++#endif
++
++#ifndef SK_GAMMA_APPLY_TO_A8
++#define SK_GAMMA_APPLY_TO_A8
++#endif
++
++#ifndef SK_GAMMA_CONTRAST
++#define SK_GAMMA_CONTRAST 0.0
++#endif
++
++#ifndef SK_GAMMA_EXPONENT
++#define SK_GAMMA_EXPONENT 1.4
++#endif
++
++#ifndef SK_HAS_WUFFS_LIBRARY
++#define SK_HAS_WUFFS_LIBRARY
++#endif
++
++#ifndef SK_R32_SHIFT
++#define SK_R32_SHIFT 16
++#endif
++
++#ifndef SK_SUPPORT_PDF
++#define SK_SUPPORT_PDF
++#endif
++
++#ifndef SK_TYPEFACE_FACTORY_FONTATIONS
++#define SK_TYPEFACE_FACTORY_FONTATIONS
++#endif
++
++#ifndef SK_TYPEFACE_FACTORY_FREETYPE
++#define SK_TYPEFACE_FACTORY_FREETYPE
++#endif
++
++#ifndef SK_XML
++#define SK_XML
++#endif
++
++// Correct SK_BUILD_FOR flags that may have been set by
++// SkTypes.h/Android.gen.bp
++#ifndef SK_BUILD_FOR_UNIX
++    #define SK_BUILD_FOR_UNIX
++#endif
++#ifdef SK_BUILD_FOR_ANDROID
++    #undef SK_BUILD_FOR_ANDROID
++#endif
++#if defined(SK_BUILD_FOR_ANDROID) || defined(SK_BUILD_FOR_IOS) || \
++    defined(SK_BUILD_FOR_MAC) || defined(SK_BUILD_FOR_WIN)
++    #error "Only SK_BUILD_FOR_UNIX should be defined!"
++#endif
++
++// Artlet Host Ganesh GLES 3.0 backend (dynamically resolved via GrGLMakeAssembledGLESInterface).
++#ifndef SK_GANESH
++#define SK_GANESH
++#endif
++
++#ifndef SK_GL
++#define SK_GL
++#endif
++
++#ifndef SK_DISABLE_LEGACY_GL_MAKE_NATIVE_INTERFACE
++#define SK_DISABLE_LEGACY_GL_MAKE_NATIVE_INTERFACE
++#endif

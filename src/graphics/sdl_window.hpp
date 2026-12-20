@@ -1,0 +1,45 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+
+#include "runtime/backend.hpp"
+
+struct SDL_Window;
+struct SDL_Renderer;
+
+namespace artlet::gfx {
+
+struct SdlWindowOptions {
+    std::string title = "Artlet";
+    uint32_t display_width = 720;
+    uint32_t display_height = 1280;
+    bool freeform = true;
+};
+
+// Owned by the CLI thread. On Linux the window can be prepared while ART
+// starts, but stays hidden until the backend and its control socket are ready.
+class SdlWindow {
+public:
+    explicit SdlWindow(const SdlWindowOptions& opts) : options(opts) {}
+    ~SdlWindow();
+    SdlWindow(const SdlWindow&) = delete;
+    SdlWindow& operator=(const SdlWindow&) = delete;
+
+    bool prepare(bool hidden, std::string* error);
+    bool run(runtime::IRuntimeBackend& backend,
+             const std::function<bool()>& should_stop, std::string* error);
+
+private:
+    const SdlWindowOptions options;
+    SDL_Window* window = nullptr;
+    SDL_Renderer* renderer = nullptr;
+    bool video_ready = false;
+    bool prepared_hidden = false;
+    int initial_win_w = 0;
+    int initial_win_h = 0;
+    double base_px_per_pt = 1.0;
+};
+
+}  // namespace artlet::gfx

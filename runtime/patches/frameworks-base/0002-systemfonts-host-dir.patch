@@ -1,0 +1,34 @@
+diff --git a/graphics/java/android/graphics/fonts/SystemFonts.java b/graphics/java/android/graphics/fonts/SystemFonts.java
+index 6205a938e..f36fe7a91 100644
+--- a/graphics/java/android/graphics/fonts/SystemFonts.java
++++ b/graphics/java/android/graphics/fonts/SystemFonts.java
+@@ -77,9 +77,18 @@ public final class SystemFonts {
+     private static final Object LOCK = new Object();
+     private static @GuardedBy("sLock") Set<Font> sAvailableFonts;
+ 
++    private static String getHostFontsDirOverride() {
++        String dir = System.getProperty("artlet.fonts_dir");
++        if (dir == null || dir.isEmpty()) {
++            return null;
++        }
++        return dir.endsWith("/") ? dir : (dir + "/");
++    }
++
+     @RavenwoodReplace
+     private static String getFontsXmlDir() {
+-        return DEVICE_FONTS_XML_DIR;
++        String overrideDir = getHostFontsDirOverride();
++        return overrideDir != null ? overrideDir : DEVICE_FONTS_XML_DIR;
+     }
+ 
+     private static String getFontsXmlDir$ravenwood() {
+@@ -88,7 +97,8 @@ public final class SystemFonts {
+ 
+     @RavenwoodReplace
+     private static String getSystemFontDir() {
+-        return DEVICE_FONT_DIR;
++        String overrideDir = getHostFontsDirOverride();
++        return overrideDir != null ? overrideDir : DEVICE_FONT_DIR;
+     }
+ 
+     private static String getSystemFontDir$ravenwood() {

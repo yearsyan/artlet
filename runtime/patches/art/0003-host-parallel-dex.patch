@@ -1,0 +1,187 @@
+diff --git a/runtime/oat/oat_file_manager.cc b/runtime/oat/oat_file_manager.cc
+--- a/runtime/oat/oat_file_manager.cc
++++ b/runtime/oat/oat_file_manager.cc
+@@ -18,6 +18,14 @@
+ 
+ #include <stdlib.h>
+ #include <sys/stat.h>
++
++#if !defined(ART_TARGET_ANDROID)
++#include <fcntl.h>
++#include <pthread.h>
++#include <unistd.h>
++#include <atomic>
++#include "nativehelper/scoped_utf_chars.h"
++#endif
+ 
+ #include <memory>
+ #include <vector>
+@@ -330,6 +338,152 @@
+   return art::SelectDexFilesToMadvise(std::move(metadata));
+ }
+ 
++#if !defined(ART_TARGET_ANDROID)
++namespace {
++
++// Only the bootstrap PathClassLoader gets a batch. Workers touch libdexfile only:
++// no JNIEnv, class resolution, OAT selection, class linker or JIT on these threads.
++using DexFiles = std::vector<std::unique_ptr<const DexFile>>;
++
++struct PreparedDex {
++  std::string path;
++  struct stat identity {};
++  DexFiles files;
++
++  bool Open(bool verify) {
++    File file(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK),
++              /*check_usage=*/false);
++    uint8_t magic[4];
++    if (!file.IsValid() || fstat(file.Fd(), &identity) != 0 ||
++        !S_ISREG(identity.st_mode) || (identity.st_mode & 0222) != 0 ||
++        pread(file.Fd(), magic, sizeof(magic), 0) != sizeof(magic) ||
++        !DexFileLoader::IsMagicValid(magic)) {
++      return false;
++    }
++    // Open the same descriptor we inspected. Keep all logical dex files in a
++    // v041 container together. Verification and checksum policy match the miss path.
++    ArtDexFileLoader loader(&file, path);
++    std::string error;
++    return loader.Open(path, verify, /*verify_checksum=*/true, &error, &files) && !files.empty();
++  }
++
++  bool Unchanged() const {
++    struct stat now {};
++    if (lstat(path.c_str(), &now) != 0 || now.st_dev != identity.st_dev ||
++        now.st_ino != identity.st_ino || now.st_size != identity.st_size) {
++      return false;
++    }
++#if defined(__APPLE__)
++    return now.st_ctimespec.tv_sec == identity.st_ctimespec.tv_sec &&
++           now.st_ctimespec.tv_nsec == identity.st_ctimespec.tv_nsec;
++#else
++    return now.st_ctim.tv_sec == identity.st_ctim.tv_sec &&
++           now.st_ctim.tv_nsec == identity.st_ctim.tv_nsec;
++#endif
++  }
++};
++
++struct DexBatch {
++  static constexpr size_t kMaxWorkers = 4;
++  std::vector<PreparedDex> entries;
++  const bool verify = Runtime::Current()->IsVerificationEnabled();
++  std::atomic<size_t> next{0};
++  std::atomic<bool> failed{false};
++  size_t hits = 0;
++
++  static void* Run(void* arg) {
++    auto& batch = *static_cast<DexBatch*>(arg);
++    while (!batch.failed.load(std::memory_order_relaxed)) {
++      size_t i = batch.next.fetch_add(1, std::memory_order_relaxed);
++      if (i >= batch.entries.size()) break;
++      if (!batch.entries[i].Open(batch.verify)) {
++        batch.failed.store(true, std::memory_order_relaxed);
++      }
++    }
++    return nullptr;
++  }
++
++  bool Prepare(const char* path, size_t workers) {
++    auto paths = android::base::Split(path, ":");
++    if (paths.size() < workers || paths.size() > 64) return false;
++    // Only the ordered, read-only files materialized by ApkCodeCache.
++    const std::string dir = paths[0].substr(0, paths[0].rfind('/') + 1);
++    if (!android::base::EndsWith(dir, "/code_cache/artlet-dex/")) return false;
++    // Avoid speculatively mapping a complete batch alongside local optimized
++    // artifacts. ART still makes its regular decision for every dex below.
++    if (access((dir + "oat").c_str(), F_OK) == 0) return false;
++    entries.resize(paths.size());
++    for (size_t i = 0; i < paths.size(); ++i) {
++      if (paths[i] != dir + DexFileLoader::GetMultiDexZipEntryName(i)) return false;
++      entries[i].path = std::move(paths[i]);
++    }
++
++    // The caller works too. On any failure drain all workers before retrying
++    // through the normal loader, with its original errors and exception ordering.
++    pthread_t threads[kMaxWorkers - 1];
++    size_t started = 0;
++    for (; started < workers - 1; ++started) {
++      if (pthread_create(&threads[started], nullptr, Run, this) != 0) {
++        failed.store(true, std::memory_order_relaxed);
++        break;
++      }
++    }
++    Run(this);
++    for (size_t i = 0; i < started; ++i) {
++      CHECK_EQ(pthread_join(threads[i], nullptr), 0);
++    }
++    return !failed.load(std::memory_order_relaxed);
++  }
++
++  bool Take(const char* location, DexFiles* out) {
++    for (auto& entry : entries) {
++      if (entry.path == location && !entry.files.empty() && entry.Unchanged()) {
++        out->swap(entry.files);
++        ++hits;
++        return true;
++      }
++    }
++    return false;
++  }
++};
++
++thread_local DexBatch* current_batch = nullptr;
++
++}  // namespace
++
++// Optional host ABI. The stack-owned batch cannot outlive this constructor,
++// even on a Java exception. No handles or native pointers cross into the APK.
++extern "C" JNIEXPORT jobject JNICALL ArtletCreateCachedClassLoader(
++    JNIEnv* env, jclass, jstring dex_path, jstring libs, jobject parent, jint workers) {
++  if (current_batch != nullptr || dex_path == nullptr || workers < 2 ||
++      workers > static_cast<jint>(DexBatch::kMaxWorkers)) {
++    return nullptr;
++  }
++  ScopedUtfChars path(env, dex_path);
++  if (path.c_str() == nullptr) return nullptr;
++  DexBatch batch;
++  const char* setting = getenv("ARTLET_TRACE_STARTUP");
++  const bool trace = setting != nullptr && strcmp(setting, "1") == 0;
++  if (!batch.Prepare(path.c_str(), workers)) {
++    if (trace) fprintf(stderr, "[Artlet][DEX] serial fallback\n");
++    return nullptr;
++  }
++  jclass cls = env->FindClass("dalvik/system/PathClassLoader");
++  if (cls == nullptr) return nullptr;
++  jmethodID ctor = env->GetMethodID(
++      cls, "<init>", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V");
++  if (ctor == nullptr) return nullptr;
++  current_batch = &batch;
++  jobject loader = env->NewObject(cls, ctor, dex_path, libs, parent);
++  current_batch = nullptr;
++  if (trace) {
++    fprintf(stderr, "[Artlet][DEX] workers=%d prepared=%zu used=%zu\n",
++            workers, batch.entries.size(), batch.hits);
++  }
++  return loader;
++}
++#endif
++
+ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
+     const char* dex_location,
+     jobject class_loader,
+@@ -682,7 +836,14 @@
+     std::string error_msg;
+     static constexpr bool kVerifyChecksum = true;
+     ArtDexFileLoader dex_file_loader(dex_location);
+-    if (!dex_file_loader.Open(dex_location,
++    // Keep the serial prefix context and OAT/VDEX decision above, and ART's
++    // normal class loader, JIT registration and notifications below.
++#if !defined(ART_TARGET_ANDROID)
++    const bool prepared = current_batch != nullptr && current_batch->Take(dex_location, &dex_files);
++#else
++    constexpr bool prepared = false;
++#endif
++    if (!prepared && !dex_file_loader.Open(dex_location,
+                               Runtime::Current()->IsVerificationEnabled(),
+                               kVerifyChecksum,
+                               /*out*/ &error_msg,

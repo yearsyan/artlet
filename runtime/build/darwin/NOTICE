@@ -1,0 +1,38 @@
+Artlet macOS arm64 Host ART (DEX, APK, software rendering and HWUI via ANGLE Metal)
+
+This build modifies ART, libcore, libutils, libbinder and Framework JNI from the Android Open Source Project.
+ART 17abc0efe3aaf5bf18abc9de2c3c9d01f7af84d2
+VIXL c449a7e1b6be2dabf93b58f37faa12117ee8a3ca (notices/aosp/external/vixl/LICENCE)
+libcore ede156937d5b3214b33b6089dcf908d3003262ad
+ICU 1e7e33d3e9d275174ee05ff172ad48c88b710106
+Timezone 998e33760cb22ff07437e654e56a5cee21ce587b
+
+Derived in part from ART on Apple laboratory
+Copyright 2026 ART on Apple contributors
+https://github.com/tiann/art-darwin/tree/763fab2da2e8609485bc877d2f5c88183a5e1b79
+Contributions include adaptations of the high heap and Darwin platform patches,
+native call frame, futex, file and unsupported Linux-only JNI adapters, assembly
+preparation and independent test code.
+
+Software rendering uses the Android 17 HWUI and Minikin libraries, Skia, HarfBuzz,
+FreeType, libpng, libjpeg-turbo, libwebp and Wuffs. Font files include Roboto,
+Roboto Flex, Droid Sans Mono and Droid Sans Fallback. See notices/aosp for
+upstream license texts and manifest.json for the pinned project revisions.
+
+Input events and databases use Android libinput, SQLite and androidfw. The
+runtime ships the AOSP certificate store from system/ca-certificates.
+
+Hardware rendering uses the host Ganesh GLES patches and ANGLE Metal.
+ANGLE binaries come from kivy/angle-builder, chromium-7151_rev1 (macOS arm64).
+See notices/angle/LICENSE. The patch list and checksums are in manifest.json.
+The Darwin build scripts and tests are Apache-2.0. Upstream components and
+their modifications retain their respective licenses and notices.
+openjdk-darwin.patch modifies FileDescriptor_md.c, UNIXProcess_md.c,
+linux_close.cpp and System.c under GPL version 2 with the Classpath exception.
+The exception extends to Artlet's modifications. See notices/aosp/libcore/LICENSE
+and notices/patches/darwin/openjdk-darwin.patch.
+skia-darwin.patch modifies Skia under the terms in notices/aosp/external/skia/LICENSE.
+
+Corresponding upstream AOSP sources are available at https://android.googlesource.com/
+at the exact project revisions listed in manifest.json, with all applied modifications
+included under notices/patches/.

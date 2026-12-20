@@ -1,0 +1,356 @@
+diff --git a/external/icu/android_icu4j/libcore_bridge/src/native/ScopedIcuLocale.h b/external/icu/android_icu4j/libcore_bridge/src/native/ScopedIcuLocale.h
+index 6d707d0..e899df0 100644
+--- a/external/icu/android_icu4j/libcore_bridge/src/native/ScopedIcuLocale.h
++++ b/external/icu/android_icu4j/libcore_bridge/src/native/ScopedIcuLocale.h
+@@ -36,7 +36,7 @@ class ScopedIcuLocale {
+       return;
+     }
+
+-    UErrorCode err;
++    UErrorCode err = U_ZERO_ERROR;
+     icu::Locale locale = icu::Locale::forLanguageTag(languageTag.c_str(), err);
+     if (U_FAILURE(err)) {
+       return;
+diff --git a/frameworks/native/include/input/Input.h b/frameworks/native/include/input/Input.h
+index 116bf08..d56baf5 100644
+--- a/frameworks/native/include/input/Input.h
++++ b/frameworks/native/include/input/Input.h
+@@ -23,7 +23,7 @@
+  */
+
+ #include <android/input.h>
+-#ifdef __linux__
++#if defined(__linux__) || defined(__APPLE__)
+ #include <android/os/IInputConstants.h>
+ #include <android/os/MotionEventFlag.h>
+ #endif
+@@ -36,9 +36,9 @@
+ #include <math.h>
+ #include <stdint.h>
+ #include <ui/LogicalDisplayId.h>
++#include <utils/Timers.h>
+ #include <ui/Transform.h>
+ #include <utils/BitSet.h>
+-#include <utils/Timers.h>
+ #include <array>
+ #include <limits>
+ #include <optional>
+diff --git a/libcore/luni/src/main/native/DarwinNet.h b/libcore/luni/src/main/native/DarwinNet.h
+new file mode 100644
+index 0000000..594e672
+--- /dev/null
++++ b/libcore/luni/src/main/native/DarwinNet.h
+@@ -0,0 +1,105 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <cerrno>
++#include <fcntl.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++namespace darwin_io {
++// libcore's Android 17 boot DEX embeds Linux values. Convert only at JNI
++// boundaries. Kernel structures and native callers keep the Darwin ABI.
++struct ValuePair { int guest; int host; };
++constexpr ValuePair kSocketErrors[] = {
++    {11, EAGAIN}, {32, EPIPE}, {36, ENAMETOOLONG}, {37, ENOLCK}, {38, ENOSYS},
++    {39, ENOTEMPTY}, {40, ELOOP}, {61, ENODATA}, {71, EPROTO}, {75, EOVERFLOW},
++    {84, EILSEQ}, {88, ENOTSOCK}, {89, EDESTADDRREQ}, {90, EMSGSIZE},
++    {91, EPROTOTYPE}, {92, ENOPROTOOPT}, {93, EPROTONOSUPPORT}, {94, ESOCKTNOSUPPORT},
++    {95, EOPNOTSUPP}, {95, ENOTSUP}, {96, EPFNOSUPPORT}, {97, EAFNOSUPPORT},
++    {98, EADDRINUSE}, {99, EADDRNOTAVAIL}, {100, ENETDOWN}, {101, ENETUNREACH},
++    {102, ENETRESET}, {103, ECONNABORTED}, {104, ECONNRESET}, {105, ENOBUFS},
++    {106, EISCONN}, {107, ENOTCONN}, {108, ESHUTDOWN}, {110, ETIMEDOUT},
++    {111, ECONNREFUSED}, {112, EHOSTDOWN}, {113, EHOSTUNREACH}, {114, EALREADY},
++    {115, EINPROGRESS}, {125, ECANCELED}
++};
++
++inline int guestErrno(int value) {
++    for (auto item : kSocketErrors) if (item.host == value) return item.guest;
++    return value;
++}
++inline int hostErrno(int value) {
++    for (auto item : kSocketErrors) if (item.guest == value) return item.host;
++    return value;
++}
++
++inline int addressFamily(int family) {
++    switch (family) {
++        case 0: return AF_UNSPEC;
++        case 1: return AF_UNIX;
++        case 2: return AF_INET;
++        case 10: return AF_INET6;
++        default: return -1;
++    }
++}
++
++inline int openSocket(int family, int type, int protocol) {
++    const int domain = addressFamily(family);
++    if (domain < 0) { errno = EAFNOSUPPORT; return -1; }
++    const int fd = socket(domain, type & ~(0x800 | 0x80000), protocol);
++    if (fd < 0) return fd;
++    const int on = 1;
++    if (((type & 0x80000) && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) ||
++        ((type & 0x800) && fcntl(fd, F_SETFL, O_NONBLOCK) < 0) ||
++        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) < 0) {
++        int saved = errno;
++        close(fd);
++        errno = saved;
++        return -1;
++    }
++    return fd;
++}
++
++inline bool socketOption(int& level, int& option) {
++    static constexpr ValuePair socketOptions[] = {
++        {1, SO_DEBUG}, {2, SO_REUSEADDR}, {3, SO_TYPE}, {4, SO_ERROR}, {5, SO_DONTROUTE},
++        {6, SO_BROADCAST}, {7, SO_SNDBUF}, {8, SO_RCVBUF}, {9, SO_KEEPALIVE},
++        {10, SO_OOBINLINE}, {13, SO_LINGER}, {18, SO_RCVLOWAT}, {19, SO_SNDLOWAT},
++        {20, SO_RCVTIMEO}, {21, SO_SNDTIMEO}
++    };
++    static constexpr ValuePair ipv6Options[] = {
++        {16, IPV6_UNICAST_HOPS}, {17, IPV6_MULTICAST_IF}, {18, IPV6_MULTICAST_HOPS},
++        {19, IPV6_MULTICAST_LOOP}, {26, IPV6_V6ONLY}, {67, IPV6_TCLASS}
++    };
++    static constexpr ValuePair ipv4Options[] = {
++        {1, IP_TOS}, {2, IP_TTL}, {32, IP_MULTICAST_IF}, {33, IP_MULTICAST_TTL},
++        {34, IP_MULTICAST_LOOP}
++    };
++    auto lookup = [&](const auto& table) {
++        for (auto item : table) {
++            if (item.guest == option) { option = item.host; return true; }
++        }
++        return false;
++    };
++    if (level == 1) { level = SOL_SOCKET; return lookup(socketOptions); }
++    if (level == IPPROTO_IP) return lookup(ipv4Options);
++    if (level == IPPROTO_IPV6) return lookup(ipv6Options);
++    return level == IPPROTO_TCP && option == TCP_NODELAY;
++}
++
++inline int getSocketOption(int fd, int level, int option, void* value, socklen_t* size) {
++    if (!socketOption(level, option)) { errno = ENOPROTOOPT; return -1; }
++    int rc = getsockopt(fd, level, option, value, size);
++    if (rc == 0 && level == SOL_SOCKET && option == SO_ERROR && *size == sizeof(int)) {
++        auto* error = static_cast<int*>(value);
++        *error = guestErrno(*error);
++    }
++    return rc;
++}
++
++inline int setSocketOption(int fd, int level, int option, const void* value, socklen_t size) {
++    if (!socketOption(level, option)) { errno = ENOPROTOOPT; return -1; }
++    return setsockopt(fd, level, option, value, size);
++}
++}  // namespace darwin_io
+diff --git a/libcore/luni/src/main/native/NetworkUtilities.cpp b/libcore/luni/src/main/native/NetworkUtilities.cpp
+index 9e2ca9a..34a5e4d 100644
+--- a/libcore/luni/src/main/native/NetworkUtilities.cpp
++++ b/libcore/luni/src/main/native/NetworkUtilities.cpp
+@@ -17,6 +17,7 @@
+ #define LOG_TAG "NetworkUtilities"
+
+ #include "NetworkUtilities.h"
++#include "DarwinNet.h"
+
+ #include <arpa/inet.h>
+ #include <fcntl.h>
+@@ -134,7 +135,7 @@ static bool inetAddressToSockaddr(JNIEnv* env, jobject inetAddress, int port, so
+     if (familyFid == NULL) {
+         return false;
+     }
+-    ss.ss_family = env->GetIntField(holder.get(), familyFid);
++    ss.ss_family = darwin_io::addressFamily(env->GetIntField(holder.get(), familyFid));
+ #ifdef RAVENWOOD
+     // Map host JVM family values to OS constants
+     if (ss.ss_family == 1) {
+diff --git a/libcore/luni/src/main/native/libcore_io_Linux.cpp b/libcore/luni/src/main/native/libcore_io_Linux.cpp
+index 4b67cac..92cabd9 100644
+--- a/libcore/luni/src/main/native/libcore_io_Linux.cpp
++++ b/libcore/luni/src/main/native/libcore_io_Linux.cpp
+@@ -90,6 +90,7 @@
+ #include "Portability.h"
+ #if defined(__APPLE__)
+ #include "DarwinIo.h"
++#include "DarwinNet.h"
+ #endif
+ #include "ScopedBytes.h"
+ #include "ScopedByteBufferArray.h"
+@@ -310,7 +311,7 @@ static void throwException(JNIEnv* env, jclass exceptionClass, jmethodID ctor3,
+
+ static void throwErrnoException(JNIEnv* env, const char* functionName) {
+     int error = errno;
+-    jniThrowErrnoException(env, functionName, error);
++    jniThrowErrnoException(env, functionName, darwin_io::guestErrno(error));
+ }
+
+ static void throwGaiException(JNIEnv* env, const char* functionName, int error) {
+@@ -1522,7 +1523,7 @@ static jobjectArray Linux_android_getaddrinfo(JNIEnv* env, jobject, jstring java
+
+     addrinfo hints= {};
+     hints.ai_flags = env->GetIntField(javaHints, flagsFid);
+-    hints.ai_family = env->GetIntField(javaHints, familyFid);
++    hints.ai_family = darwin_io::addressFamily(env->GetIntField(javaHints, familyFid));
+     hints.ai_socktype = env->GetIntField(javaHints, socktypeFid);
+     hints.ai_protocol = env->GetIntField(javaHints, protocolFid);
+
+@@ -1662,7 +1663,7 @@ static jint Linux_getsockoptByte(JNIEnv* env, jobject, jobject javaFd, jint leve
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+     u_char result = 0;
+     socklen_t size = sizeof(result);
+-    throwIfMinusOne(env, "getsockopt", TEMP_FAILURE_RETRY(getsockopt(fd, level, option, &result, &size)));
++    throwIfMinusOne(env, "getsockopt", TEMP_FAILURE_RETRY(darwin_io::getSocketOption(fd, level, option, &result, &size)));
+     return result;
+ }
+
+@@ -1672,7 +1673,7 @@ static jobject Linux_getsockoptInAddr(JNIEnv* env, jobject, jobject javaFd, jint
+     ss.ss_family = AF_INET; // This is only for the IPv4-only IP_MULTICAST_IF.
+     sockaddr_in* sa = reinterpret_cast<sockaddr_in*>(&ss);
+     socklen_t size = sizeof(sa->sin_addr);
+-    int rc = TEMP_FAILURE_RETRY(getsockopt(fd, level, option, &sa->sin_addr, &size));
++    int rc = TEMP_FAILURE_RETRY(darwin_io::getSocketOption(fd, level, option, &sa->sin_addr, &size));
+     if (rc == -1) {
+         throwErrnoException(env, "getsockopt");
+         return NULL;
+@@ -1684,7 +1685,7 @@ static jint Linux_getsockoptInt(JNIEnv* env, jobject, jobject javaFd, jint level
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+     jint result = 0;
+     socklen_t size = sizeof(result);
+-    throwIfMinusOne(env, "getsockopt", TEMP_FAILURE_RETRY(getsockopt(fd, level, option, &result, &size)));
++    throwIfMinusOne(env, "getsockopt", TEMP_FAILURE_RETRY(darwin_io::getSocketOption(fd, level, option, &result, &size)));
+     return result;
+ }
+
+@@ -1692,7 +1693,7 @@ static jobject Linux_getsockoptLinger(JNIEnv* env, jobject, jobject javaFd, jint
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+     struct linger l = {};
+     socklen_t size = sizeof(l);
+-    int rc = TEMP_FAILURE_RETRY(getsockopt(fd, level, option, &l, &size));
++    int rc = TEMP_FAILURE_RETRY(darwin_io::getSocketOption(fd, level, option, &l, &size));
+     if (rc == -1) {
+         throwErrnoException(env, "getsockopt");
+         return NULL;
+@@ -1704,7 +1705,7 @@ static jobject Linux_getsockoptTimeval(JNIEnv* env, jobject, jobject javaFd, jin
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+     struct timeval tv = {};
+     socklen_t size = sizeof(tv);
+-    int rc = TEMP_FAILURE_RETRY(getsockopt(fd, level, option, &tv, &size));
++    int rc = TEMP_FAILURE_RETRY(darwin_io::getSocketOption(fd, level, option, &tv, &size));
+     if (rc == -1) {
+         throwErrnoException(env, "getsockopt");
+         return NULL;
+@@ -1728,7 +1729,7 @@ static jobject Linux_getsockoptUcred(JNIEnv* env, jobject, jobject javaFd, jint
+   int fd = jniGetFDFromFileDescriptor(env, javaFd);
+   struct ucred u = {};
+   socklen_t size = sizeof(u);
+-  int rc = TEMP_FAILURE_RETRY(getsockopt(fd, level, option, &u, &size));
++  int rc = TEMP_FAILURE_RETRY(darwin_io::getSocketOption(fd, level, option, &u, &size));
+   if (rc == -1) {
+     throwErrnoException(env, "getsockopt");
+     return NULL;
+@@ -1925,6 +1926,7 @@ static jint Linux_if_nametoindex(JNIEnv* env, jobject, jstring name) {
+ }
+
+ static jobject Linux_inet_pton(JNIEnv* env, jobject, jint family, jstring javaName) {
++    family = darwin_io::addressFamily(family);
+     ScopedUtfChars name(env, javaName);
+     if (name.c_str() == NULL) {
+         return NULL;
+@@ -1972,7 +1974,7 @@ static jint Linux_ioctlInt(JNIEnv* env, jobject, jobject javaFd, jint cmd) {
+     // Result is being stored in arg, thus simply returning it
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+     jint arg = 0;
+-    throwIfMinusOne(env, "ioctl", TEMP_FAILURE_RETRY(ioctl(fd, cmd, &arg)));
++    throwIfMinusOne(env, "ioctl", TEMP_FAILURE_RETRY(ioctl(fd, cmd == 21531 ? FIONREAD : cmd, &arg)));
+     return arg;
+ }
+
+@@ -2765,7 +2767,7 @@ static jint Linux_setsid(JNIEnv* env, jobject) {
+ static void Linux_setsockoptByte(JNIEnv* env, jobject, jobject javaFd, jint level, jint option, jint value) {
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+     u_char byte = value;
+-    throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(setsockopt(fd, level, option, &byte, sizeof(byte))));
++    throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(darwin_io::setSocketOption(fd, level, option, &byte, sizeof(byte))));
+ }
+
+ static void Linux_setsockoptIfreq(JNIEnv* env, jobject, jobject javaFd, jint level, jint option, jstring javaInterfaceName) {
+@@ -2774,12 +2776,12 @@ static void Linux_setsockoptIfreq(JNIEnv* env, jobject, jobject javaFd, jint lev
+         return;
+     }
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+-    throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(setsockopt(fd, level, option, &req, sizeof(req))));
++    throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(darwin_io::setSocketOption(fd, level, option, &req, sizeof(req))));
+ }
+
+ static void Linux_setsockoptInt(JNIEnv* env, jobject, jobject javaFd, jint level, jint option, jint value) {
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+-    throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(setsockopt(fd, level, option, &value, sizeof(value))));
++    throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(darwin_io::setSocketOption(fd, level, option, &value, sizeof(value))));
+ }
+
+ static void Linux_setsockoptIpMreqn(JNIEnv* env, jobject, jobject javaFd, jint level, jint option, jint value) {
+@@ -2790,7 +2792,7 @@ static void Linux_setsockoptIpMreqn(JNIEnv* env, jobject, jobject javaFd, jint l
+ #else
+     ip_mreqn req = { .imr_ifindex = value };
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+-    throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(setsockopt(fd, level, option, &req, sizeof(req))));
++    throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(darwin_io::setSocketOption(fd, level, option, &req, sizeof(req))));
+ #endif
+ }
+
+@@ -2807,7 +2809,7 @@ static void Linux_setsockoptGroupReq(JNIEnv* env, jobject, jobject javaFd, jint
+     }
+
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+-    int rc = TEMP_FAILURE_RETRY(setsockopt(fd, level, option, &req, sizeof(req)));
++    int rc = TEMP_FAILURE_RETRY(darwin_io::setSocketOption(fd, level, option, &req, sizeof(req)));
+     if (rc == -1 && errno == EINVAL) {
+         // Maybe we're a 32-bit binary talking to a 64-bit kernel?
+         // glibc doesn't automatically handle this.
+@@ -2820,7 +2822,7 @@ static void Linux_setsockoptGroupReq(JNIEnv* env, jobject, jobject javaFd, jint
+         group_req64 req64;
+         req64.gr_interface = req.gr_interface;
+         memcpy(&req64.gr_group, &req.gr_group, sizeof(req.gr_group));
+-        rc = TEMP_FAILURE_RETRY(setsockopt(fd, level, option, &req64, sizeof(req64)));
++        rc = TEMP_FAILURE_RETRY(darwin_io::setSocketOption(fd, level, option, &req64, sizeof(req64)));
+     }
+     throwIfMinusOne(env, "setsockopt", rc);
+ }
+@@ -2832,7 +2834,7 @@ static void Linux_setsockoptLinger(JNIEnv* env, jobject, jobject javaFd, jint le
+     struct linger value;
+     value.l_onoff = env->GetIntField(javaLinger, lOnoffFid);
+     value.l_linger = env->GetIntField(javaLinger, lLingerFid);
+-    throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(setsockopt(fd, level, option, &value, sizeof(value))));
++    throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(darwin_io::setSocketOption(fd, level, option, &value, sizeof(value))));
+ }
+
+ static void Linux_setsockoptTimeval(JNIEnv* env, jobject, jobject javaFd, jint level, jint option, jobject javaTimeval) {
+@@ -2847,7 +2849,7 @@ static void Linux_setsockoptTimeval(JNIEnv* env, jobject, jobject javaFd, jint l
+     struct timeval value;
+     value.tv_sec = env->GetLongField(javaTimeval, tvSecFid);
+     value.tv_usec = env->GetLongField(javaTimeval, tvUsecFid);
+-    throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(setsockopt(fd, level, option, &value, sizeof(value))));
++    throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(darwin_io::setSocketOption(fd, level, option, &value, sizeof(value))));
+ }
+
+ static void Linux_setuid(JNIEnv* env, jobject, jint uid) {
+@@ -2886,7 +2888,7 @@ static jobject Linux_socket(JNIEnv* env, jobject, jint domain, jint type, jint p
+         protocol = htons(protocol);  // Packet sockets specify the protocol in host byte order.
+     }
+ #endif
+-    int fd = throwIfMinusOne(env, "socket", TEMP_FAILURE_RETRY(socket(domain, type, protocol)));
++    int fd = throwIfMinusOne(env, "socket", TEMP_FAILURE_RETRY(darwin_io::openSocket(domain, type, protocol)));
+     return createFileDescriptorIfOpen(env, fd);
+ }
+
+@@ -2976,6 +2978,7 @@ static jobject Linux_statvfs(JNIEnv* env, jobject, jstring javaPath) {
+ }
+
+ static jstring Linux_strerror(JNIEnv* env, jobject, jint errnum) {
++    errnum = darwin_io::hostErrno(errnum);
+     char buffer[BUFSIZ];
+ #if defined(ANDROID_HOST_MUSL) || defined(__APPLE__)
+     /* musl only provides the posix version of strerror_r that returns int */

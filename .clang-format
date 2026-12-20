@@ -1,0 +1,60 @@
+---
+# Artlet C/C++ formatting rules.
+# Calibrated to match existing codebase conventions and stay compatible with clang-format 14-23.
+BasedOnStyle: LLVM
+
+# Indentation & line length
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ContinuationIndentWidth: 4
+ConstructorInitializerIndentWidth: 4
+ColumnLimit: 100
+
+# Braces & control flow
+BreakBeforeBraces: Attach
+IndentCaseLabels: true
+AllowShortBlocksOnASingleLine: Empty
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortEnumsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLambdasOnASingleLine: Inline
+AllowShortLoopsOnASingleLine: false
+
+# Pointers, references & qualifiers
+DerivePointerAlignment: false
+PointerAlignment: Left
+
+# Classes & namespaces
+AccessModifierOffset: -4
+NamespaceIndentation: None
+FixNamespaceComments: true
+
+# Includes (keep logical header groups intact, sort alphabetically within each group)
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+
+# Alignment & spacing
+AlignAfterOpenBracket: Align
+AlignConsecutiveAssignments: None
+AlignConsecutiveDeclarations: None
+AlignTrailingComments: true
+SpacesBeforeTrailingComments: 2
+SpaceAfterCStyleCast: false
+SpaceAfterTemplateKeyword: true
+SpaceBeforeParens: ControlStatements
+
+# Wrapping
+AlwaysBreakAfterReturnType: None
+AlwaysBreakTemplateDeclarations: Yes
+BinPackArguments: true
+BinPackParameters: false
+BreakConstructorInitializers: BeforeColon
+BreakStringLiterals: true
+ReflowComments: false
+
+---
+Language: Cpp
+Standard: c++20
+...

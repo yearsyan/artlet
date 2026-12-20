@@ -1,0 +1,418 @@
+diff --git a/libs/gui/Android.bp b/libs/gui/Android.bp
+--- a/libs/gui/Android.bp
++++ b/libs/gui/Android.bp
+@@ -667,3 +667,9 @@
+     host_supported: true,
+     export_include_dirs: ["include"],
+ }
++
++filegroup {
++    name: "artlet_gui_choreographer",
++    srcs: ["Choreographer.cpp"],
++    visibility: ["//frameworks/base/native/android:__pkg__"],
++}
+diff --git a/libs/nativedisplay/Android.bp b/libs/nativedisplay/Android.bp
+--- a/libs/nativedisplay/Android.bp
++++ b/libs/nativedisplay/Android.bp
+@@ -93,3 +93,9 @@
+         "libnativehelper_header_only",
+     ],
+ }
++
++filegroup {
++    name: "artlet_ndk_choreographer",
++    srcs: ["AChoreographer.cpp"],
++    visibility: ["//frameworks/base/native/android:__pkg__"],
++}
+diff --git a/libs/gui/include/gui/VsyncEventData.h b/libs/gui/include/gui/VsyncEventData.h
+--- a/libs/gui/include/gui/VsyncEventData.h
++++ b/libs/gui/include/gui/VsyncEventData.h
+@@ -16,7 +16,9 @@
+ 
+ #pragma once
+ 
++#ifndef ARTLET_HOST_CHOREOGRAPHER
+ #include <android/gui/FrameTimelineInfo.h>
++#endif
+ 
+ #include <array>
+ 
+@@ -63,10 +65,12 @@
+     int64_t preferredExpectedPresentationTime() const;
+ };
+ 
++#ifndef ARTLET_HOST_CHOREOGRAPHER
+ struct ParcelableVsyncEventData : public Parcelable {
+     VsyncEventData vsync;
+ 
+     status_t readFromParcel(const Parcel*) override;
+     status_t writeToParcel(Parcel*) const override;
+ };
++#endif
+ } // namespace android::gui
+diff --git a/libs/nativedisplay/AChoreographer.cpp b/libs/nativedisplay/AChoreographer.cpp
+--- a/libs/nativedisplay/AChoreographer.cpp
++++ b/libs/nativedisplay/AChoreographer.cpp
+@@ -15,7 +15,9 @@
+  */
+ 
+ #include <android-base/thread_annotations.h>
++#ifndef ARTLET_HOST_CHOREOGRAPHER
+ #include <android/gui/ISurfaceComposer.h>
++#endif
+ #include <gui/Choreographer.h>
+ #include <jni.h>
+ #include <private/android/choreographer.h>
+@@ -54,10 +56,12 @@
+     Choreographer::signalRefreshRateCallbacks(vsyncPeriod);
+ }
+ 
++#ifndef ARTLET_HOST_CHOREOGRAPHER
+ void AChoreographer_initJVM(JNIEnv* env) {
+     Choreographer::initJVM(env);
+ }
+ 
++#endif
+ AChoreographer* AChoreographer_routeGetInstance() {
+     return AChoreographer_getInstance();
+ }
+@@ -237,6 +241,8 @@
+     return frameCallbackData->vsyncEventData.frameTimelines[index].deadlineTimestamp;
+ }
+ 
++// Detached (APEX-only) instances require a SurfaceFlinger event channel.
++#ifndef ARTLET_HOST_CHOREOGRAPHER
+ AChoreographer* AChoreographer_create() {
+     // Increments default strongRef count on construction, will be decremented on
+     // function exit.
+@@ -270,3 +276,4 @@
+     Choreographer* impl = AChoreographer_to_Choreographer(choreographer);
+     impl->handleEvent(-1, Looper::EVENT_INPUT, data);
+ }
++#endif
+diff --git a/libs/gui/include/gui/Choreographer.h b/libs/gui/include/gui/Choreographer.h
+--- a/libs/gui/include/gui/Choreographer.h
++++ b/libs/gui/include/gui/Choreographer.h
+@@ -17,7 +17,16 @@
+ #pragma once
+ 
+ #include <android/choreographer.h>
++#ifdef ARTLET_HOST_CHOREOGRAPHER
++#include <gui/VsyncEventData.h>
++#include <algorithm>
++#include <atomic>
++#include <map>
++#include <vector>
++#include <utils/Timers.h>
++#else
+ #include <gui/DisplayEventDispatcher.h>
++#endif
+ #include <jni.h>
+ #include <utils/Looper.h>
+ 
+@@ -67,7 +76,11 @@
+     const Choreographer* choreographer;
+ };
+ 
++#ifdef ARTLET_HOST_CHOREOGRAPHER
++class Choreographer : public MessageHandler {
++#else
+ class Choreographer : public DisplayEventDispatcher, public MessageHandler {
++#endif
+ public:
+     struct Context {
+         std::mutex lock;
+@@ -111,14 +124,29 @@
+ 
+ private:
+     Choreographer(const Choreographer&) = delete;
++#ifdef ARTLET_HOST_CHOREOGRAPHER
++    explicit Choreographer(const sp<Looper>& looper);
++    void scheduleVsync();
++    void dispatchHostVsync();
++    // Avoid a Looper -> delayed message -> Choreographer -> Looper cycle.
++    sp<MessageHandler> mWeakHandler;
++    nsecs_t mScheduledVsync = 0;
++    static constexpr int MSG_HOST_VSYNC = 3;
++#else
+     explicit Choreographer(const sp<Looper>& looper, const sp<IBinder>& layerHandle = nullptr)
+             EXCLUDES(gChoreographers.lock);
++#endif
+     friend class sp<Choreographer>;
+ 
++#ifdef ARTLET_HOST_CHOREOGRAPHER
++    void dispatchVsync(nsecs_t timestamp, uint64_t, uint32_t, VsyncEventData vsyncEventData);
++#else
+     void dispatchVsync(nsecs_t timestamp, PhysicalDisplayId displayId, uint32_t count,
+                        VsyncEventData vsyncEventData) override;
++#endif
+     void dispatchCallbacks(const std::vector<FrameCallback>&, VsyncEventData vsyncEventData,
+                            nsecs_t timestamp);
++#ifndef ARTLET_HOST_CHOREOGRAPHER
+     void dispatchHotplug(nsecs_t timestamp, PhysicalDisplayId displayId, bool connected) override;
+     void dispatchHotplugConnectionError(nsecs_t timestamp, int32_t connectionError) override;
+     void dispatchModeChangedWithFrameRateOverrides(
+@@ -131,6 +159,8 @@
+                                    int32_t maxLevel) override;
+     void dispatchModeRejected(PhysicalDisplayId displayId, int32_t modeId) override;
+ 
++#endif
++    sp<MessageHandler> messageTarget();
+     void scheduleCallbacks();
+ 
+     ChoreographerFrameCallbackDataImpl createFrameCallbackData(nsecs_t timestamp) const;
+diff --git a/libs/gui/Choreographer.cpp b/libs/gui/Choreographer.cpp
+--- a/libs/gui/Choreographer.cpp
++++ b/libs/gui/Choreographer.cpp
+@@ -18,13 +18,42 @@
+ #define ATRACE_TAG ATRACE_TAG_GRAPHICS
+ 
+ #include <gui/Choreographer.h>
++#ifdef ARTLET_HOST_CHOREOGRAPHER
++#include <cinttypes>
++#include <log/log.h>
++#define ATRACE_FORMAT(...) ((void)0)
++#else
+ #include <gui/TraceUtils.h>
++#endif
+ #include <jni.h>
+ #include <utils/Looper.h>
+ 
+ #undef LOG_TAG
+ #define LOG_TAG "AChoreographer"
+ 
++#ifdef ARTLET_HOST_CHOREOGRAPHER
++namespace {
++// The clock has the same CLOCK_MONOTONIC epoch as Looper. Only this input
++// and display notifications come from the host, never the callback queue.
++using DisplayClock = void (*)(int64_t*, int64_t*);
++std::atomic<DisplayClock> gClock{nullptr};
++
++int64_t displayPeriod(int64_t* pulse) {
++    int64_t period = 0;
++    if (auto clock = gClock.load()) clock(pulse, &period);
++    return period > 0 ? period : 16666667;
++}
++} // namespace
++
++extern "C" void artlet_ndk_set_display_clock(DisplayClock clock) {
++    gClock.store(clock);
++}
++
++extern "C" void artlet_ndk_signal_refresh(int64_t period) {
++    if (period > 0) android::Choreographer::signalRefreshRateCallbacks(period);
++}
++
++#else
+ namespace {
+ struct {
+     // Global JVM that is provided by zygote
+@@ -66,12 +95,14 @@
+ }
+ } // namespace
+ 
++#endif
+ namespace android {
+ 
+ Choreographer::Context Choreographer::gChoreographers;
+ 
+ static thread_local sp<Choreographer> gChoreographer;
+ 
++#ifndef ARTLET_HOST_CHOREOGRAPHER
+ void Choreographer::initJVM(JNIEnv* env) {
+     env->GetJavaVM(&gJni.jvm);
+     // Now we need to find the java classes.
+@@ -87,6 +118,7 @@
+                              "()V");
+ }
+ 
++#endif
+ sp<Choreographer> Choreographer::getForThread() {
+     if (gChoreographer == nullptr) {
+         sp<Looper> looper = Looper::getForThread();
+@@ -95,15 +127,51 @@
+             return nullptr;
+         }
+         gChoreographer = sp<Choreographer>::make(looper);
++#ifdef ARTLET_HOST_CHOREOGRAPHER
++        gChoreographer->mWeakHandler = sp<WeakMessageHandler>::make(wp<MessageHandler>(gChoreographer));
++        std::lock_guard guard(gChoreographers.lock);
++        gChoreographers.ptrs.push_back(gChoreographer.get());
++#else
+         status_t result = gChoreographer->initialize();
+         if (result != OK) {
+             ALOGW("Failed to initialize");
+             return nullptr;
+         }
++#endif
+     }
+     return gChoreographer;
+ }
+ 
++#ifdef ARTLET_HOST_CHOREOGRAPHER
++Choreographer::Choreographer(const sp<Looper>& looper)
++      : mLooper(looper), mThreadId(std::this_thread::get_id()) {}
++
++void Choreographer::scheduleVsync() {
++    // Both cross-thread posts and expired delays reach here on the owner Looper.
++    if (mScheduledVsync) return;
++    const nsecs_t now = systemTime(SYSTEM_TIME_MONOTONIC);
++    int64_t pulse = 0;
++    const int64_t period = displayPeriod(&pulse);
++    const int64_t phase = ((now - pulse) % period + period) % period;
++    mScheduledVsync = now + period - phase;
++    mLooper->sendMessageAtTime(mScheduledVsync, mWeakHandler, Message{MSG_HOST_VSYNC});
++}
++
++void Choreographer::dispatchHostVsync() {
++    const nsecs_t now = systemTime(SYSTEM_TIME_MONOTONIC);
++    int64_t pulse = 0;
++    const int64_t period = displayPeriod(&pulse);
++    // A stalled Looper skips missed frames. Never replay obsolete pulses.
++    const nsecs_t timestamp = now - ((now - pulse) % period + period) % period;
++    mScheduledVsync = 0;
++    VsyncEventData event{};
++    event.frameInterval = period;
++    event.frameTimelinesLength = 1;
++    event.frameTimelines[0] = {timestamp, timestamp + period, timestamp + 2 * period};
++    dispatchVsync(timestamp, 0, 0, event);
++}
++
++#else
+ Choreographer::Choreographer(const sp<Looper>& looper, const sp<IBinder>& layerHandle)
+       : DisplayEventDispatcher(looper, {}, layerHandle),
+         mLooper(looper),
+@@ -112,12 +180,14 @@
+     gChoreographers.ptrs.push_back(this);
+ }
+ 
++#endif
+ Choreographer::~Choreographer() {
+     std::lock_guard<std::mutex> _l(gChoreographers.lock);
+     gChoreographers.ptrs.erase(std::remove_if(gChoreographers.ptrs.begin(),
+                                               gChoreographers.ptrs.end(),
+                                               [=, this](Choreographer* c) { return c == this; }),
+                                gChoreographers.ptrs.end());
++#ifndef ARTLET_HOST_CHOREOGRAPHER
+     // Only poke DisplayManagerGlobal to unregister if we previously registered
+     // callbacks.
+     if (gChoreographers.ptrs.empty() && gChoreographers.registeredToDisplayManager) {
+@@ -138,6 +208,15 @@
+             env->DeleteLocalRef(dmg);
+         }
+     }
++#endif
++}
++
++sp<MessageHandler> Choreographer::messageTarget() {
++#ifdef ARTLET_HOST_CHOREOGRAPHER
++    return mWeakHandler;
++#else
++    return sp<Choreographer>::fromExisting(this);
++#endif
+ }
+ 
+ void Choreographer::postFrameCallbackDelayed(AChoreographer_frameCallback cb,
+@@ -154,7 +233,7 @@
+         if (std::this_thread::get_id() != mThreadId) {
+             if (mLooper != nullptr) {
+                 Message m{MSG_SCHEDULE_VSYNC};
+-                mLooper->sendMessage(sp<Choreographer>::fromExisting(this), m);
++                mLooper->sendMessage(messageTarget(), m);
+             } else {
+                 scheduleVsync();
+             }
+@@ -164,7 +243,7 @@
+     } else {
+         if (mLooper != nullptr) {
+             Message m{MSG_SCHEDULE_CALLBACKS};
+-            mLooper->sendMessageDelayed(delay, sp<Choreographer>::fromExisting(this), m);
++            mLooper->sendMessageDelayed(delay, messageTarget(), m);
+         } else {
+             scheduleCallbacks();
+         }
+@@ -181,6 +260,14 @@
+     }
+     mRefreshRateCallbacks.emplace_back(
+             RefreshRateCallback{.callback = cb, .data = data, .firstCallbackFired = false});
++#ifdef ARTLET_HOST_CHOREOGRAPHER
++    // Serialize the initial sample with signalRefreshRateCallbacks so a
++    // concurrent display change cannot be overwritten by an older period.
++    std::lock_guard guard(gChoreographers.lock);
++    int64_t pulse = 0;
++    gChoreographers.mLastKnownVsync.store(displayPeriod(&pulse));
++    scheduleLatestConfigRequest();
++#else
+     bool needsRegistration = false;
+     {
+         std::lock_guard<std::mutex> _l2(gChoreographers.lock);
+@@ -211,6 +298,7 @@
+     } else {
+         scheduleLatestConfigRequest();
+     }
++#endif
+ }
+ 
+ void Choreographer::unregisterRefreshRateCallback(AChoreographer_refreshRateCallback cb,
+@@ -228,7 +316,8 @@
+ void Choreographer::scheduleLatestConfigRequest() {
+     if (mLooper != nullptr) {
+         Message m{MSG_HANDLE_REFRESH_RATE_UPDATES};
+-        mLooper->sendMessage(sp<Choreographer>::fromExisting(this), m);
++        mLooper->sendMessage(messageTarget(), m);
++#ifndef ARTLET_HOST_CHOREOGRAPHER
+     } else {
+         // If the looper thread is detached from Choreographer, then refresh rate
+         // changes will be handled in AChoreographer_handlePendingEvents, so we
+@@ -241,6 +330,7 @@
+                 DisplayEventReceiver::Event::Header{DisplayEventType::DISPLAY_EVENT_NULL,
+                                                     PhysicalDisplayId::fromPort(0), systemTime()};
+         injectEvent(event);
++#endif
+     }
+ }
+ 
+@@ -286,7 +376,7 @@
+ }
+ 
+ void Choreographer::dispatchCallbacks(const std::vector<FrameCallback>& callbacks,
+-                                      VsyncEventData vsyncEventData, nsecs_t timestamp) {
++                                      [[maybe_unused]] VsyncEventData vsyncEventData, nsecs_t timestamp) {
+     for (const auto& cb : callbacks) {
+         if (cb.vsyncCallback != nullptr) {
+             ATRACE_FORMAT("AChoreographer_vsyncCallback %" PRId64,
+@@ -309,7 +399,11 @@
+     }
+ }
+ 
++#ifdef ARTLET_HOST_CHOREOGRAPHER
++void Choreographer::dispatchVsync(nsecs_t timestamp, uint64_t, uint32_t,
++#else
+ void Choreographer::dispatchVsync(nsecs_t timestamp, PhysicalDisplayId, uint32_t,
++#endif
+                                   VsyncEventData vsyncEventData) {
+     std::vector<FrameCallback> animationCallbacks{};
+     std::vector<FrameCallback> inputCallbacks{};
+@@ -337,6 +431,7 @@
+     }
+ }
+ 
++#ifndef ARTLET_HOST_CHOREOGRAPHER
+ void Choreographer::dispatchHotplug(nsecs_t, PhysicalDisplayId displayId, bool connected) {
+     ALOGV("choreographer %p ~ received hotplug event (displayId=%s, connected=%s), ignoring.", this,
+           to_string(displayId).c_str(), toString(connected));
+@@ -371,8 +466,14 @@
+     LOG_ALWAYS_FATAL("dispatchModeRejected was called but was never registered");
+ }
+ 
++#endif
+ void Choreographer::handleMessage(const Message& message) {
+     switch (message.what) {
++#ifdef ARTLET_HOST_CHOREOGRAPHER
++        case MSG_HOST_VSYNC:
++            dispatchHostVsync();
++            break;
++#endif
+         case MSG_SCHEDULE_CALLBACKS:
+             scheduleCallbacks();
+             break;

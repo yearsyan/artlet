@@ -1,0 +1,331 @@
+Artlet changes to Skia for Darwin
+SPDX-License-Identifier: BSD-3-Clause
+Copyright 2011 Google Inc.
+Copyright 2016 Google Inc.
+See runtime/patches/LICENSES/Skia.txt for redistribution terms.
+
+diff --git a/external/skia/src/opts/SkSwizzler_opts.inc b/external/skia/src/opts/SkSwizzler_opts.inc
+index b643f3f..5af0576 100644
+--- a/external/skia/src/opts/SkSwizzler_opts.inc
++++ b/external/skia/src/opts/SkSwizzler_opts.inc
+@@ -513,6 +513,25 @@ static void common_rgbA_to_RGBA(uint32_t* dst, const uint32_t* src, int count) {
+     // Only use the SIMD code if simulating RP, otherwise the quick code auto-vectorizes will
+     // enough on ARM to not need a SIMD implementation.
+     if constexpr (!kFastUnpremul) {
++#if defined(SK_CPU_ARM64)
++        // Premultiplied and straight colors are identical where alpha is 255.
++        // Copy opaque blocks directly. Leave the first mixed block and the
++        // rest of the row to Skia's normal rounding and channel conversion.
++        if constexpr (!swapRB) {
++            while (count >= 16) {
++                const uint32x4x4_t px = vld1q_u32_x4(src);
++                const uint32x4_t ab = vandq_u32(px.val[0], px.val[1]);
++                const uint32x4_t cd = vandq_u32(px.val[2], px.val[3]);
++                if (vminvq_u32(vandq_u32(ab, cd)) < 0xff000000u) {
++                    break;
++                }
++                vst1q_u32_x4(dst, px);
++                src += 16;
++                dst += 16;
++                count -= 16;
++            }
++        }
++#endif
+         while (count >= 8) {
+             const uint8x8x4_t in = vld4_u8((const uint8_t*)src);
+
+diff --git a/external/skia/src/ports/SkMemory_malloc.cpp b/external/skia/src/ports/SkMemory_malloc.cpp
+index 6b2f079..e2c21f4 100644
+--- a/external/skia/src/ports/SkMemory_malloc.cpp
++++ b/external/skia/src/ports/SkMemory_malloc.cpp
+@@ -13,7 +13,7 @@
+ #include <algorithm>
+ #include <cstdlib>
+
+-#if defined(SK_BUILD_FOR_MAC) || defined(SK_BUILD_FOR_IOS)
++#if defined(__APPLE__)
+ #include <malloc/malloc.h>
+ #elif defined(SK_BUILD_FOR_ANDROID) || defined(SK_BUILD_FOR_UNIX)
+ #include <malloc.h>
+@@ -120,7 +120,7 @@ size_t sk_malloc_size(void* addr, size_t size) {
+     size_t completeSize = size;
+
+     // Use the OS specific calls to find the actual capacity.
+-    #if defined(SK_BUILD_FOR_MAC) || defined(SK_BUILD_FOR_IOS)
++    #if defined(__APPLE__)
+         // TODO: remove the max, when the chrome implementation of malloc_size doesn't return 0.
+         completeSize = std::max(malloc_size(addr), size);
+     #elif defined(SK_BUILD_FOR_ANDROID) && __ANDROID_API__ >= 17
+
+diff --git a/external/skia/src/gpu/ganesh/gl/GrGLGpu.h b/external/skia/src/gpu/ganesh/gl/GrGLGpu.h
+--- a/external/skia/src/gpu/ganesh/gl/GrGLGpu.h
++++ b/external/skia/src/gpu/ganesh/gl/GrGLGpu.h
+@@ -221,6 +221,7 @@
+                                            GrProtected isProtected,
+                                            GrMemoryless) override;
+ 
++    void prelinkProgram(const GrProgramInfo&);
+     bool compile(const GrProgramDesc&, const GrProgramInfo&) override;
+ 
+     bool precompileShader(const SkData& key, const SkData& data) override {
+@@ -486,10 +487,14 @@
+                                                const GrProgramDesc&,
+                                                const GrProgramInfo&,
+                                                Stats::ProgramCacheResult*);
++        void prelink(GrGLGpu*, const GrProgramInfo&);
+         bool precompileShader(GrDirectContext*, const SkData& key, const SkData& data);
+ 
+     private:
+         struct Entry;
++        unsigned fQueued = 0;
++        unsigned fResolved = 0;
++        unsigned fRejected = 0;
+ 
+         sk_sp<GrGLProgram> findOrCreateProgramImpl(GrDirectContext*,
+                                                    const GrProgramDesc&,
+diff --git a/external/skia/src/gpu/ganesh/gl/builders/GrGLProgramBuilder.h b/external/skia/src/gpu/ganesh/gl/builders/GrGLProgramBuilder.h
+--- a/external/skia/src/gpu/ganesh/gl/builders/GrGLProgramBuilder.h
++++ b/external/skia/src/gpu/ganesh/gl/builders/GrGLProgramBuilder.h
+@@ -62,6 +62,9 @@
+                                             const GrProgramInfo&,
+                                             const GrGLPrecompiledProgram* = nullptr);
+ 
++    // Queue a normal program link without waiting for ANGLE's Metal compiler.
++    static GrGLPrecompiledProgram StartLink(GrGLGpu*, const GrProgramDesc&, const GrProgramInfo&);
++
+     static bool PrecompileProgram(GrDirectContext*, GrGLPrecompiledProgram*, const SkData&);
+ 
+     const GrCaps* caps() const override;
+@@ -87,7 +90,7 @@
+                             const SkSL::NativeShader shaders[],
+                             bool isSkSL,
+                             SkSL::ProgramSettings* settings);
+-    sk_sp<GrGLProgram> finalize(const GrGLPrecompiledProgram*);
++    sk_sp<GrGLProgram> finalize(const GrGLPrecompiledProgram*, GrGLPrecompiledProgram* pending = nullptr);
+     void bindProgramResourceLocations(GrGLuint programID);
+     void resolveProgramResourceLocations(GrGLuint programID, bool force);
+ 
+diff --git a/external/skia/src/gpu/ganesh/gl/builders/GrGLProgramBuilder.cpp b/external/skia/src/gpu/ganesh/gl/builders/GrGLProgramBuilder.cpp
+--- a/external/skia/src/gpu/ganesh/gl/builders/GrGLProgramBuilder.cpp
++++ b/external/skia/src/gpu/ganesh/gl/builders/GrGLProgramBuilder.cpp
+@@ -220,7 +220,20 @@
+     }
+ }
+ 
+-sk_sp<GrGLProgram> GrGLProgramBuilder::finalize(const GrGLPrecompiledProgram* precompiledProgram) {
++GrGLPrecompiledProgram GrGLProgramBuilder::StartLink(GrGLGpu* gpu,
++                                                     const GrProgramDesc& desc,
++                                                     const GrProgramInfo& info) {
++    SkAutoLocaleSetter als("C");
++    GrGLProgramBuilder builder(gpu, desc, info);
++    GrGLPrecompiledProgram pending;
++    if (builder.emitAndInstallProcs()) {
++        builder.finalize(nullptr, &pending);
++    }
++    return pending;
++}
++
++sk_sp<GrGLProgram> GrGLProgramBuilder::finalize(const GrGLPrecompiledProgram* precompiledProgram,
++                                               GrGLPrecompiledProgram* pending) {
+     TRACE_EVENT0("skia.shaders", TRACE_FUNC);
+ 
+     // verify we can get a program id
+@@ -402,6 +415,12 @@
+         {
+             TRACE_EVENT0_ALWAYS("skia.shaders", "driver_link_program");
+             GL_CALL(LinkProgram(programID));
++            if (pending) {
++                // Do not query link status or uniform locations until this program is used.
++                cleanup_shaders(fGpu, shadersToDelete);
++                *pending = GrGLPrecompiledProgram(programID, interface);
++                return nullptr;
++            }
+             if (!GrGLCheckLinkStatus(fGpu, programID, cached, errorHandler, sksl, glsl)) {
+                 cleanup_program(fGpu, programID, shadersToDelete);
+                 return nullptr;
+diff --git a/external/skia/src/gpu/ganesh/gl/GrGLGpuProgramCache.cpp b/external/skia/src/gpu/ganesh/gl/GrGLGpuProgramCache.cpp
+--- a/external/skia/src/gpu/ganesh/gl/GrGLGpuProgramCache.cpp
++++ b/external/skia/src/gpu/ganesh/gl/GrGLGpuProgramCache.cpp
+@@ -14,9 +14,13 @@
+ #include "src/gpu/ganesh/GrDirectContextPriv.h"
+ #include "src/gpu/ganesh/GrProgramDesc.h"
+ #include "src/gpu/ganesh/gl/GrGLGpu.h"
++#include "src/gpu/ganesh/gl/GrGLUtil.h"
+ #include "src/gpu/ganesh/gl/GrGLProgram.h"
+ #include "src/gpu/ganesh/gl/builders/GrGLProgramBuilder.h"
+ 
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
+ #include <memory>
+ #include <utility>
+ 
+@@ -29,6 +33,15 @@
+     Entry(const GrGLPrecompiledProgram& precompiledProgram)
+         : fPrecompiledProgram(precompiledProgram) {}
+ 
++    ~Entry() {
++        if (fPendingGL) {
++            GR_GL_CALL(fPendingGL, DeleteProgram(fPrecompiledProgram.fProgramID));
++        }
++    }
++
++    // Pending entries own the GL name until GrGLProgram takes over. The GPU
++    // clears or abandons this cache before tearing down its GL context.
++    const GrGLInterface* fPendingGL = nullptr;
+     sk_sp<GrGLProgram> fProgram;
+     GrGLPrecompiledProgram fPrecompiledProgram;
+ };
+@@ -37,16 +50,51 @@
+     : fMap(runtimeProgramCacheSize) {
+ }
+ 
+-GrGLGpu::ProgramCache::~ProgramCache() {}
++GrGLGpu::ProgramCache::~ProgramCache() {
++    const char* trace = std::getenv("ARTLET_METAL_CACHE_DIAG");
++    if (fQueued && trace && !std::strcmp(trace, "1")) {
++        std::fprintf(stderr, "[Artlet][MetalCache] queued=%u resolved=%u rejected=%u\n",
++                     fQueued, fResolved, fRejected);
++    }
++}
+ 
+ void GrGLGpu::ProgramCache::abandon() {
+     fMap.foreach([](const GrProgramDesc*, std::unique_ptr<Entry>* e) {
+         if ((*e)->fProgram) {
+             (*e)->fProgram->abandon();
++        } else {
++            (*e)->fPendingGL = nullptr;
+         }
+     });
+ 
+     this->reset();
++}
++
++void GrGLGpu::prelinkProgram(const GrProgramInfo& info) {
++    static const bool disabled = [] {
++        const char* value = std::getenv("ARTLET_DISABLE_METAL_PRELINK");
++        return value && !std::strcmp(value, "1");
++    }();
++    if (disabled || this->glContext().angleBackend() != GrGLANGLEBackend::kMetal ||
++        this->getContext()->priv().getPersistentCache()) {
++        return;
++    }
++    fProgramCache->prelink(this, info);
++}
++
++void GrGLGpu::ProgramCache::prelink(GrGLGpu* gpu, const GrProgramInfo& info) {
++    auto* context = gpu->getContext();
++    GrProgramDesc desc = context->priv().caps()->makeDesc(nullptr, info);
++    if (!desc.isValid() || fMap.find(desc)) return;
++    // Use the same bounded LRU and descriptor as the draw. Repeated ops share
++    // an in-flight link. No op or frame arena pointers escape preparation.
++    auto pending = GrGLProgramBuilder::StartLink(gpu, desc, info);
++    if (pending.fProgramID) {
++        auto entry = std::make_unique<Entry>(pending);
++        entry->fPendingGL = gpu->glInterface();
++        fMap.insert(desc, std::move(entry));
++        ++fQueued;
++    }
+ }
+ 
+ void GrGLGpu::ProgramCache::reset() {
+@@ -94,6 +142,18 @@
+                                                                   Stats::ProgramCacheResult* stat) {
+     *stat = Stats::ProgramCacheResult::kHit;
+     std::unique_ptr<Entry>* entry = fMap.find(desc);
++    if (entry && (*entry)->fPendingGL) {
++        // The first actual use is the synchronization point for this program.
++        GrGLint linked = 0;
++        GR_GL_CALL((*entry)->fPendingGL, GetProgramiv((*entry)->fPrecompiledProgram.fProgramID,
++                                                     GR_GL_LINK_STATUS, &linked));
++        if (!linked) {
++            // Retry through the normal compiler and its error handler.
++            ++fRejected;
++            fMap.remove(desc);
++            entry = nullptr;
++        }
++    }
+     if (entry && !(*entry)->fProgram) {
+         // We've pre-compiled the GL program, but don't have the GrGLProgram scaffolding
+         const GrGLPrecompiledProgram* precompiledProgram = &((*entry)->fPrecompiledProgram);
+@@ -106,6 +166,10 @@
+             fStats.incNumCompilationFailures();
+             return nullptr;
+         }
++        if ((*entry)->fPendingGL) {
++            (*entry)->fPendingGL = nullptr;
++            ++fResolved;
++        }
+         fStats.incNumPartialCompilationSuccesses();
+         *stat = Stats::ProgramCacheResult::kPartial;
+     } else if (!entry) {
+diff --git a/external/skia/src/gpu/ganesh/ops/GrMeshDrawOp.cpp b/external/skia/src/gpu/ganesh/ops/GrMeshDrawOp.cpp
+--- a/external/skia/src/gpu/ganesh/ops/GrMeshDrawOp.cpp
++++ b/external/skia/src/gpu/ganesh/ops/GrMeshDrawOp.cpp
+@@ -6,6 +6,8 @@
+  */
+ 
+ #include "src/gpu/ganesh/ops/GrMeshDrawOp.h"
++#include "include/gpu/ganesh/GrDirectContext.h"
++#include "src/gpu/ganesh/gl/GrGLGpu.h"
+ 
+ #include "include/gpu/ganesh/GrRecordingContext.h"
+ #include "include/private/SkAssert.h"
+@@ -24,7 +26,16 @@
+ 
+ GrMeshDrawOp::GrMeshDrawOp(uint32_t classID) : INHERITED(classID) {}
+ 
+-void GrMeshDrawOp::onPrepare(GrOpFlushState* state) { this->onPrepareDraws(state); }
++void GrMeshDrawOp::onPrepare(GrOpFlushState* state) {
++    this->onPrepareDraws(state);
++    // Prepare all the links on the context thread. ANGLE runs the actual
++    // Metal compilation concurrently while Ganesh prepares the rest of the flush.
++    if (state->gpu()->getContext()->backend() == GrBackendApi::kOpenGL) {
++        if (auto* info = this->programInfo()) {
++            static_cast<GrGLGpu*>(state->gpu())->prelinkProgram(*info);
++        }
++    }
++}
+ 
+ void GrMeshDrawOp::createProgramInfo(GrMeshDrawTarget* target) {
+     this->createProgramInfo(&target->caps(),
+diff --git a/external/skia/src/gpu/ganesh/ops/AAHairLinePathRenderer.cpp b/external/skia/src/gpu/ganesh/ops/AAHairLinePathRenderer.cpp
+--- a/external/skia/src/gpu/ganesh/ops/AAHairLinePathRenderer.cpp
++++ b/external/skia/src/gpu/ganesh/ops/AAHairLinePathRenderer.cpp
+@@ -916,9 +916,7 @@
+                               GrLoadOp colorLoadOp);
+ 
+     GrProgramInfo* programInfo() override {
+-        // This Op has 3 programInfos and implements its own onPrePrepareDraws so this entry point
+-        // should really never be called.
+-        SkASSERT(0);
++        // This op has multiple programs. Skip single-program prelinking.
+         return nullptr;
+     }
+ 
+diff --git a/external/skia/src/gpu/ganesh/ops/FillRectOp.cpp b/external/skia/src/gpu/ganesh/ops/FillRectOp.cpp
+--- a/external/skia/src/gpu/ganesh/ops/FillRectOp.cpp
++++ b/external/skia/src/gpu/ganesh/ops/FillRectOp.cpp
+@@ -323,6 +323,9 @@
+                 return;
+             }
+         }
++        if (!fProgramInfo) {
++            this->createProgramInfo(target);
++        }
+     }
+ 
+     void onExecute(GrOpFlushState* flushState, const SkRect& chainBounds) override {
+diff --git a/external/skia/src/gpu/ganesh/ops/TextureOp.cpp b/external/skia/src/gpu/ganesh/ops/TextureOp.cpp
+--- a/external/skia/src/gpu/ganesh/ops/TextureOp.cpp
++++ b/external/skia/src/gpu/ganesh/ops/TextureOp.cpp
+@@ -925,6 +925,9 @@
+         } else {
+             FillInVertices(target->caps(), this, fDesc, (char*) vdata);
+         }
++        if (!fDesc->fProgramInfo) {
++            this->createProgramInfo(target);
++        }
+     }
+ 
+     void onExecute(GrOpFlushState* flushState, const SkRect& chainBounds) override {

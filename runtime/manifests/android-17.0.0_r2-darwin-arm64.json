@@ -1,0 +1,389 @@
+{
+  "aospTag": "android-17.0.0_r2",
+  "androidApiLevel": 37,
+  "hostAbi": "darwin-arm64",
+  "bootJars": [
+    "core-oj-hostdex.jar",
+    "core-libart-hostdex.jar",
+    "core-icu4j-hostdex.jar",
+    "bouncycastle-hostdex.jar",
+    "conscrypt-hostdex.jar",
+    "okhttp-hostdex.jar",
+    "apache-xml-hostdex.jar",
+    "framework.jar",
+    "ext.jar",
+    "framework-configinfrastructure.jar",
+    "framework-statsd.jar",
+    "framework-conscrypt-nsc.jar",
+    "framework-connectivity.jar",
+    "framework-connectivity-t.jar",
+    "framework-profiling.jar",
+    "framework-sdkextensions.jar",
+    "framework-mediaprovider.jar",
+    "framework-graphics.jar",
+    "framework-tethering.jar",
+    "framework-location.jar",
+    "framework-bluetooth.jar",
+    "framework-wifi.jar",
+    "framework-telecom.jar",
+    "org.apache.http.legacy.jar"
+  ],
+  "projects": {
+    "art": {
+      "revision": "17abc0efe3aaf5bf18abc9de2c3c9d01f7af84d2",
+      "paths": [
+        "libartbase",
+        "libdexfile",
+        "runtime",
+        "compiler",
+        "disassembler",
+        "libartpalette",
+        "libprofile",
+        "libelffile",
+        "libnativebridge",
+        "libnativeloader",
+        "sigchainlib",
+        "openjdkjvm",
+        "tools/cpp-define-generator",
+        "cmdline",
+        "odrefresh/include",
+        "build/flags"
+      ]
+    },
+    "external/vixl": {
+      "revision": "c449a7e1b6be2dabf93b58f37faa12117ee8a3ca",
+      "paths": [
+        "src",
+        "LICENCE"
+      ]
+    },
+    "system/logging": {
+      "revision": "c9c510f8657ae7a57295409d3c24301122c4105b",
+      "paths": [
+        "liblog"
+      ]
+    },
+    "system/core": {
+      "revision": "f27a8b52f9bf2b6c185c244ea0d7373df6ecfd8a",
+      "paths": [
+        "libcutils",
+        "libutils",
+        "libsystem/include"
+      ]
+    },
+    "system/unwinding": {
+      "revision": "fe6374ed3fc8b7f137f04063c1b3292ee77d29f7",
+      "paths": [
+        "libunwindstack/include"
+      ]
+    },
+    "system/libbase": {
+      "revision": "fb6ac5c11eca32643491c8132575f33418d7f545",
+      "paths": []
+    },
+    "system/libziparchive": {
+      "revision": "34d05374ccef9b94740886ba56a9c777dc757dc6",
+      "paths": []
+    },
+    "libnativehelper": {
+      "revision": "d4b8e830714808ebeb0fe57bb104fc3ce0da4842",
+      "paths": []
+    },
+    "external/fmtlib": {
+      "revision": "5dee8ff258e6e40937ac6d2d09be79c55472fe66",
+      "paths": [
+        "include",
+        "src"
+      ]
+    },
+    "external/lz4": {
+      "revision": "5dff566f16daaf3aac03d59aa8522087d9c1f991",
+      "paths": [
+        "lib"
+      ]
+    },
+    "external/googletest": {
+      "revision": "d4f8dfa84e60fc2e430fb5ab94e0f005f7732f44",
+      "paths": [
+        "googletest/include"
+      ]
+    },
+    "external/cpu_features": {
+      "revision": "59d0938b02d34d5b18ceefcbaa1e2b883573cf30",
+      "paths": [
+        "include"
+      ]
+    },
+    "external/lzma": {
+      "revision": "836ea7101b947aeaabc67bf5fd86dcafcc062c33",
+      "paths": [
+        "C",
+        "Android.bp"
+      ]
+    },
+    "external/dlmalloc": {
+      "revision": "01a95ac67e502c00c9d546c3ccee2a00313f90ee",
+      "paths": []
+    },
+    "external/tinyxml2": {
+      "revision": "b36bcc562b3388f9df6aa70a85f9ef8b183f90ab",
+      "paths": []
+    },
+    "bionic": {
+      "revision": "1e1721d77f0129d8c097bc7a745c65cece499ae1",
+      "paths": [
+        "libc/include/elf.h",
+        "libc/include/bits/elf_common.h",
+        "libc/kernel/uapi/linux/elf.h",
+        "libc/kernel/uapi/linux/elf-em.h",
+        "libc/kernel/uapi/linux/elf-fdpic.h",
+        "libc/include/android/dlext.h",
+        "libc/include/android/api-level.h",
+        "libc/kernel/uapi/linux/input-event-codes.h",
+        "libc/kernel/uapi/linux/input.h"
+      ]
+    },
+    "libcore": {
+      "revision": "ede156937d5b3214b33b6089dcf908d3003262ad",
+      "paths": [
+        "NativeCode.bp",
+        "luni/src/main/native",
+        "ojluni/src/main/native"
+      ]
+    },
+    "external/icu": {
+      "revision": "1e7e33d3e9d275174ee05ff172ad48c88b710106",
+      "paths": [
+        "android_icu4c/include",
+        "android_icu4j/libcore_bridge/src/native",
+        "icu4c/source/Android.bp",
+        "icu4c/source/common",
+        "icu4c/source/i18n",
+        "icu4c/source/stubdata",
+        "libandroidicuinit",
+        "libicu/src",
+        "libicu/ndk_headers"
+      ]
+    },
+    "external/expat": {
+      "revision": "b08df6e614d20c06388692845ea0fc9769205413",
+      "paths": [
+        "Android.bp",
+        "expat_config.h",
+        "expat/lib"
+      ]
+    },
+    "external/boringssl": {
+      "revision": "6f172f68409721f9e895a6c48d19f021690abbb7",
+      "paths": [
+        "Android.bp",
+        "sources.bp",
+        "android-sources.cmake",
+        "src/include",
+        "src/crypto",
+        "src/gen",
+        "src/LICENSE",
+        "src/third_party/fiat",
+        "src/ssl"
+      ]
+    },
+    "external/fdlibm": {
+      "revision": "34840811850a2924f1fcc7eee23dde1193e39eb6",
+      "paths": []
+    },
+    "system/timezone": {
+      "revision": "998e33760cb22ff07437e654e56a5cee21ce587b",
+      "paths": [
+        "output_data/icu_overlay",
+        "output_data/version/tz_version",
+        "output_data/android/tzlookup.xml",
+        "output_data/android/telephonylookup.xml"
+      ]
+    },
+    "frameworks/base": {
+      "revision": "008444ab4b0b846a884dcbe6de97d8d5cd4e7451",
+      "paths": [
+        "core/jni",
+        "native/android/asset_manager.cpp",
+        "native/android/configuration.cpp",
+        "native/android/looper.cpp",
+        "native/android/input.cpp",
+        "libs/androidfw",
+        "libs/hwui",
+        "data/fonts/NOTICE",
+        "libs/hostgraphics"
+      ]
+    },
+    "frameworks/native": {
+      "revision": "593e3052380a5890d9c5fcefcda1e7275f6a2c01",
+      "paths": [
+        "include",
+        "libs/binder",
+        "libs/binderthreadstate",
+        "libs/math/include",
+        "libs/nativebase/include",
+        "libs/nativewindow/include",
+        "libs/ui/include",
+        "libs/gui/include",
+        "libs/gui/Android.bp",
+        "libs/gui/Choreographer.cpp",
+        "libs/ipcrenderbuffer/include",
+        "opengl/include",
+        "libs/nativedisplay/include",
+        "libs/nativedisplay/Android.bp",
+        "libs/nativedisplay/include-private",
+        "libs/nativedisplay/AChoreographer.cpp",
+        "libs/arect/include",
+        "libs/ui/include_types",
+        "libs/ui/ColorSpace.cpp",
+        "libs/ui/Rect.cpp",
+        "libs/input/Input.cpp",
+        "libs/input/InputEventLabels.cpp",
+        "libs/input/KeyCharacterMap.cpp",
+        "libs/input/VelocityTracker.cpp",
+        "libs/input/PrintTools.cpp",
+        "libs/ui/Transform.cpp",
+        "libs/ui/Region.cpp",
+        "libs/ui/include_private",
+        "libs/input/Keyboard.cpp"
+      ]
+    },
+    "system/incremental_delivery": {
+      "revision": "2b4f946295a036cd1ae69f381142062409f052d0",
+      "paths": [
+        "incfs/util",
+        "incfs/include",
+        "incfs/NOTICE"
+      ]
+    },
+    "external/conscrypt": {
+      "revision": "5cf7a620f867e90ff22a5f0c0ec93cccc655e30d",
+      "paths": [
+        "common/src/jni/main"
+      ]
+    },
+    "frameworks/minikin": {
+      "revision": "7f90b6efbcae9be2f1d04177bbfcb7cd901b9a74",
+      "paths": [
+        "include",
+        "libs/minikin"
+      ]
+    },
+    "external/skia": {
+      "revision": "20843427db25ca69aac5f8b1e72c99e16194c500",
+      "paths": [
+        "Android.gen.bp",
+        "include",
+        "client_utils/android",
+        "tools/SkSharingProc.h",
+        "tools/SkSharingProc.cpp",
+        "src",
+        "modules/skcms",
+        "modules/skshaper/include",
+        "modules/skparagraph/include",
+        "modules/svg/include",
+        "linux"
+      ]
+    },
+    "external/harfbuzz_ng": {
+      "revision": "55c7a2d0c620a1f7dfdbc68be827547d870a0837",
+      "paths": [
+        "src"
+      ]
+    },
+    "external/freetype": {
+      "revision": "eab0fdd4d94af9395876c8bc0f9e539ff865c4a3",
+      "paths": [
+        "Android.bp",
+        "include",
+        "src",
+        "builds/unix/ftsystem.c",
+        "docs/FTL.TXT"
+      ]
+    },
+    "external/libpng": {
+      "revision": "4006a0701d9d1e0026a913960b5f2d3900fc5956",
+      "paths": []
+    },
+    "external/libjpeg-turbo": {
+      "revision": "bf355cb973e4f178385b8fca31356ac313dde4f8",
+      "paths": []
+    },
+    "external/webp": {
+      "revision": "d60331d3c9932352f853dfbf3a49e5d4af44e408",
+      "paths": [
+        "src",
+        "sharpyuv"
+      ]
+    },
+    "external/wuffs-mirror-release-c": {
+      "revision": "11c7df296d76dc00991111c1aebd9dfb48b8812e",
+      "paths": [
+        "release/c/wuffs-v0.3.c"
+      ]
+    },
+    "external/perfetto": {
+      "revision": "9f9ef477f2ab289a2ac8dfb69dc9d10014c258c7",
+      "paths": [
+        "include/perfetto/public"
+      ]
+    },
+    "hardware/libhardware": {
+      "revision": "702e817de0374fffa5ba6d5edf4a6389cbe54d59",
+      "paths": [
+        "include_all/hardware"
+      ]
+    },
+    "external/roboto-fonts": {
+      "revision": "eae1f30075e6817d7ac9d90122ceeb5aa4c10bcf",
+      "paths": [
+        "NOTICE"
+      ]
+    },
+    "external/roboto-flex-fonts": {
+      "revision": "458ec4e262a822f055206ae4630fd0cb7fab9ea9",
+      "paths": [
+        "LICENSE"
+      ]
+    },
+    "external/vulkan-headers": {
+      "revision": "c855fcd7da025617a7b9380723758b867f5a629b",
+      "paths": [
+        "include"
+      ]
+    },
+    "frameworks/av": {
+      "revision": "358ba8a2ab5cfa9316d24bce62fe5f3fd42dc50e",
+      "paths": [
+        "media/ndk/include"
+      ]
+    },
+    "external/sqlite": {
+      "revision": "649ba08387dae96d9619da59c9b995516bc13f36",
+      "paths": [
+        "dist/NOTICE",
+        "android",
+        "dist/sqlite-autoconf-3530400/sqlite3.c",
+        "dist/sqlite-autoconf-3530400/sqlite3.h",
+        "dist/sqlite-autoconf-3530400/sqlite3ext.h"
+      ]
+    },
+    "system/ca-certificates": {
+      "revision": "b9d89dc5ddd1e24ed687939e8253732534bb84a2",
+      "paths": [
+        "files"
+      ]
+    }
+  },
+  "dataSha256": {
+    "com.android.i18n/etc/icu/icudt78l.dat": "41773c64bbdb518d4f84de8abbc80194623b590dd4c034629b0edf09757c4845",
+    "com.android.tzdata/etc/tz/tzdata": "aa38d32fd3ff9a0de86ad7d710b808b0e1f4c329f47476df6054cebec64c2fe9",
+    "fonts/DroidSansFallback.ttf": "21b96a0377f067833a93af3082eb28d4ffab7a8cd46bfd513286f1d64b7b0949",
+    "fonts/DroidSansMono.ttf": "db19a1fdaba41cc4a2fec0330e5c15e71c6dd68a3ef074f4f28268828b45c862",
+    "fonts/Roboto-Regular.ttf": "06cba01eb71ea5cbd3a7df498910624db68953beead4be18fd91f8ec7dc72351",
+    "fonts/RobotoFlex-Regular.ttf": "94a7ea95ccee28c54885a507e3cc0a534ce41ec61d413935df0e07261a7ffe63",
+    "fonts/font_fallback.xml": "1d2a44e4c2b0ca693b7e9b6f0dd5f13b9994843b0d3c7126c7912d7026f7d9c4",
+    "fonts/fonts.xml": "1d2a44e4c2b0ca693b7e9b6f0dd5f13b9994843b0d3c7126c7912d7026f7d9c4"
+  },
+  "caCertificatesSha256": "e7b725c7760fc53d7793976fa10f204093b60d2b650880b41b9f462b5506bda1"
+}

@@ -1,0 +1,36 @@
+diff --git a/art/runtime/thread.cc b/art/runtime/thread.cc
+--- a/art/runtime/thread.cc
++++ b/art/runtime/thread.cc
+@@ -371,6 +371,16 @@
+   if (old_state == kNoPermit) {
+     // no permit was available. block thread until later.
+     Runtime::Current()->GetRuntimeCallbacks()->ThreadParkStart(is_absolute, time);
++    // Like SleepIfRuntimeDeleted in base/mutex.cc, guard each futex return.
++    // During VM shutdown the daemon may outlive Thread::resume_cond_. Check
++    // before ScopedThreadSuspension tries to transition back to runnable.
++    auto check_runtime_after_park = [this]() {
++      JNIEnvExt* env = GetJniEnv();
++      if (UNLIKELY(env != nullptr && env->IsRuntimeDeleted())) {
++        DCHECK(IsDaemon());
++        SleepForever();
++      }
++    };
+     bool timed_out = false;
+     if (!is_absolute && time == 0) {
+       // Thread.getState() is documented to return waiting for untimed parks.
+@@ -392,6 +402,7 @@
+           default: PLOG(FATAL) << "Failed to park";
+         }
+       }
++      check_runtime_after_park();
+     } else if (time > 0) {
+       // Only actually suspend and futex_wait if we're going to wait for some
+       // positive amount of time - the kernel will reject negative times with
+@@ -439,6 +450,7 @@
+           default: PLOG(FATAL) << "Failed to park";
+         }
+       }
++      check_runtime_after_park();
+     }
+     // Mark as no longer waiting, and consume permit if there is one.
+     tls32_.park_state_.store(kNoPermit, std::memory_order_relaxed);

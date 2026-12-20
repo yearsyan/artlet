@@ -1,0 +1,3071 @@
+diff --git a/core/jni/android_view_Surface.cpp b/core/jni/android_view_Surface.cpp
+index aefce22c7..b93846fa2 100644
+--- a/core/jni/android_view_Surface.cpp
++++ b/core/jni/android_view_Surface.cpp
+@@ -525,6 +525,22 @@ static const JNINativeMethod gSurfaceMethods[] = {
+         {"nativeDestroy", "(J)V", (void*)nativeDestroy},
+ };
+ 
++#ifdef ARTLET_HOST_ART
++extern "C" __attribute__((visibility("default")))
++jlong artlet_Surface_retainNativeObject(ANativeWindow* window, jlong existingNativeObject) {
++    if (!window) {
++        return 0;
++    }
++    Surface* target = static_cast<Surface*>(window);
++    if (existingNativeObject != 0 &&
++        reinterpret_cast<Surface*>(existingNativeObject) == target) {
++        return existingNativeObject;
++    }
++    target->incStrong(&sRefBaseOwner);
++    return reinterpret_cast<jlong>(target);
++}
++#endif
++
+ int register_android_view_Surface(JNIEnv* env)
+ {
+     int err = RegisterMethodsOrDie(env, "android/view/Surface",
+diff --git a/core/jni/platform/host/native_window_jni.cpp b/core/jni/platform/host/native_window_jni.cpp
+index c17c480b3..45dd3da23 100644
+--- a/core/jni/platform/host/native_window_jni.cpp
++++ b/core/jni/platform/host/native_window_jni.cpp
+@@ -29,3 +29,171 @@ ANativeWindow* ANativeWindow_fromSurface(JNIEnv* env, jobject surface) {
+     }
+     return win.get();
+ }
++
++#ifdef ARTLET_HOST_ART
++#include <errno.h>
++#include <gui/Surface.h>
++#include <utils/Looper.h>
++
++namespace {
++constexpr int kArtletAlooperPollError = -4;
++using ArtletAlooperCallback = int (*)(int fd, int events, void* data);
++}  // namespace
++
++extern "C" {
++
++__attribute__((visibility("default")))
++jobject artlet_Surface_createFromNativeWindow(JNIEnv* env, ANativeWindow* window) {
++    if (!env || !window) {
++        return nullptr;
++    }
++    sp<Surface> surface = sp<Surface>::fromExisting(static_cast<Surface*>(window));
++    return android_view_Surface_createFromSurface(env, surface);
++}
++
++__attribute__((visibility("default")))
++ANativeWindow* artlet_ANativeWindow_fromSurface(JNIEnv* env, jobject surface) {
++    if (!env || !surface) {
++        return nullptr;
++    }
++    return ANativeWindow_fromSurface(env, surface);
++}
++
++__attribute__((visibility("default")))
++void artlet_ANativeWindow_acquire(ANativeWindow* window) {
++    if (window) {
++        ANativeWindow_acquire(window);
++    }
++}
++
++__attribute__((visibility("default")))
++void artlet_ANativeWindow_release(ANativeWindow* window) {
++    if (window) {
++        ANativeWindow_release(window);
++    }
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_ANativeWindow_getWidth(ANativeWindow* window) {
++    if (!window) return -EINVAL;
++    int value = 0;
++    int err = window->query(window, NATIVE_WINDOW_WIDTH, &value);
++    return err < 0 ? err : value;
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_ANativeWindow_getHeight(ANativeWindow* window) {
++    if (!window) return -EINVAL;
++    int value = 0;
++    int err = window->query(window, NATIVE_WINDOW_HEIGHT, &value);
++    return err < 0 ? err : value;
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_ANativeWindow_getFormat(ANativeWindow* window) {
++    if (!window) return -EINVAL;
++    int value = 0;
++    int err = window->query(window, NATIVE_WINDOW_FORMAT, &value);
++    return err < 0 ? err : value;
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_ANativeWindow_setBuffersGeometry(ANativeWindow* window,
++                                                int32_t width,
++                                                int32_t height,
++                                                int32_t format) {
++    if (!window) return -EINVAL;
++    int err = 0;
++    if (width > 0 && height > 0) {
++        err = window->perform(window, NATIVE_WINDOW_SET_BUFFERS_DIMENSIONS, width, height);
++        if (err < 0) return err;
++    }
++    if (format != 0) {
++        err = window->perform(window, NATIVE_WINDOW_SET_BUFFERS_FORMAT, format);
++        if (err < 0) return err;
++    }
++    return 0;
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_ANativeWindow_lock(ANativeWindow* window,
++                                  ANativeWindow_Buffer* outBuffer,
++                                  ARect* inOutDirtyBounds) {
++    if (!window || !outBuffer) return -EINVAL;
++    return static_cast<Surface*>(window)->lock(outBuffer, inOutDirtyBounds);
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_ANativeWindow_unlockAndPost(ANativeWindow* window) {
++    if (!window) return -EINVAL;
++    return static_cast<Surface*>(window)->unlockAndPost();
++}
++
++__attribute__((visibility("default")))
++void* artlet_ALooper_forThread(void) {
++    return static_cast<void*>(Looper::getForThread().get());
++}
++
++__attribute__((visibility("default")))
++void* artlet_ALooper_prepare(int opts) {
++    return static_cast<void*>(Looper::prepare(opts).get());
++}
++
++__attribute__((visibility("default")))
++void artlet_ALooper_acquire(void* looper) {
++    if (looper) {
++        static_cast<Looper*>(looper)->incStrong(reinterpret_cast<void*>(&artlet_ALooper_acquire));
++    }
++}
++
++__attribute__((visibility("default")))
++void artlet_ALooper_release(void* looper) {
++    if (looper) {
++        static_cast<Looper*>(looper)->decStrong(reinterpret_cast<void*>(&artlet_ALooper_acquire));
++    }
++}
++
++__attribute__((visibility("default")))
++int artlet_ALooper_pollOnce(int timeoutMillis, int* outFd, int* outEvents, void** outData) {
++    sp<Looper> looper = Looper::getForThread();
++    if (looper == nullptr) {
++        return kArtletAlooperPollError;
++    }
++    return looper->pollOnce(timeoutMillis, outFd, outEvents, outData);
++}
++
++__attribute__((visibility("default")))
++int artlet_ALooper_pollAll(int timeoutMillis, int* outFd, int* outEvents, void** outData) {
++    sp<Looper> looper = Looper::getForThread();
++    if (looper == nullptr) {
++        return kArtletAlooperPollError;
++    }
++    return looper->pollAll(timeoutMillis, outFd, outEvents, outData);
++}
++
++__attribute__((visibility("default")))
++void artlet_ALooper_wake(void* looper) {
++    if (looper) {
++        static_cast<Looper*>(looper)->wake();
++    }
++}
++
++__attribute__((visibility("default")))
++int artlet_ALooper_addFd(void* looper,
++                         int fd,
++                         int ident,
++                         int events,
++                         ArtletAlooperCallback callback,
++                         void* data) {
++    if (!looper) return -1;
++    return static_cast<Looper*>(looper)->addFd(fd, ident, events, callback, data);
++}
++
++__attribute__((visibility("default")))
++int artlet_ALooper_removeFd(void* looper, int fd) {
++    if (!looper) return -1;
++    return static_cast<Looper*>(looper)->removeFd(fd);
++}
++
++}  // extern "C"
++#endif
+diff --git a/libs/hostgraphics/include/gui/Surface.h b/libs/hostgraphics/include/gui/Surface.h
+index e268ce6ca..daba26f2c 100644
+--- a/libs/hostgraphics/include/gui/Surface.h
++++ b/libs/hostgraphics/include/gui/Surface.h
+@@ -20,6 +20,7 @@
+ #include <system/window.h>
+ #include <ui/ANativeObjectBase.h>
+ #include <utils/RefBase.h>
++#include <utils/Timers.h>
+ 
+ #include "gui/IGraphicBufferProducer.h"
+ 
+@@ -31,6 +32,10 @@ public:
+           : mBufferProducer(bufferProducer) {
+         ANativeWindow::perform = hook_perform;
+         ANativeWindow::dequeueBuffer = hook_dequeueBuffer;
++#ifdef ARTLET_HOST_ART
++        ANativeWindow::queueBuffer = hook_queueBuffer;
++        ANativeWindow::cancelBuffer = hook_cancelBuffer;
++#endif
+         ANativeWindow::query = hook_query;
+     }
+ 
+@@ -108,6 +113,20 @@ protected:
+         return c->dequeueBuffer(buffer, fenceFd);
+     }
+ 
++#ifdef ARTLET_HOST_ART
++    static int hook_queueBuffer(ANativeWindow* window, ANativeWindowBuffer* buffer,
++                                int fenceFd) {
++        Surface* c = getSelf(window);
++        return c->queueBuffer(buffer, fenceFd);
++    }
++
++    static int hook_cancelBuffer(ANativeWindow* window, ANativeWindowBuffer* buffer,
++                                 int fenceFd) {
++        Surface* c = getSelf(window);
++        return c->cancelBuffer(buffer, fenceFd);
++    }
++#endif
++
+     virtual int dequeueBuffer(ANativeWindowBuffer** buffer, int* fenceFd) {
+         mBufferProducer->requestBuffer(0, &mBuffer);
+         *buffer = mBuffer.get();
+diff --git a/libs/hwui/RenderNode.cpp b/libs/hwui/RenderNode.cpp
+index b61f0f7e9..6fb90f2a0 100644
+--- a/libs/hwui/RenderNode.cpp
++++ b/libs/hwui/RenderNode.cpp
+@@ -33,7 +33,7 @@
+ #include "private/hwui/WebViewFunctor.h"
+ #include "renderthread/CanvasContext.h"
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(ARTLET_HOST_ART)
+ #include "include/gpu/ganesh/SkImageGanesh.h"
+ #endif
+ #include "utils/ForceDark.h"
+@@ -393,6 +393,12 @@ std::optional<RenderNode::SnapshotResult> RenderNode::updateSnapshotIfRequired(
+                     context, snapshot, imageFilter, subset, clipBounds, &mSnapshotResult.outSubset,
+                     &mSnapshotResult.outOffset);
+         } else
++#elif defined(ARTLET_HOST_ART)
++        if (context) {
++            mSnapshotResult.snapshot = SkImages::MakeWithFilter(
++                    context, snapshot, imageFilter, subset, clipBounds, &mSnapshotResult.outSubset,
++                    &mSnapshotResult.outOffset);
++        } else
+ #endif
+         {
+             mSnapshotResult.snapshot = SkImages::MakeWithFilter(
+diff --git a/libs/hwui/apex/LayoutlibLoader.cpp b/libs/hwui/apex/LayoutlibLoader.cpp
+index 7aabfa791..f61c9cc1b 100644
+--- a/libs/hwui/apex/LayoutlibLoader.cpp
++++ b/libs/hwui/apex/LayoutlibLoader.cpp
+@@ -198,9 +198,19 @@ static vector<string> parseCsv(JNIEnv* env, jstring csvJString) {
+ using namespace android;
+ using namespace android::uirenderer;
+ 
++#ifdef ARTLET_HOST_ART
++extern "C" int32_t artlet_hwui_is_renderer_configured(void);
++#endif
++
+ void init_android_graphics() {
+     EnsureDecodersRegistered();
++#ifdef ARTLET_HOST_ART
++    if (!artlet_hwui_is_renderer_configured()) {
++        Properties::overrideRenderPipelineType(RenderPipelineType::SkiaCpu);
++    }
++#else
+     Properties::overrideRenderPipelineType(RenderPipelineType::SkiaCpu);
++#endif
+     SkGraphics::Init();
+ }
+ 
+diff --git a/libs/hwui/pipeline/skia/RenderNodeDrawable.cpp b/libs/hwui/pipeline/skia/RenderNodeDrawable.cpp
+index 8cd418db9..97838ddf5 100644
+--- a/libs/hwui/pipeline/skia/RenderNodeDrawable.cpp
++++ b/libs/hwui/pipeline/skia/RenderNodeDrawable.cpp
+@@ -29,6 +29,8 @@
+ #ifdef __ANDROID__
+ #include <android/ipcrenderbuffer/OoprClient.h>
+ #include <include/gpu/ganesh/SkImageGanesh.h>
++#elif defined(ARTLET_HOST_ART)
++#include <include/gpu/ganesh/SkImageGanesh.h>
+ #endif
+ 
+ #include <optional>
+@@ -349,6 +351,12 @@ void RenderNodeDrawable::drawContent(SkCanvas* canvas) const {
+                                 recordingContext, snapshotImage, imageFilter, subset,
+                                 clipBounds.roundOut(), &srcBounds, &offset);
+                     } else
++#elif defined(ARTLET_HOST_ART)
++                    if (recordingContext) {
++                        snapshotImage = SkImages::MakeWithFilter(
++                                recordingContext, snapshotImage, imageFilter, subset,
++                                clipBounds.roundOut(), &srcBounds, &offset);
++                    } else
+ #endif
+                     {
+                         snapshotImage = SkImages::MakeWithFilter(snapshotImage, imageFilter, subset,
+diff --git a/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp b/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp
+index de7d72d76..89e98f420 100644
+--- a/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp
++++ b/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp
+@@ -15,6 +15,9 @@
+  */
+ 
+ #include "SkiaRecordingCanvas.h"
++#ifdef ARTLET_HOST_ART
++#include "HostRuntimeState.h"
++#endif
+ 
+ #include <SkBlendMode.h>
+ #include <SkData.h>
+@@ -159,6 +162,13 @@ void SkiaRecordingCanvas::drawLayer(uirenderer::DeferredLayerUpdater* layerUpdat
+         sk_sp<SkDrawable> drawable(new LayerDrawable(layerUpdater));
+         drawDrawable(drawable.get());
+     }
++#elif defined(ARTLET_HOST_ART)
++    if (layerUpdater != nullptr) {
++        sk_sp<SkDrawable> drawable = artlet::createHostTextureLayerDrawable(layerUpdater);
++        if (drawable) {
++            drawDrawable(drawable.get());
++        }
++    }
+ #endif
+ }
+ 
+diff --git a/libs/hwui/platform/linux/utils/SharedLib.cpp b/libs/hwui/platform/linux/utils/SharedLib.cpp
+index a9acf37df..2c76e07f8 100644
+--- a/libs/hwui/platform/linux/utils/SharedLib.cpp
++++ b/libs/hwui/platform/linux/utils/SharedLib.cpp
+@@ -22,10 +22,21 @@ namespace android {
+ namespace uirenderer {
+ 
+ void* SharedLib::openSharedLib(std::string filename) {
+-    return dlopen((filename + ".so").c_str(), RTLD_NOW | RTLD_NODELETE);
++    void* h = dlopen((filename + ".so").c_str(), RTLD_NOW | RTLD_NODELETE);
++#ifdef ARTLET_HOST_ART
++    if (!h && filename == "libandroid_runtime") {
++        h = dlopen("libandroid_runtime_artlet.so", RTLD_NOW | RTLD_NODELETE);
++    }
++#endif
++    return h;
+ }
+ 
+ void* SharedLib::getSymbol(void* library, const char* symbol) {
++#ifdef ARTLET_HOST_ART
++    if (!library) {
++        return dlsym(RTLD_DEFAULT, symbol);
++    }
++#endif
+     return dlsym(library, symbol);
+ }
+ 
+diff --git a/libs/hwui/renderthread/CanvasContext.cpp b/libs/hwui/renderthread/CanvasContext.cpp
+index d2ada9f82..fa3686303 100644
+--- a/libs/hwui/renderthread/CanvasContext.cpp
++++ b/libs/hwui/renderthread/CanvasContext.cpp
+@@ -737,7 +737,7 @@ void CanvasContext::draw(bool solelyTextureViewUpdates) {
+     if (skippedFrameReason) {
+         mCurrentFrameInfo->setSkippedFrameReason(*skippedFrameReason);
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(ARTLET_HOST_ART)
+         if (auto grContext = getGrContext()) {
+             // Submit to ensure that any texture uploads complete and Skia can
+             // free its staging buffers.
+diff --git a/libs/hwui/renderthread/DrawFrameTask.cpp b/libs/hwui/renderthread/DrawFrameTask.cpp
+index 826d00e1f..6692e72d1 100644
+--- a/libs/hwui/renderthread/DrawFrameTask.cpp
++++ b/libs/hwui/renderthread/DrawFrameTask.cpp
+@@ -140,7 +140,7 @@ void DrawFrameTask::run() {
+     if (CC_LIKELY(canDrawThisFrame)) {
+         context->draw(solelyTextureViewUpdates);
+     } else {
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(ARTLET_HOST_ART)
+         // Do a flush in case syncFrameState performed any texture uploads. Since we skipped
+         // the draw() call, those uploads (or deletes) will end up sitting in the queue.
+         // Do them now
+diff --git a/libs/hwui/platform/artlet/HostEglManager.cpp b/libs/hwui/platform/artlet/HostEglManager.cpp
+new file mode 100644
+index 000000000..91b5ce102
+--- /dev/null
++++ b/libs/hwui/platform/artlet/HostEglManager.cpp
+@@ -0,0 +1,375 @@
++#include "HostEglManager.h"
++
++#include <dlfcn.h>
++#include <link.h>
++#include <include/gpu/ganesh/GrContextOptions.h>
++#include <include/gpu/ganesh/gl/GrGLAssembleInterface.h>
++#include <include/gpu/ganesh/gl/GrGLDirectContext.h>
++#include <log/log.h>
++
++#include <algorithm>
++#include <cctype>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <unordered_set>
++
++namespace android::uirenderer::artlet {
++
++namespace {
++
++std::string toLower(const std::string& s) {
++    std::string out = s;
++    std::transform(out.begin(), out.end(), out.begin(),
++                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++    return out;
++}
++
++bool isSoftwareRenderer(const std::string& renderer) {
++    std::string low = toLower(renderer);
++    return low.find("llvmpipe") != std::string::npos ||
++           low.find("softpipe") != std::string::npos ||
++           low.find("swrast") != std::string::npos ||
++           low.find("swiftshader") != std::string::npos;
++}
++
++bool parseGlesVersion(const std::string& ver, int* outMajor, int* outMinor) {
++    int maj = 0;
++    int min = 0;
++    const char* p = std::strstr(ver.c_str(), "OpenGL ES ");
++    if (p) {
++        p += 10;
++        if (std::sscanf(p, "%d.%d", &maj, &min) == 2) {
++            *outMajor = maj;
++            *outMinor = min;
++            return true;
++        }
++    }
++    return false;
++}
++
++template <typename Fn>
++bool loadSym(void* lib, const char* name, Fn* out, std::string* error) {
++    void* sym = dlsym(lib, name);
++    if (!sym) {
++        if (error) *error = std::string("Missing EGL symbol: ") + name;
++        return false;
++    }
++    *out = reinterpret_cast<Fn>(sym);
++    return true;
++}
++
++std::unordered_set<std::string> snapshotLoadedSharedObjects() {
++    std::unordered_set<std::string> paths;
++    dl_iterate_phdr(
++            [](struct dl_phdr_info* info, size_t /*size*/, void* data) -> int {
++                if (info && info->dlpi_name && info->dlpi_name[0] != 0) {
++                    static_cast<std::unordered_set<std::string>*>(data)->emplace(info->dlpi_name);
++                }
++                return 0;
++            },
++            &paths);
++    return paths;
++}
++
++// Pin newly loaded EGL/DRI/D3D12 driver DSOs with RTLD_NODELETE so eglTerminate() cannot
++// unmap driver code whose pthread_key TLS destructors still execute when worker threads exit.
++void pinNewlyLoadedDriverObjects(const std::unordered_set<std::string>& before) {
++    const auto after = snapshotLoadedSharedObjects();
++    for (const auto& path : after) {
++        if (before.find(path) != before.end()) {
++            continue;
++        }
++        if (void* h = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD | RTLD_NODELETE)) {
++            dlclose(h);
++        }
++    }
++}
++
++std::mutex& eglDriverInitMutex() {
++    static std::mutex mu;
++    return mu;
++}
++
++}  // namespace
++
++HostEglManager::~HostEglManager() {
++    destroy();
++}
++
++bool HostEglManager::loadDriverLibraries(std::string* error) {
++    if (mEglLib && mGlesLib) {
++        return true;
++    }
++    // Cache process-lifetime RTLD_NODELETE handles so repeated probes/managers do not
++    // accumulate unbalanced dlopen() reference counts and Mesa/D3D12 TLS stays mapped.
++    struct CachedDriverHandles {
++        std::mutex mu;
++        void* egl = nullptr;
++        void* gles = nullptr;
++    };
++    static CachedDriverHandles sDrivers;
++    {
++        std::lock_guard<std::mutex> lock(sDrivers.mu);
++        const int flags = RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE;
++        if (!sDrivers.egl) {
++            sDrivers.egl = dlopen("libEGL.so.1", flags);
++            if (!sDrivers.egl) {
++                sDrivers.egl = dlopen("libEGL.so", flags);
++            }
++            if (!sDrivers.egl) {
++                const char* reason = dlerror();
++                if (error) {
++                    *error = std::string("Failed to dlopen libEGL.so.1: ") +
++                             (reason ? reason : "unknown");
++                }
++                return false;
++            }
++        }
++        if (!sDrivers.gles) {
++            sDrivers.gles = dlopen("libGLESv2.so.2", flags);
++            if (!sDrivers.gles) {
++                sDrivers.gles = dlopen("libGLESv2.so", flags);
++            }
++            if (!sDrivers.gles) {
++                const char* reason = dlerror();
++                if (error) {
++                    *error = std::string("Failed to dlopen libGLESv2.so.2: ") +
++                             (reason ? reason : "unknown");
++                }
++                return false;
++            }
++        }
++        mEglLib = sDrivers.egl;
++        mGlesLib = sDrivers.gles;
++    }
++    return loadSym(mEglLib, "eglGetProcAddress", &mEglGetProcAddress, error) &&
++           loadSym(mEglLib, "eglQueryString", &mEglQueryString, error) &&
++           loadSym(mEglLib, "eglGetDisplay", &mEglGetDisplay, error) &&
++           loadSym(mEglLib, "eglInitialize", &mEglInitialize, error) &&
++           loadSym(mEglLib, "eglTerminate", &mEglTerminate, error) &&
++           loadSym(mEglLib, "eglBindAPI", &mEglBindAPI, error) &&
++           loadSym(mEglLib, "eglChooseConfig", &mEglChooseConfig, error) &&
++           loadSym(mEglLib, "eglCreatePbufferSurface", &mEglCreatePbufferSurface, error) &&
++           loadSym(mEglLib, "eglDestroySurface", &mEglDestroySurface, error) &&
++           loadSym(mEglLib, "eglCreateContext", &mEglCreateContext, error) &&
++           loadSym(mEglLib, "eglDestroyContext", &mEglDestroyContext, error) &&
++           loadSym(mEglLib, "eglMakeCurrent", &mEglMakeCurrent, error) &&
++           loadSym(mEglLib, "eglGetCurrentContext", &mEglGetCurrentContext, error) &&
++           loadSym(mEglLib, "eglReleaseThread", &mEglReleaseThread, error) &&
++           loadSym(mEglLib, "eglGetError", &mEglGetError, error);
++}
++
++bool HostEglManager::initialize(std::string* error) {
++    if (isInitialized()) {
++        return true;
++    }
++    if (!loadDriverLibraries(error)) {
++        return false;
++    }
++
++    const char* clientExts = mEglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
++    bool triedSurfaceless = false;
++    if (clientExts && std::strstr(clientExts, "EGL_MESA_platform_surfaceless") != nullptr) {
++        auto getPlatformDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
++                mEglGetProcAddress("eglGetPlatformDisplayEXT"));
++        if (getPlatformDisplay) {
++            triedSurfaceless = true;
++            mDisplay = getPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
++        }
++    }
++    if (mDisplay == EGL_NO_DISPLAY) {
++        triedSurfaceless = false;
++        mDisplay = mEglGetDisplay(EGL_DEFAULT_DISPLAY);
++    }
++    if (mDisplay == EGL_NO_DISPLAY) {
++        if (error) *error = "Failed to acquire EGLDisplay";
++        return false;
++    }
++
++    EGLint eglMajor = 0;
++    EGLint eglMinor = 0;
++    {
++        std::lock_guard<std::mutex> lock(eglDriverInitMutex());
++        const auto loadedBefore = snapshotLoadedSharedObjects();
++        if (!mEglInitialize(mDisplay, &eglMajor, &eglMinor)) {
++            if (error) *error = "eglInitialize failed";
++            mDisplay = EGL_NO_DISPLAY;
++            return false;
++        }
++        pinNewlyLoadedDriverObjects(loadedBefore);
++    }
++
++    if (!mEglBindAPI(EGL_OPENGL_ES_API)) {
++        if (error) *error = "eglBindAPI(EGL_OPENGL_ES_API) failed";
++        destroy();
++        return false;
++    }
++
++    const EGLint configAttribs[] = {
++            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
++            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
++            EGL_RED_SIZE, 8,
++            EGL_GREEN_SIZE, 8,
++            EGL_BLUE_SIZE, 8,
++            EGL_ALPHA_SIZE, 8,
++            EGL_NONE,
++    };
++    EGLint numConfigs = 0;
++    if (!mEglChooseConfig(mDisplay, configAttribs, &mConfig, 1, &numConfigs) || numConfigs == 0) {
++        if (error) *error = "eglChooseConfig found no OpenGL ES 3.0 PBuffer config";
++        destroy();
++        return false;
++    }
++
++    const EGLint pbufferAttribs[] = {
++            EGL_WIDTH, 16,
++            EGL_HEIGHT, 16,
++            EGL_NONE,
++    };
++    mPbuffer = mEglCreatePbufferSurface(mDisplay, mConfig, pbufferAttribs);
++    if (mPbuffer == EGL_NO_SURFACE) {
++        if (error) *error = "eglCreatePbufferSurface(16x16) failed";
++        destroy();
++        return false;
++    }
++
++    const EGLint ctxAttribs[] = {
++            EGL_CONTEXT_CLIENT_VERSION, 3,
++            EGL_NONE,
++    };
++    mContext = mEglCreateContext(mDisplay, mConfig, EGL_NO_CONTEXT, ctxAttribs);
++    if (mContext == EGL_NO_CONTEXT) {
++        if (error) *error = "eglCreateContext(GLES 3) failed";
++        destroy();
++        return false;
++    }
++
++    if (!makeCurrent(error)) {
++        destroy();
++        return false;
++    }
++
++    auto glGetStringFn = reinterpret_cast<const GLubyte* (*)(GLenum)>(resolveProc(this, "glGetString"));
++    auto glGetIntegervFn = reinterpret_cast<void (*)(GLenum, GLint*)>(resolveProc(this, "glGetIntegerv"));
++    if (!glGetStringFn || !glGetIntegervFn) {
++        if (error) *error = "Failed to resolve glGetString/glGetIntegerv";
++        destroy();
++        return false;
++    }
++
++    const char* eglVendor = mEglQueryString(mDisplay, EGL_VENDOR);
++    const char* eglVer = mEglQueryString(mDisplay, EGL_VERSION);
++    const char* glVendor = reinterpret_cast<const char*>(glGetStringFn(GL_VENDOR));
++    const char* glRenderer = reinterpret_cast<const char*>(glGetStringFn(GL_RENDERER));
++    const char* glVer = reinterpret_cast<const char*>(glGetStringFn(GL_VERSION));
++
++    mInfo.eglPlatform = triedSurfaceless ? "surfaceless_mesa" : "default";
++    mInfo.eglVendor = eglVendor ? eglVendor : "";
++    mInfo.eglVersion = eglVer ? eglVer : "";
++    mInfo.glVendor = glVendor ? glVendor : "";
++    mInfo.glRenderer = glRenderer ? glRenderer : "";
++    mInfo.glVersion = glVer ? glVer : "";
++    mInfo.accelerated = !isSoftwareRenderer(mInfo.glRenderer);
++
++    GLint maxTex = 4096;
++    glGetIntegervFn(GL_MAX_TEXTURE_SIZE, &maxTex);
++    mInfo.maxTextureSize = std::max(2048, static_cast<int>(maxTex));
++
++    if (!parseGlesVersion(mInfo.glVersion, &mInfo.glesMajor, &mInfo.glesMinor) || mInfo.glesMajor < 3) {
++        if (error) *error = "OpenGL ES 3.0+ required, got: " + mInfo.glVersion;
++        destroy();
++        return false;
++    }
++
++    return true;
++}
++
++bool HostEglManager::makeCurrent(std::string* error) {
++    if (!isInitialized()) {
++        if (error) *error = "HostEglManager not initialized";
++        return false;
++    }
++    if (isCurrent()) {
++        return true;
++    }
++    if (!mEglMakeCurrent(mDisplay, mPbuffer, mPbuffer, mContext)) {
++        if (error) {
++            char buf[64];
++            std::snprintf(buf, sizeof(buf), "eglMakeCurrent failed (0x%x)", mEglGetError());
++            *error = buf;
++        }
++        return false;
++    }
++    return true;
++}
++
++void HostEglManager::makeNothingCurrent() {
++    if (mDisplay != EGL_NO_DISPLAY && mEglMakeCurrent) {
++        mEglMakeCurrent(mDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++    }
++}
++
++bool HostEglManager::isCurrent() const {
++    return mContext != EGL_NO_CONTEXT && mEglGetCurrentContext && mEglGetCurrentContext() == mContext;
++}
++
++GrGLFuncPtr HostEglManager::resolveProc(void* ctx, const char* name) {
++    auto* self = static_cast<HostEglManager*>(ctx);
++    if (!self || !name) return nullptr;
++    if (self->mGlesLib) {
++        if (void* sym = dlsym(self->mGlesLib, name)) {
++            return reinterpret_cast<GrGLFuncPtr>(sym);
++        }
++    }
++    if (self->mEglGetProcAddress) {
++        return reinterpret_cast<GrGLFuncPtr>(self->mEglGetProcAddress(name));
++    }
++    return nullptr;
++}
++
++sk_sp<GrDirectContext> HostEglManager::createGrContext(std::string* error) {
++    if (!makeCurrent(error)) {
++        return nullptr;
++    }
++    sk_sp<const GrGLInterface> iface = GrGLMakeAssembledGLESInterface(this, &HostEglManager::resolveProc);
++    if (!iface || !iface->validate()) {
++        if (error) *error = "GrGLMakeAssembledGLESInterface failed validation on " + mInfo.glVersion;
++        return nullptr;
++    }
++    GrContextOptions options;
++    options.fPreferExternalImagesOverES3 = true;
++    options.fDisableDistanceFieldPaths = false;
++    sk_sp<GrDirectContext> ctx = GrDirectContexts::MakeGL(std::move(iface), options);
++    if (!ctx) {
++        if (error) *error = "GrDirectContexts::MakeGL returned nullptr";
++        return nullptr;
++    }
++    return ctx;
++}
++
++void HostEglManager::destroy() {
++    if (mDisplay != EGL_NO_DISPLAY) {
++        if (mEglMakeCurrent) {
++            mEglMakeCurrent(mDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++        }
++        if (mContext != EGL_NO_CONTEXT && mEglDestroyContext) {
++            mEglDestroyContext(mDisplay, mContext);
++        }
++        if (mPbuffer != EGL_NO_SURFACE && mEglDestroySurface) {
++            mEglDestroySurface(mDisplay, mPbuffer);
++        }
++        if (mEglReleaseThread) {
++            mEglReleaseThread();
++        }
++        // Intentionally do NOT call mEglTerminate(mDisplay): Mesa's surfaceless EGLDisplay
++        // is process-shared across HWUI RenderThread, Java EGL10/EGL14, and Guest NDK libEGL.
++        // Terminating it from one subsystem tears down contexts/surfaces in the others.
++    }
++    mContext = EGL_NO_CONTEXT;
++    mPbuffer = EGL_NO_SURFACE;
++    mDisplay = EGL_NO_DISPLAY;
++    mConfig = nullptr;
++}
++
++}  // namespace android::uirenderer::artlet
+diff --git a/libs/hwui/platform/artlet/HostEglManager.h b/libs/hwui/platform/artlet/HostEglManager.h
+new file mode 100644
+index 000000000..a19314eef
+--- /dev/null
++++ b/libs/hwui/platform/artlet/HostEglManager.h
+@@ -0,0 +1,95 @@
++#pragma once
++
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES3/gl3.h>
++#include <include/gpu/ganesh/GrDirectContext.h>
++#include <include/gpu/ganesh/gl/GrGLInterface.h>
++
++#include <cstdint>
++#include <string>
++
++namespace android::uirenderer::artlet {
++
++struct HostGlInfo {
++    bool accelerated = false;
++    int glesMajor = 0;
++    int glesMinor = 0;
++    int maxTextureSize = 4096;
++    std::string eglPlatform;
++    std::string eglVendor;
++    std::string eglVersion;
++    std::string glVendor;
++    std::string glRenderer;
++    std::string glVersion;
++};
++
++// Dynamically loads Mesa/host libEGL.so.1 and libGLESv2.so.2 (zero link-time DT_NEEDED),
++// creates an offscreen surfaceless EGL 1.5 + OpenGL ES 3.0+ context, and builds a Skia
++// Ganesh GrDirectContext using GrGLMakeAssembledGLESInterface.
++class HostEglManager {
++public:
++    HostEglManager() = default;
++    ~HostEglManager();
++
++    HostEglManager(const HostEglManager&) = delete;
++    HostEglManager& operator=(const HostEglManager&) = delete;
++
++    bool initialize(std::string* error = nullptr);
++    bool makeCurrent(std::string* error = nullptr);
++    void makeNothingCurrent();
++    sk_sp<GrDirectContext> createGrContext(std::string* error = nullptr);
++    void destroy();
++
++    bool isInitialized() const { return mContext != EGL_NO_CONTEXT; }
++    bool isCurrent() const;
++    const HostGlInfo& info() const { return mInfo; }
++
++private:
++    static GrGLFuncPtr resolveProc(void* ctx, const char* name);
++    bool loadDriverLibraries(std::string* error);
++
++    void* mEglLib = nullptr;
++    void* mGlesLib = nullptr;
++
++    // Dynamically resolved EGL entry points.
++    using FnEglGetProcAddress = __eglMustCastToProperFunctionPointerType (*)(const char*);
++    using FnEglQueryString = const char* (*)(EGLDisplay, EGLint);
++    using FnEglGetDisplay = EGLDisplay (*)(EGLNativeDisplayType);
++    using FnEglInitialize = EGLBoolean (*)(EGLDisplay, EGLint*, EGLint*);
++    using FnEglTerminate = EGLBoolean (*)(EGLDisplay);
++    using FnEglBindAPI = EGLBoolean (*)(EGLenum);
++    using FnEglChooseConfig = EGLBoolean (*)(EGLDisplay, const EGLint*, EGLConfig*, EGLint, EGLint*);
++    using FnEglCreatePbufferSurface = EGLSurface (*)(EGLDisplay, EGLConfig, const EGLint*);
++    using FnEglDestroySurface = EGLBoolean (*)(EGLDisplay, EGLSurface);
++    using FnEglCreateContext = EGLContext (*)(EGLDisplay, EGLConfig, EGLContext, const EGLint*);
++    using FnEglDestroyContext = EGLBoolean (*)(EGLDisplay, EGLContext);
++    using FnEglMakeCurrent = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
++    using FnEglGetCurrentContext = EGLContext (*)(void);
++    using FnEglReleaseThread = EGLBoolean (*)(void);
++    using FnEglGetError = EGLint (*)(void);
++
++    FnEglGetProcAddress mEglGetProcAddress = nullptr;
++    FnEglQueryString mEglQueryString = nullptr;
++    FnEglGetDisplay mEglGetDisplay = nullptr;
++    FnEglInitialize mEglInitialize = nullptr;
++    FnEglTerminate mEglTerminate = nullptr;
++    FnEglBindAPI mEglBindAPI = nullptr;
++    FnEglChooseConfig mEglChooseConfig = nullptr;
++    FnEglCreatePbufferSurface mEglCreatePbufferSurface = nullptr;
++    FnEglDestroySurface mEglDestroySurface = nullptr;
++    FnEglCreateContext mEglCreateContext = nullptr;
++    FnEglDestroyContext mEglDestroyContext = nullptr;
++    FnEglMakeCurrent mEglMakeCurrent = nullptr;
++    FnEglGetCurrentContext mEglGetCurrentContext = nullptr;
++    FnEglReleaseThread mEglReleaseThread = nullptr;
++    FnEglGetError mEglGetError = nullptr;
++
++    EGLDisplay mDisplay = EGL_NO_DISPLAY;
++    EGLConfig mConfig = nullptr;
++    EGLSurface mPbuffer = EGL_NO_SURFACE;
++    EGLContext mContext = EGL_NO_CONTEXT;
++    HostGlInfo mInfo;
++};
++
++}  // namespace android::uirenderer::artlet
+diff --git a/libs/hwui/platform/artlet/HostGraphicsBridge.cpp b/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
+new file mode 100644
+index 000000000..a8f68345e
+--- /dev/null
++++ b/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
+@@ -0,0 +1,1390 @@
++#include "HostGraphicsBridge.h"
++
++#include <SkBitmap.h>
++#include <SkCanvas.h>
++#include <SkColor.h>
++#include <SkColorSpace.h>
++#include <SkData.h>
++#include <SkDrawable.h>
++#include <SkImage.h>
++#include <SkImageInfo.h>
++#include <SkMatrix.h>
++#include <SkPaint.h>
++#include <SkRRect.h>
++#include <SkSamplingOptions.h>
++#include <SkString.h>
++#include <SkSurface.h>
++#include <gui/Surface.h>
++#include <hwui/Bitmap.h>
++#include <hwui/Paint.h>
++#include <include/effects/SkImageFilters.h>
++#include <include/effects/SkRuntimeEffect.h>
++#include <include/gpu/ganesh/GrDirectContext.h>
++#include <include/gpu/ganesh/SkSurfaceGanesh.h>
++#include <jni.h>
++#include <log/log.h>
++#include <system/window.h>
++#include <ui/GraphicBuffer.h>
++#include <ui/PixelFormat.h>
++#include <unistd.h>
++#include <utils/RefBase.h>
++#include <utils/Timers.h>
++
++#include <algorithm>
++#include <atomic>
++#include <condition_variable>
++#include <cstdio>
++#include <cstring>
++#include <deque>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "HostEglManager.h"
++#include "HostRuntimeState.h"
++#include "Properties.h"
++#include "jni/Bitmap.h"
++#include "utils/SharedLib.h"
++
++namespace android::uirenderer::artlet {
++
++namespace {
++
++std::mutex gPreparedMu;
++std::unique_ptr<HostEglManager> gPreparedEgl;
++std::mutex gStatsMu;
++std::atomic<bool> gRendererConfigured{false};
++ArtletHwuiStats gStats{};
++std::deque<double> gReadbackSamples;
++constexpr size_t kMaxReadbackSamples = 128;
++
++void copyStr(char* dst, size_t cap, const std::string& src) {
++    if (!dst || cap == 0) return;
++    size_t n = std::min(cap - 1, src.size());
++    std::memcpy(dst, src.data(), n);
++    dst[n] = '\0';
++}
++
++bool isSupportedHostPixelFormat(int32_t fmt) {
++    return fmt == PIXEL_FORMAT_RGBA_8888 || fmt == PIXEL_FORMAT_RGBX_8888 ||
++           fmt == PIXEL_FORMAT_RGB_565;
++}
++
++void convertRgb565ToRgba8888(const uint16_t* src,
++                             int32_t width,
++                             int32_t height,
++                             int32_t stridePixels,
++                             std::vector<uint8_t>* outRgba) {
++    outRgba->resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
++    uint8_t* dst = outRgba->data();
++    for (int32_t y = 0; y < height; ++y) {
++        const uint16_t* row = src + static_cast<size_t>(y) * static_cast<size_t>(stridePixels);
++        uint8_t* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(width) * 4u;
++        for (int32_t x = 0; x < width; ++x) {
++            const uint16_t px = row[x];
++            const uint8_t r5 = static_cast<uint8_t>((px >> 11) & 0x1Fu);
++            const uint8_t g6 = static_cast<uint8_t>((px >> 5) & 0x3Fu);
++            const uint8_t b5 = static_cast<uint8_t>(px & 0x1Fu);
++            outRow[x * 4 + 0] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
++            outRow[x * 4 + 1] = static_cast<uint8_t>((g6 << 2) | (g6 >> 4));
++            outRow[x * 4 + 2] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
++            outRow[x * 4 + 3] = 255u;
++        }
++    }
++}
++
++void copyRgbaWithOpaqueAlpha(const uint8_t* src,
++                             int32_t width,
++                             int32_t height,
++                             int32_t strideBytes,
++                             std::vector<uint8_t>* outRgba) {
++    const size_t rowBytes = static_cast<size_t>(width) * 4u;
++    outRgba->resize(rowBytes * static_cast<size_t>(height));
++    for (int32_t y = 0; y < height; ++y) {
++        const uint8_t* srcRow = src + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
++        uint8_t* dstRow = outRgba->data() + static_cast<size_t>(y) * rowBytes;
++        std::memcpy(dstRow, srcRow, rowBytes);
++        for (int32_t x = 0; x < width; ++x) {
++            dstRow[x * 4 + 3] = 255u;
++        }
++    }
++}
++
++void convertRgba8888ToRgb565(const uint8_t* src,
++                             int32_t width,
++                             int32_t height,
++                             uint16_t* dst,
++                             int32_t dstStridePixels) {
++    for (int32_t y = 0; y < height; ++y) {
++        const uint8_t* sRow = src + static_cast<size_t>(y) * static_cast<size_t>(width) * 4u;
++        uint16_t* dRow = dst + static_cast<size_t>(y) * static_cast<size_t>(dstStridePixels);
++        for (int32_t x = 0; x < width; ++x) {
++            const uint16_t r = static_cast<uint16_t>(sRow[x * 4 + 0] >> 3);
++            const uint16_t g = static_cast<uint16_t>(sRow[x * 4 + 1] >> 2);
++            const uint16_t b = static_cast<uint16_t>(sRow[x * 4 + 2] >> 3);
++            dRow[x] = static_cast<uint16_t>((r << 11) | (g << 5) | b);
++        }
++    }
++}
++
++class ArtletHostSurface final : public android::Surface {
++public:
++    ArtletHostSurface(int32_t width,
++                      int32_t height,
++                      ArtletFrameCallback callback,
++                      void* userdata)
++            : android::Surface(nullptr, /*controlledByApp=*/true),
++              mWidth(std::max(1, width)),
++              mHeight(std::max(1, height)),
++              mDefaultWidth(std::max(1, width)),
++              mDefaultHeight(std::max(1, height)),
++              mCallback(callback),
++              mUserdata(userdata) {}
++
++    void resize(int32_t width, int32_t height) {
++        std::lock_guard<std::mutex> lock(mMu);
++        mWidth = std::max(1, width);
++        mHeight = std::max(1, height);
++        mDefaultWidth = mWidth;
++        mDefaultHeight = mHeight;
++    }
++
++    void getSize(int32_t* outWidth, int32_t* outHeight) const {
++        std::lock_guard<std::mutex> lock(mMu);
++        if (outWidth) *outWidth = mWidth;
++        if (outHeight) *outHeight = mHeight;
++    }
++
++    bool isValidHostSurface() const {
++        std::lock_guard<std::mutex> lock(mMu);
++        return !mAbandoned;
++    }
++
++    void destroy() override {
++        std::unique_lock<std::mutex> lock(mMu);
++        mAbandoned = true;
++        if (mLockedSlot >= 0 && mLockedSlot < 3 && mSlots[mLockedSlot].state == SlotState::Dequeued) {
++            mSlots[mLockedSlot].state = SlotState::Free;
++        }
++        mLockedSlot = -1;
++        mCv.wait(lock, [this]() { return mCallbacksInFlight == 0; });
++    }
++
++    void detachAndAbandon() {
++        std::unique_lock<std::mutex> lock(mMu);
++        mAbandoned = true;
++        mCallback = nullptr;
++        mUserdata = nullptr;
++        if (mLockedSlot >= 0 && mLockedSlot < 3 && mSlots[mLockedSlot].state == SlotState::Dequeued) {
++            mSlots[mLockedSlot].state = SlotState::Free;
++        }
++        mLockedSlot = -1;
++        mCv.wait(lock, [this]() { return mCallbacksInFlight == 0; });
++    }
++
++    int32_t publishRgba(const uint8_t* rgbaPixels,
++                        int32_t width,
++                        int32_t height,
++                        int32_t strideBytes) {
++        if (!rgbaPixels || width <= 0 || height <= 0 || strideBytes < width * 4) {
++            return 0;
++        }
++        ArtletFrameCallback cb = nullptr;
++        void* ud = nullptr;
++        uint64_t frameNum = 0;
++        {
++            std::lock_guard<std::mutex> lock(mMu);
++            if (mAbandoned) {
++                return 0;
++            }
++            // Cache latest published frame so partial-dirty Surface.lock() calls preserve pixels.
++            const size_t rowBytes = static_cast<size_t>(width) * 4u;
++            mLastPublishedW = width;
++            mLastPublishedH = height;
++            mLastPublishedRgba.resize(rowBytes * static_cast<size_t>(height));
++            for (int32_t y = 0; y < height; ++y) {
++                std::memcpy(mLastPublishedRgba.data() + static_cast<size_t>(y) * rowBytes,
++                            rgbaPixels + static_cast<size_t>(y) * static_cast<size_t>(strideBytes),
++                            rowBytes);
++            }
++            frameNum = ++mFrameNumber;
++            if (mCallback) {
++                cb = mCallback;
++                ud = mUserdata;
++                ++mCallbacksInFlight;
++            }
++        }
++        if (cb) {
++            cb(rgbaPixels, width, height, strideBytes, frameNum, ud);
++            std::lock_guard<std::mutex> lock(mMu);
++            --mCallbacksInFlight;
++            if (mCallbacksInFlight == 0) {
++                mCv.notify_all();
++            }
++        }
++        return 1;
++    }
++
++    int lock(ANativeWindow_Buffer* outBuffer, ARect* inOutDirtyBounds) override {
++        if (!outBuffer) return -EINVAL;
++        std::lock_guard<std::mutex> lock(mMu);
++        if (mAbandoned) return -ENODEV;
++        if (mLockedSlot >= 0) return -EINVAL;
++
++        int chosenIdx = -1;
++        for (int i = 0; i < 3; ++i) {
++            if (mSlots[i].state == SlotState::Free) {
++                chosenIdx = i;
++                break;
++            }
++        }
++        if (chosenIdx < 0) return -EAGAIN;
++
++        Slot& chosen = mSlots[chosenIdx];
++        if (!chosen.buffer || static_cast<int32_t>(chosen.buffer->getWidth()) != mWidth ||
++            static_cast<int32_t>(chosen.buffer->getHeight()) != mHeight) {
++            chosen.buffer = sp<GraphicBuffer>::make(static_cast<uint32_t>(mWidth),
++                                                    static_cast<uint32_t>(mHeight));
++        }
++        chosen.buffer->stride = static_cast<int>(mWidth);
++        chosen.buffer->format = mFormat;
++        chosen.state = SlotState::Dequeued;
++        mLockedSlot = chosenIdx;
++        mLockedFormat = mFormat;
++
++        // Clamp/normalize inOutDirtyBounds and preserve previous pixels for partial-dirty updates.
++        bool isFullBounds = true;
++        if (inOutDirtyBounds) {
++            int32_t l = std::max<int32_t>(0, std::min<int32_t>(inOutDirtyBounds->left, mWidth));
++            int32_t t = std::max<int32_t>(0, std::min<int32_t>(inOutDirtyBounds->top, mHeight));
++            int32_t r = std::max<int32_t>(0, std::min<int32_t>(inOutDirtyBounds->right, mWidth));
++            int32_t b = std::max<int32_t>(0, std::min<int32_t>(inOutDirtyBounds->bottom, mHeight));
++            if (l >= r || t >= b) {
++                inOutDirtyBounds->left = 0;
++                inOutDirtyBounds->top = 0;
++                inOutDirtyBounds->right = mWidth;
++                inOutDirtyBounds->bottom = mHeight;
++            } else {
++                inOutDirtyBounds->left = l;
++                inOutDirtyBounds->top = t;
++                inOutDirtyBounds->right = r;
++                inOutDirtyBounds->bottom = b;
++                isFullBounds = (l == 0 && t == 0 && r == mWidth && b == mHeight);
++            }
++        }
++
++        void* bits = chosen.buffer->reserved[0];
++        if (!isFullBounds && mLastPublishedW == mWidth && mLastPublishedH == mHeight &&
++            mLastPublishedRgba.size() == static_cast<size_t>(mWidth) * static_cast<size_t>(mHeight) * 4u) {
++            if (mFormat == PIXEL_FORMAT_RGB_565) {
++                convertRgba8888ToRgb565(mLastPublishedRgba.data(), mWidth, mHeight,
++                                        static_cast<uint16_t*>(bits), mWidth);
++            } else {
++                std::memcpy(bits, mLastPublishedRgba.data(), mLastPublishedRgba.size());
++            }
++        } else {
++            const size_t bpp = (mFormat == PIXEL_FORMAT_RGB_565) ? 2u : 4u;
++            std::memset(bits, 0, static_cast<size_t>(mWidth) * static_cast<size_t>(mHeight) * bpp);
++        }
++
++        outBuffer->width = mWidth;
++        outBuffer->height = mHeight;
++        outBuffer->stride = mWidth;
++        outBuffer->format = mFormat;
++        outBuffer->bits = bits;
++        return OK;
++    }
++
++    int unlockAndPost() override {
++        ANativeWindowBuffer* buf = nullptr;
++        {
++            std::lock_guard<std::mutex> lock(mMu);
++            if (mLockedSlot < 0 || mLockedSlot >= 3) {
++                return -EINVAL;
++            }
++            buf = mSlots[mLockedSlot].buffer.get();
++            mLockedSlot = -1;
++        }
++        return queueBuffer(buf, -1);
++    }
++
++    int query(int what, int* value) const override {
++        if (!value) return -EINVAL;
++        std::lock_guard<std::mutex> lock(mMu);
++        switch (what) {
++            case NATIVE_WINDOW_WIDTH:
++            case NATIVE_WINDOW_DEFAULT_WIDTH:
++                *value = mWidth;
++                return OK;
++            case NATIVE_WINDOW_HEIGHT:
++            case NATIVE_WINDOW_DEFAULT_HEIGHT:
++                *value = mHeight;
++                return OK;
++            case NATIVE_WINDOW_FORMAT:
++                *value = mFormat;
++                return OK;
++            case NATIVE_WINDOW_IS_VALID:
++                *value = mAbandoned ? 0 : 1;
++                return OK;
++            case NATIVE_WINDOW_MIN_UNDEQUEUED_BUFFERS:
++                *value = 1;
++                return OK;
++            case NATIVE_WINDOW_MAX_BUFFER_COUNT:
++                *value = 3;
++                return OK;
++            case NATIVE_WINDOW_CONCRETE_TYPE:
++                *value = NATIVE_WINDOW_SURFACE;
++                return OK;
++            case NATIVE_WINDOW_CONSUMER_RUNNING_BEHIND:
++            case NATIVE_WINDOW_TRANSFORM_HINT:
++            case NATIVE_WINDOW_BUFFER_AGE:
++                *value = 0;
++                return OK;
++            default:
++                *value = 0;
++                return OK;
++        }
++    }
++
++    int dequeueBuffer(ANativeWindowBuffer** buffer, int* fenceFd) override {
++        if (!buffer) return -EINVAL;
++        std::lock_guard<std::mutex> lock(mMu);
++        if (mAbandoned) return -ENODEV;
++
++        Slot* chosen = nullptr;
++        for (auto& slot : mSlots) {
++            if (slot.state == SlotState::Free) {
++                chosen = &slot;
++                break;
++            }
++        }
++        if (!chosen) {
++            // Backpressure: never clobber a slot that is currently dequeued or publishing.
++            return -EAGAIN;
++        }
++        if (!chosen->buffer || static_cast<int32_t>(chosen->buffer->getWidth()) != mWidth ||
++            static_cast<int32_t>(chosen->buffer->getHeight()) != mHeight) {
++            chosen->buffer = sp<GraphicBuffer>::make(static_cast<uint32_t>(mWidth),
++                                                     static_cast<uint32_t>(mHeight));
++        }
++        chosen->buffer->stride = static_cast<int>(mWidth);
++        chosen->buffer->format = mFormat;
++        chosen->state = SlotState::Dequeued;
++        *buffer = chosen->buffer.get();
++        if (fenceFd) {
++            *fenceFd = -1;
++        }
++        return OK;
++    }
++
++    int queueBuffer(ANativeWindowBuffer* buffer, int fenceFd) override {
++        if (fenceFd >= 0) {
++            ::close(fenceFd);
++        }
++        if (!buffer) return -EINVAL;
++
++        ArtletFrameCallback cb = nullptr;
++        void* ud = nullptr;
++        const uint8_t* pixels = nullptr;
++        int32_t w = 0;
++        int32_t h = 0;
++        int32_t strideBytes = 0;
++        uint64_t frameNum = 0;
++        Slot* matched = nullptr;
++        sp<GraphicBuffer> keepAlive;
++        std::vector<uint8_t> convertedRgba;
++
++        {
++            std::lock_guard<std::mutex> lock(mMu);
++            for (auto& slot : mSlots) {
++                if (slot.buffer.get() == buffer && slot.state == SlotState::Dequeued) {
++                    matched = &slot;
++                    keepAlive = slot.buffer;
++                    break;
++                }
++            }
++            if (!matched) {
++                return -EINVAL;
++            }
++            if (mAbandoned) {
++                matched->state = SlotState::Free;
++                return -ENODEV;
++            }
++            if (buffer->reserved[0]) {
++                w = static_cast<int32_t>(buffer->width);
++                h = static_cast<int32_t>(buffer->height);
++                const int32_t stridePx = buffer->stride > 0 ? buffer->stride : buffer->width;
++                const int32_t fmt = buffer->format != 0 ? buffer->format : mFormat;
++                if (fmt == PIXEL_FORMAT_RGB_565) {
++                    convertRgb565ToRgba8888(static_cast<const uint16_t*>(buffer->reserved[0]),
++                                            w, h, stridePx, &convertedRgba);
++                    pixels = convertedRgba.data();
++                    strideBytes = w * 4;
++                } else if (fmt == PIXEL_FORMAT_RGBX_8888) {
++                    copyRgbaWithOpaqueAlpha(static_cast<const uint8_t*>(buffer->reserved[0]),
++                                            w, h, stridePx * 4, &convertedRgba);
++                    pixels = convertedRgba.data();
++                    strideBytes = w * 4;
++                } else {
++                    pixels = static_cast<const uint8_t*>(buffer->reserved[0]);
++                    strideBytes = stridePx * 4;
++                }
++
++                // Update last-published snapshot for partial-dirty Surface.lock() support.
++                const size_t rowBytes = static_cast<size_t>(w) * 4u;
++                mLastPublishedW = w;
++                mLastPublishedH = h;
++                mLastPublishedRgba.resize(rowBytes * static_cast<size_t>(h));
++                for (int32_t y = 0; y < h; ++y) {
++                    std::memcpy(mLastPublishedRgba.data() + static_cast<size_t>(y) * rowBytes,
++                                pixels + static_cast<size_t>(y) * static_cast<size_t>(strideBytes),
++                                rowBytes);
++                }
++
++                frameNum = ++mFrameNumber;
++                if (mCallback) {
++                    matched->state = SlotState::Publishing;
++                    cb = mCallback;
++                    ud = mUserdata;
++                    ++mCallbacksInFlight;
++                } else {
++                    matched->state = SlotState::Free;
++                }
++            } else {
++                matched->state = SlotState::Free;
++            }
++        }
++
++        if (cb) {
++            cb(pixels, w, h, strideBytes, frameNum, ud);
++            std::lock_guard<std::mutex> lock(mMu);
++            matched->state = SlotState::Free;
++            --mCallbacksInFlight;
++            if (mCallbacksInFlight == 0) {
++                mCv.notify_all();
++            }
++        }
++        return OK;
++    }
++
++    int cancelBuffer(ANativeWindowBuffer* buffer, int fenceFd) override {
++        if (fenceFd >= 0) {
++            ::close(fenceFd);
++        }
++        if (!buffer) return -EINVAL;
++        std::lock_guard<std::mutex> lock(mMu);
++        for (int i = 0; i < 3; ++i) {
++            if (mSlots[i].buffer.get() == buffer && mSlots[i].state == SlotState::Dequeued) {
++                mSlots[i].state = SlotState::Free;
++                if (mLockedSlot == i) {
++                    mLockedSlot = -1;
++                }
++                return OK;
++            }
++        }
++        return -EINVAL;
++    }
++
++    int perform(int operation, va_list args) override {
++        switch (operation) {
++            case NATIVE_WINDOW_SET_BUFFERS_DIMENSIONS: {
++                int w = va_arg(args, int);
++                int h = va_arg(args, int);
++                std::lock_guard<std::mutex> lock(mMu);
++                if (mAbandoned) return -ENODEV;
++                if (w > 0 && h > 0) {
++                    mWidth = w;
++                    mHeight = h;
++                }
++                return OK;
++            }
++            case NATIVE_WINDOW_SET_BUFFERS_FORMAT: {
++                int fmt = va_arg(args, int);
++                std::lock_guard<std::mutex> lock(mMu);
++                if (mAbandoned) return -ENODEV;
++                if (fmt == 0) {
++                    mFormat = PIXEL_FORMAT_RGBA_8888;
++                    return OK;
++                }
++                if (isSupportedHostPixelFormat(fmt)) {
++                    mFormat = fmt;
++                    return OK;
++                }
++                // Accept unrecognized formats gracefully as RGBA_8888 for broad app compat.
++                mFormat = PIXEL_FORMAT_RGBA_8888;
++                return OK;
++            }
++            case NATIVE_WINDOW_SET_BUFFERS_GEOMETRY: {
++                int w = va_arg(args, int);
++                int h = va_arg(args, int);
++                int fmt = va_arg(args, int);
++                if (w < 0 || h < 0 || ((w == 0) != (h == 0))) {
++                    return -EINVAL;
++                }
++                std::lock_guard<std::mutex> lock(mMu);
++                if (mAbandoned) return -ENODEV;
++                if (w == 0 && h == 0) {
++                    mWidth = mDefaultWidth;
++                    mHeight = mDefaultHeight;
++                } else {
++                    mWidth = w;
++                    mHeight = h;
++                }
++                if (fmt == 0) {
++                    mFormat = PIXEL_FORMAT_RGBA_8888;
++                } else if (isSupportedHostPixelFormat(fmt)) {
++                    mFormat = fmt;
++                } else {
++                    mFormat = PIXEL_FORMAT_RGBA_8888;
++                }
++                return OK;
++            }
++            case NATIVE_WINDOW_API_CONNECT: {
++                std::lock_guard<std::mutex> lock(mMu);
++                return mAbandoned ? -ENODEV : OK;
++            }
++            case NATIVE_WINDOW_API_DISCONNECT:
++            case NATIVE_WINDOW_SET_USAGE:
++            case NATIVE_WINDOW_SET_USAGE64:
++            case NATIVE_WINDOW_SET_BUFFER_COUNT:
++            case NATIVE_WINDOW_SET_SCALING_MODE:
++            case NATIVE_WINDOW_SET_BUFFERS_TIMESTAMP:
++            case NATIVE_WINDOW_SET_BUFFERS_TRANSFORM:
++            case NATIVE_WINDOW_SET_BUFFERS_DATASPACE:
++            case NATIVE_WINDOW_SET_FRAME_RATE:
++            case NATIVE_WINDOW_SET_PRODUCER_THROTTLING_ENABLED:
++            case NATIVE_WINDOW_SET_SHARED_BUFFER_MODE:
++            case NATIVE_WINDOW_SET_AUTO_REFRESH:
++                return OK;
++            default:
++                return OK;
++        }
++    }
++
++private:
++    enum class SlotState { Free, Dequeued, Publishing };
++    struct Slot {
++        sp<GraphicBuffer> buffer;
++        SlotState state = SlotState::Free;
++    };
++
++    mutable std::mutex mMu;
++    std::condition_variable mCv;
++    Slot mSlots[3];
++    int32_t mWidth = 1;
++    int32_t mHeight = 1;
++    int32_t mDefaultWidth = 1;
++    int32_t mDefaultHeight = 1;
++    int32_t mFormat = PIXEL_FORMAT_RGBA_8888;
++    int32_t mLockedSlot = -1;
++    int32_t mLockedFormat = PIXEL_FORMAT_RGBA_8888;
++    int32_t mLastPublishedW = 0;
++    int32_t mLastPublishedH = 0;
++    std::vector<uint8_t> mLastPublishedRgba;
++    uint64_t mFrameNumber = 0;
++    bool mAbandoned = false;
++    int mCallbacksInFlight = 0;
++    ArtletFrameCallback mCallback = nullptr;
++    void* mUserdata = nullptr;
++};
++
++std::mutex gSurfaceMu;
++std::atomic<uint64_t> gNextSurfaceId{1};
++std::unordered_map<uint64_t, sp<ArtletHostSurface>> gSurfaces;
++std::unordered_map<const ANativeWindow*, uint64_t> gWindowToSurfaceId;
++
++using FnCreateSurfaceFromNativeWindow = jobject (*)(JNIEnv*, ANativeWindow*);
++using FnRetainSurfaceNativeObject = jlong (*)(ANativeWindow*, jlong);
++
++FnCreateSurfaceFromNativeWindow resolveSurfaceCreator() {
++    static FnCreateSurfaceFromNativeWindow sFn = []() -> FnCreateSurfaceFromNativeWindow {
++        void* handle = SharedLib::openSharedLib("libandroid_runtime");
++        void* sym = SharedLib::getSymbol(handle, "artlet_Surface_createFromNativeWindow");
++        return reinterpret_cast<FnCreateSurfaceFromNativeWindow>(sym);
++    }();
++    return sFn;
++}
++
++FnRetainSurfaceNativeObject resolveSurfaceRetainer() {
++    static FnRetainSurfaceNativeObject sFn = []() -> FnRetainSurfaceNativeObject {
++        void* handle = SharedLib::openSharedLib("libandroid_runtime");
++        void* sym = SharedLib::getSymbol(handle, "artlet_Surface_retainNativeObject");
++        return reinterpret_cast<FnRetainSurfaceNativeObject>(sym);
++    }();
++    return sFn;
++}
++
++// ---- Host TextureLayer (unmodified android.view.TextureView) ----
++
++std::mutex gTexSnapMu;
++ArtletTextureSnapshotFn gTexSnapFn = nullptr;
++void* gTexSnapUserdata = nullptr;
++
++class ArtletHostTextureLayer final : public android::VirtualLightRefBase {
++public:
++    static constexpr uint32_t kMagic = 0x4154584Cu;  // 'ATXL'
++
++    ArtletHostTextureLayer() = default;
++    ~ArtletHostTextureLayer() override = default;
++
++    bool prepare(int32_t width, int32_t height, bool isOpaque) {
++        std::lock_guard<std::mutex> lock(mMu);
++        const int32_t w = std::max(0, width);
++        const int32_t h = std::max(0, height);
++        bool changed = (mWidth != w || mHeight != h || mOpaque != isOpaque);
++        mWidth = w;
++        mHeight = h;
++        mOpaque = isOpaque;
++        return changed;
++    }
++
++    void setPaint(const SkPaint* paint) {
++        std::lock_guard<std::mutex> lock(mMu);
++        if (paint) {
++            mHasPaint = true;
++            mPaint = *paint;
++        } else {
++            mHasPaint = false;
++            mPaint.reset();
++        }
++    }
++
++    void setTransform(const SkMatrix* matrix) {
++        std::lock_guard<std::mutex> lock(mMu);
++        if (matrix) {
++            mTransform = *matrix;
++        } else {
++            mTransform.reset();
++        }
++    }
++
++    void setSurfaceTextureId(uint64_t id) {
++        std::lock_guard<std::mutex> lock(mMu);
++        mSurfaceTextureId = id;
++    }
++
++    void markUpdated() {
++        std::lock_guard<std::mutex> lock(mMu);
++        ++mUpdateSeq;
++    }
++
++    void detach() {
++        std::lock_guard<std::mutex> lock(mMu);
++        mSurfaceTextureId = 0;
++    }
++
++    struct SnapshotProps {
++        int32_t width = 0;
++        int32_t height = 0;
++        bool opaque = false;
++        bool hasPaint = false;
++        SkPaint paint;
++        SkMatrix transform;
++        uint64_t surfaceTextureId = 0;
++    };
++
++    SnapshotProps snapshotProps() const {
++        std::lock_guard<std::mutex> lock(mMu);
++        SnapshotProps out;
++        out.width = mWidth;
++        out.height = mHeight;
++        out.opaque = mOpaque;
++        out.hasPaint = mHasPaint;
++        out.paint = mPaint;
++        out.transform = mTransform;
++        out.surfaceTextureId = mSurfaceTextureId;
++        return out;
++    }
++
++    uint32_t magic() const { return mMagic; }
++
++private:
++    uint32_t mMagic = kMagic;
++    mutable std::mutex mMu;
++    int32_t mWidth = 0;
++    int32_t mHeight = 0;
++    bool mOpaque = false;
++    bool mHasPaint = false;
++    SkPaint mPaint;
++    SkMatrix mTransform;
++    uint64_t mSurfaceTextureId = 0;
++    uint64_t mUpdateSeq = 0;
++};
++
++class ArtletHostTextureLayerDrawable final : public SkDrawable {
++public:
++    explicit ArtletHostTextureLayerDrawable(sp<ArtletHostTextureLayer> layer)
++            : mLayer(std::move(layer)) {}
++
++protected:
++    SkRect onGetBounds() override {
++        if (!mLayer) return SkRect::MakeEmpty();
++        auto p = mLayer->snapshotProps();
++        return SkRect::MakeWH(static_cast<SkScalar>(std::max(0, p.width)),
++                              static_cast<SkScalar>(std::max(0, p.height)));
++    }
++
++    void onDraw(SkCanvas* canvas) override {
++        if (!canvas || !mLayer) return;
++        const auto props = mLayer->snapshotProps();
++        if (props.surfaceTextureId == 0 || props.width <= 0 || props.height <= 0) {
++            return;
++        }
++        ArtletTextureSnapshotFn fn = nullptr;
++        void* ud = nullptr;
++        {
++            std::lock_guard<std::mutex> lock(gTexSnapMu);
++            fn = gTexSnapFn;
++            ud = gTexSnapUserdata;
++        }
++        if (!fn) return;
++
++        ArtletTextureLayerFrame frame{};
++        if (!fn(props.surfaceTextureId, &frame, ud)) {
++            return;
++        }
++        sk_sp<SkImage> img;
++        if (frame.rgba_pixels && frame.width > 0 && frame.height > 0 &&
++            frame.stride_bytes >= frame.width * 4) {
++            const size_t rowBytes = static_cast<size_t>(frame.width) * 4u;
++            const size_t totalBytes = rowBytes * static_cast<size_t>(frame.height);
++            sk_sp<SkData> data = SkData::MakeUninitialized(totalBytes);
++            uint8_t* dst = static_cast<uint8_t*>(data->writable_data());
++            for (int32_t y = 0; y < frame.height; ++y) {
++                std::memcpy(dst + static_cast<size_t>(y) * rowBytes,
++                            frame.rgba_pixels + static_cast<size_t>(y) * static_cast<size_t>(frame.stride_bytes),
++                            rowBytes);
++                if (props.opaque) {
++                    uint8_t* row = dst + static_cast<size_t>(y) * rowBytes;
++                    for (int32_t x = 0; x < frame.width; ++x) {
++                        row[x * 4 + 3] = 255u;
++                    }
++                }
++            }
++            SkImageInfo info = SkImageInfo::Make(
++                    frame.width, frame.height, kRGBA_8888_SkColorType,
++                    props.opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType,
++                    SkColorSpace::MakeSRGB());
++            img = SkImages::RasterFromData(info, std::move(data), rowBytes);
++        }
++        if (frame.release_fn) {
++            frame.release_fn(frame.release_ctx);
++        }
++        if (!img) return;
++
++        SkAutoCanvasRestore acr(canvas, true);
++        if (!props.transform.isIdentity()) {
++            canvas->concat(props.transform);
++        }
++        const SkRect dstRect = SkRect::MakeWH(static_cast<SkScalar>(props.width),
++                                              static_cast<SkScalar>(props.height));
++        const SkSamplingOptions sampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
++        canvas->drawImageRect(img.get(), dstRect, sampling,
++                              props.hasPaint ? &props.paint : nullptr);
++    }
++
++private:
++    sp<ArtletHostTextureLayer> mLayer;
++};
++
++}  // namespace
++
++sk_sp<SkDrawable> createHostTextureLayerDrawable(DeferredLayerUpdater* layerUpdater) {
++    if (!layerUpdater) return nullptr;
++    auto* hostLayer = reinterpret_cast<ArtletHostTextureLayer*>(layerUpdater);
++    if (hostLayer->magic() != ArtletHostTextureLayer::kMagic) {
++        return nullptr;
++    }
++    return sk_make_sp<ArtletHostTextureLayerDrawable>(
++            sp<ArtletHostTextureLayer>::fromExisting(hostLayer));
++}
++
++void recordGlInitialized(const HostGlInfo& info) {
++    std::lock_guard<std::mutex> lock(gStatsMu);
++    gStats.gl_initialized = 1;
++    gStats.accelerated = info.accelerated ? 1 : 0;
++    gStats.max_texture_size = info.maxTextureSize;
++    copyStr(gStats.egl_vendor, sizeof(gStats.egl_vendor), info.eglVendor);
++    copyStr(gStats.gl_vendor, sizeof(gStats.gl_vendor), info.glVendor);
++    copyStr(gStats.gl_renderer, sizeof(gStats.gl_renderer), info.glRenderer);
++    copyStr(gStats.gl_version, sizeof(gStats.gl_version), info.glVersion);
++}
++
++void recordGlDestroyed() {
++    std::lock_guard<std::mutex> lock(gStatsMu);
++    gStats.gl_initialized = 0;
++}
++
++void recordFrameSubmitted() {
++    std::lock_guard<std::mutex> lock(gStatsMu);
++    gStats.submitted_frames++;
++}
++
++void recordFrameCompleted(double readbackMs) {
++    std::lock_guard<std::mutex> lock(gStatsMu);
++    gStats.completed_frames++;
++    gStats.readback_ms_last = readbackMs;
++    gReadbackSamples.push_back(readbackMs);
++    if (gReadbackSamples.size() > kMaxReadbackSamples) {
++        gReadbackSamples.pop_front();
++    }
++    std::vector<double> sorted(gReadbackSamples.begin(), gReadbackSamples.end());
++    std::sort(sorted.begin(), sorted.end());
++    gStats.readback_ms_p50 = sorted[sorted.size() / 2];
++}
++
++void recordFrameDropped() {
++    std::lock_guard<std::mutex> lock(gStatsMu);
++    gStats.dropped_frames++;
++}
++
++void recordGpuLayerCreated() {
++    std::lock_guard<std::mutex> lock(gStatsMu);
++    gStats.gpu_layers_created++;
++}
++
++void recordContextLoss() {
++    std::lock_guard<std::mutex> lock(gStatsMu);
++    gStats.context_losses++;
++}
++
++std::unique_ptr<HostEglManager> takePreparedEgl() {
++    std::lock_guard<std::mutex> lock(gPreparedMu);
++    return std::move(gPreparedEgl);
++}
++
++void copyHwuiStats(ArtletHwuiStats* out) {
++    if (!out) return;
++    std::lock_guard<std::mutex> lock(gStatsMu);
++    *out = gStats;
++}
++
++}  // namespace android::uirenderer::artlet
++
++extern "C" {
++
++__attribute__((visibility("default")))
++uint32_t artlet_hwui_get_bridge_version(void) {
++    return ARTLET_HWUI_BRIDGE_VERSION;
++}
++
++static int32_t probeGl(ArtletGlProbeResult* out, bool prepare) {
++    if (!out) return 0;
++    std::memset(out, 0, sizeof(*out));
++
++    auto manager = std::make_unique<android::uirenderer::artlet::HostEglManager>();
++    auto& egl = *manager;
++    std::string err;
++    if (!egl.initialize(&err)) {
++        android::uirenderer::artlet::copyStr(out->error, sizeof(out->error), err);
++        return 0;
++    }
++
++    sk_sp<GrDirectContext> ctx = egl.createGrContext(&err);
++    if (!ctx) {
++        android::uirenderer::artlet::copyStr(out->error, sizeof(out->error), err);
++        egl.destroy();
++        return 0;
++    }
++
++    SkImageInfo info = SkImageInfo::Make(32, 32, kRGBA_8888_SkColorType, kPremul_SkAlphaType,
++                                         SkColorSpace::MakeSRGB());
++    sk_sp<SkSurface> surf = SkSurfaces::RenderTarget(ctx.get(), skgpu::Budgeted::kYes, info, 0,
++                                                     kTopLeft_GrSurfaceOrigin, nullptr);
++    bool smokeOk = false;
++    if (surf) {
++        surf->getCanvas()->clear(SkColorSetARGB(255, 0x33, 0x99, 0xCC));
++        skgpu::ganesh::FlushAndSubmit(surf);
++        uint8_t px[4] = {0, 0, 0, 0};
++        SkImageInfo onePx = SkImageInfo::Make(1, 1, kRGBA_8888_SkColorType, kPremul_SkAlphaType,
++                                              SkColorSpace::MakeSRGB());
++        if (surf->readPixels(onePx, px, 4, 8, 8)) {
++            smokeOk = (px[0] >= 0x2F && px[0] <= 0x37) &&
++                      (px[1] >= 0x95 && px[1] <= 0x9D) &&
++                      (px[2] >= 0xC8 && px[2] <= 0xD0) &&
++                      (px[3] == 255);
++        }
++        surf.reset();
++    }
++    ctx->releaseResourcesAndAbandonContext();
++    ctx.reset();
++
++    const auto& glInfo = egl.info();
++    out->accelerated = glInfo.accelerated ? 1 : 0;
++    out->gles_major = glInfo.glesMajor;
++    out->gles_minor = glInfo.glesMinor;
++    out->max_texture_size = glInfo.maxTextureSize;
++    android::uirenderer::artlet::copyStr(out->egl_platform, sizeof(out->egl_platform), glInfo.eglPlatform);
++    android::uirenderer::artlet::copyStr(out->egl_vendor, sizeof(out->egl_vendor), glInfo.eglVendor);
++    android::uirenderer::artlet::copyStr(out->egl_version, sizeof(out->egl_version), glInfo.eglVersion);
++    android::uirenderer::artlet::copyStr(out->gl_vendor, sizeof(out->gl_vendor), glInfo.glVendor);
++    android::uirenderer::artlet::copyStr(out->gl_renderer, sizeof(out->gl_renderer), glInfo.glRenderer);
++    android::uirenderer::artlet::copyStr(out->gl_version, sizeof(out->gl_version), glInfo.glVersion);
++    // Only transfer the EGL context after the probe has released its Skia
++    // resources. RenderThread must create its own thread-affine GrDirectContext.
++    if (prepare && smokeOk) {
++        egl.makeNothingCurrent();
++        if (!egl.isCurrent()) {
++            using namespace android::uirenderer::artlet;
++            std::lock_guard<std::mutex> lock(gPreparedMu);
++            gPreparedEgl = std::move(manager);
++        }
++    }
++
++    if (!smokeOk) {
++        android::uirenderer::artlet::copyStr(out->error, sizeof(out->error),
++                                             "Ganesh RenderTarget smoke readback failed");
++        return 0;
++    }
++    out->ok = 1;
++    return 1;
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_probe_gl(ArtletGlProbeResult* out) {
++    return probeGl(out, false);
++}
++
++#if defined(__linux__)
++__attribute__((visibility("default")))
++int32_t artlet_hwui_prepare_gl(ArtletGlProbeResult* out) {
++    return probeGl(out, true);
++}
++#endif
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_configure_renderer(int32_t mode) {
++    if (mode != ARTLET_RENDERER_GL) android::uirenderer::artlet::takePreparedEgl().reset();
++    using android::uirenderer::Properties;
++    using android::uirenderer::RenderPipelineType;
++    RenderPipelineType target =
++            (mode == ARTLET_RENDERER_GL) ? RenderPipelineType::SkiaGL : RenderPipelineType::SkiaCpu;
++    Properties::overrideRenderPipelineType(target);
++    android::uirenderer::artlet::gRendererConfigured.store(true, std::memory_order_release);
++    {
++        std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gStatsMu);
++        android::uirenderer::artlet::gStats.pipeline_mode =
++                (target == RenderPipelineType::SkiaGL) ? ARTLET_RENDERER_GL : ARTLET_RENDERER_CPU;
++    }
++    return 1;
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_is_renderer_configured(void) {
++    return android::uirenderer::artlet::gRendererConfigured.load(std::memory_order_acquire) ? 1 : 0;
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_create_host_surface(JNIEnv* env,
++                                        int32_t width,
++                                        int32_t height,
++                                        ArtletFrameCallback callback,
++                                        void* userdata,
++                                        void** out_java_surface,
++                                        uint64_t* out_surface_id) {
++    if (!out_surface_id || width <= 0 || height <= 0) {
++        return 0;
++    }
++    auto surf = android::sp<android::uirenderer::artlet::ArtletHostSurface>::make(
++            width, height, callback, userdata);
++    jobject jsurf = nullptr;
++    if (out_java_surface) {
++        if (!env) return 0;
++        auto createFn = android::uirenderer::artlet::resolveSurfaceCreator();
++        if (!createFn) {
++            ALOGE("[Artlet][HWUI] Failed to resolve artlet_Surface_createFromNativeWindow");
++            return 0;
++        }
++        jsurf = createFn(env, static_cast<ANativeWindow*>(surf.get()));
++        if (!jsurf) {
++            return 0;
++        }
++    }
++    const uint64_t id = android::uirenderer::artlet::gNextSurfaceId.fetch_add(1);
++    {
++        std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gSurfaceMu);
++        android::uirenderer::artlet::gSurfaces.emplace(id, surf);
++        android::uirenderer::artlet::gWindowToSurfaceId.emplace(
++                static_cast<const ANativeWindow*>(surf.get()), id);
++    }
++    if (out_java_surface) {
++        *out_java_surface = jsurf;
++    }
++    *out_surface_id = id;
++    return 1;
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_resize_host_surface(uint64_t surface_id, int32_t width, int32_t height) {
++    android::sp<android::uirenderer::artlet::ArtletHostSurface> surf;
++    {
++        std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gSurfaceMu);
++        auto it = android::uirenderer::artlet::gSurfaces.find(surface_id);
++        if (it == android::uirenderer::artlet::gSurfaces.end()) return 0;
++        surf = it->second;
++    }
++    surf->resize(width, height);
++    return 1;
++}
++
++__attribute__((visibility("default")))
++void artlet_hwui_destroy_host_surface(uint64_t surface_id) {
++    android::sp<android::uirenderer::artlet::ArtletHostSurface> surf;
++    {
++        std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gSurfaceMu);
++        auto it = android::uirenderer::artlet::gSurfaces.find(surface_id);
++        if (it == android::uirenderer::artlet::gSurfaces.end()) return;
++        surf = std::move(it->second);
++        android::uirenderer::artlet::gWindowToSurfaceId.erase(
++                static_cast<const ANativeWindow*>(surf.get()));
++        android::uirenderer::artlet::gSurfaces.erase(it);
++    }
++    if (surf) {
++        surf->detachAndAbandon();
++    }
++}
++
++__attribute__((visibility("default")))
++void* artlet_hwui_get_host_surface_window(uint64_t surface_id) {
++    std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gSurfaceMu);
++    auto it = android::uirenderer::artlet::gSurfaces.find(surface_id);
++    if (it == android::uirenderer::artlet::gSurfaces.end() || !it->second) return nullptr;
++    return static_cast<ANativeWindow*>(it->second.get());
++}
++
++__attribute__((visibility("default")))
++uint64_t artlet_hwui_find_surface_id_by_window(const void* native_window) {
++    if (!native_window) return 0;
++    std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gSurfaceMu);
++    auto it = android::uirenderer::artlet::gWindowToSurfaceId.find(
++            static_cast<const ANativeWindow*>(native_window));
++    if (it == android::uirenderer::artlet::gWindowToSurfaceId.end()) return 0;
++    return it->second;
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_publish_host_surface_rgba(uint64_t surface_id,
++                                              const uint8_t* rgba_pixels,
++                                              int32_t width,
++                                              int32_t height,
++                                              int32_t stride_bytes) {
++    android::sp<android::uirenderer::artlet::ArtletHostSurface> surf;
++    {
++        std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gSurfaceMu);
++        auto it = android::uirenderer::artlet::gSurfaces.find(surface_id);
++        if (it == android::uirenderer::artlet::gSurfaces.end()) return 0;
++        surf = it->second;
++    }
++    return surf ? surf->publishRgba(rgba_pixels, width, height, stride_bytes) : 0;
++}
++
++__attribute__((visibility("default")))
++void* artlet_hwui_create_java_surface_from_id(JNIEnv* env, uint64_t surface_id) {
++    if (!env || surface_id == 0) return nullptr;
++    android::sp<android::uirenderer::artlet::ArtletHostSurface> surf;
++    {
++        std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gSurfaceMu);
++        auto it = android::uirenderer::artlet::gSurfaces.find(surface_id);
++        if (it == android::uirenderer::artlet::gSurfaces.end()) return nullptr;
++        surf = it->second;
++    }
++    auto createFn = android::uirenderer::artlet::resolveSurfaceCreator();
++    if (!createFn || !surf) return nullptr;
++    return createFn(env, static_cast<ANativeWindow*>(surf.get()));
++}
++
++__attribute__((visibility("default")))
++int64_t artlet_hwui_get_native_surface_ptr_for_id(uint64_t surface_id,
++                                                  int64_t existing_native_ptr) {
++    if (surface_id == 0) return 0;
++    android::sp<android::uirenderer::artlet::ArtletHostSurface> surf;
++    {
++        std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gSurfaceMu);
++        auto it = android::uirenderer::artlet::gSurfaces.find(surface_id);
++        if (it == android::uirenderer::artlet::gSurfaces.end()) return 0;
++        surf = it->second;
++    }
++    auto retainFn = android::uirenderer::artlet::resolveSurfaceRetainer();
++    if (!retainFn || !surf) return 0;
++    return static_cast<int64_t>(
++            retainFn(static_cast<ANativeWindow*>(surf.get()), static_cast<jlong>(existing_native_ptr)));
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_get_host_surface_size(uint64_t surface_id,
++                                          int32_t* out_width,
++                                          int32_t* out_height) {
++    android::sp<android::uirenderer::artlet::ArtletHostSurface> surf;
++    {
++        std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gSurfaceMu);
++        auto it = android::uirenderer::artlet::gSurfaces.find(surface_id);
++        if (it == android::uirenderer::artlet::gSurfaces.end()) return 0;
++        surf = it->second;
++    }
++    if (!surf) return 0;
++    surf->getSize(out_width, out_height);
++    return 1;
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_is_host_surface_valid(uint64_t surface_id) {
++    android::sp<android::uirenderer::artlet::ArtletHostSurface> surf;
++    {
++        std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gSurfaceMu);
++        auto it = android::uirenderer::artlet::gSurfaces.find(surface_id);
++        if (it == android::uirenderer::artlet::gSurfaces.end()) return 0;
++        surf = it->second;
++    }
++    return (surf && surf->isValidHostSurface()) ? 1 : 0;
++}
++
++// ---- Host TextureLayer C exports ----
++
++__attribute__((visibility("default")))
++void artlet_hwui_set_texture_snapshot_callback(ArtletTextureSnapshotFn fn, void* userdata) {
++    std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gTexSnapMu);
++    android::uirenderer::artlet::gTexSnapFn = fn;
++    android::uirenderer::artlet::gTexSnapUserdata = userdata;
++}
++
++__attribute__((visibility("default")))
++int64_t artlet_hwui_create_texture_layer(void) {
++    // Return with refcount 0 matching RenderProxy::createTextureLayer(); Java VirtualRefBasePtr
++    // calls nIncStrong() in its constructor and nDecStrong() on close()/finalize().
++    auto* layer = new android::uirenderer::artlet::ArtletHostTextureLayer();
++    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(layer));
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_texture_layer_prepare(int64_t layer_ptr,
++                                          int32_t width,
++                                          int32_t height,
++                                          int32_t is_opaque) {
++    if (layer_ptr == 0) return 0;
++    auto* layer = reinterpret_cast<android::uirenderer::artlet::ArtletHostTextureLayer*>(
++            static_cast<uintptr_t>(layer_ptr));
++    if (layer->magic() != android::uirenderer::artlet::ArtletHostTextureLayer::kMagic) return 0;
++    return layer->prepare(width, height, is_opaque != 0) ? 1 : 0;
++}
++
++__attribute__((visibility("default")))
++void artlet_hwui_texture_layer_set_paint(int64_t layer_ptr, int64_t paint_ptr) {
++    if (layer_ptr == 0) return;
++    auto* layer = reinterpret_cast<android::uirenderer::artlet::ArtletHostTextureLayer*>(
++            static_cast<uintptr_t>(layer_ptr));
++    if (layer->magic() != android::uirenderer::artlet::ArtletHostTextureLayer::kMagic) return;
++    if (paint_ptr != 0) {
++        auto* paint = reinterpret_cast<android::Paint*>(static_cast<uintptr_t>(paint_ptr));
++        layer->setPaint(&paint->toSkPaint());
++    } else {
++        layer->setPaint(nullptr);
++    }
++}
++
++__attribute__((visibility("default")))
++void artlet_hwui_texture_layer_set_transform(int64_t layer_ptr, int64_t matrix_ptr) {
++    if (layer_ptr == 0) return;
++    auto* layer = reinterpret_cast<android::uirenderer::artlet::ArtletHostTextureLayer*>(
++            static_cast<uintptr_t>(layer_ptr));
++    if (layer->magic() != android::uirenderer::artlet::ArtletHostTextureLayer::kMagic) return;
++    if (matrix_ptr != 0) {
++        auto* m = reinterpret_cast<SkMatrix*>(static_cast<uintptr_t>(matrix_ptr));
++        layer->setTransform(m);
++    } else {
++        layer->setTransform(nullptr);
++    }
++}
++
++__attribute__((visibility("default")))
++void artlet_hwui_texture_layer_set_surface_texture_id(int64_t layer_ptr, uint64_t st_id) {
++    if (layer_ptr == 0) return;
++    auto* layer = reinterpret_cast<android::uirenderer::artlet::ArtletHostTextureLayer*>(
++            static_cast<uintptr_t>(layer_ptr));
++    if (layer->magic() != android::uirenderer::artlet::ArtletHostTextureLayer::kMagic) return;
++    layer->setSurfaceTextureId(st_id);
++}
++
++__attribute__((visibility("default")))
++void artlet_hwui_texture_layer_mark_updated(int64_t layer_ptr) {
++    if (layer_ptr == 0) return;
++    auto* layer = reinterpret_cast<android::uirenderer::artlet::ArtletHostTextureLayer*>(
++            static_cast<uintptr_t>(layer_ptr));
++    if (layer->magic() != android::uirenderer::artlet::ArtletHostTextureLayer::kMagic) return;
++    layer->markUpdated();
++}
++
++__attribute__((visibility("default")))
++void artlet_hwui_texture_layer_detach(int64_t layer_ptr) {
++    if (layer_ptr == 0) return;
++    auto* layer = reinterpret_cast<android::uirenderer::artlet::ArtletHostTextureLayer*>(
++            static_cast<uintptr_t>(layer_ptr));
++    if (layer->magic() != android::uirenderer::artlet::ArtletHostTextureLayer::kMagic) return;
++    layer->detach();
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_texture_layer_copy_into_bitmap(int64_t layer_ptr, int64_t bitmap_handle) {
++    if (layer_ptr == 0 || bitmap_handle == 0) return 0;
++    auto* layer = reinterpret_cast<android::uirenderer::artlet::ArtletHostTextureLayer*>(
++            static_cast<uintptr_t>(layer_ptr));
++    if (layer->magic() != android::uirenderer::artlet::ArtletHostTextureLayer::kMagic) return 0;
++    const auto props = layer->snapshotProps();
++    if (props.surfaceTextureId == 0) return 0;
++
++    ArtletTextureSnapshotFn fn = nullptr;
++    void* ud = nullptr;
++    {
++        std::lock_guard<std::mutex> lock(android::uirenderer::artlet::gTexSnapMu);
++        fn = android::uirenderer::artlet::gTexSnapFn;
++        ud = android::uirenderer::artlet::gTexSnapUserdata;
++    }
++    if (!fn) return 0;
++
++    ArtletTextureLayerFrame frame{};
++    if (!fn(props.surfaceTextureId, &frame, ud)) {
++        return 0;
++    }
++    bool ok = false;
++    if (frame.rgba_pixels && frame.width > 0 && frame.height > 0 &&
++        frame.stride_bytes >= frame.width * 4) {
++        SkBitmap dst;
++        android::bitmap::toBitmap(static_cast<jlong>(bitmap_handle)).getSkBitmap(&dst);
++        if (!dst.empty() && dst.getPixels()) {
++            SkImageInfo srcInfo = SkImageInfo::Make(
++                    frame.width, frame.height, kRGBA_8888_SkColorType,
++                    props.opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType,
++                    SkColorSpace::MakeSRGB());
++            sk_sp<SkData> data = SkData::MakeWithCopy(
++                    frame.rgba_pixels,
++                    static_cast<size_t>(frame.stride_bytes) * static_cast<size_t>(frame.height));
++            sk_sp<SkImage> img = SkImages::RasterFromData(srcInfo, std::move(data), frame.stride_bytes);
++            if (img) {
++                SkCanvas canvas(dst);
++                canvas.clear(SK_ColorTRANSPARENT);
++                if (!props.transform.isIdentity()) {
++                    canvas.concat(props.transform);
++                }
++                const SkSamplingOptions sampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
++                canvas.drawImageRect(
++                        img.get(),
++                        SkRect::MakeWH(static_cast<SkScalar>(dst.width()),
++                                       static_cast<SkScalar>(dst.height())),
++                        sampling, nullptr);
++                ok = true;
++            }
++        }
++    }
++    if (frame.release_fn) {
++        frame.release_fn(frame.release_ctx);
++    }
++    return ok ? 1 : 0;
++}
++
++__attribute__((visibility("default")))
++void artlet_hwui_shutdown_gl(void) {
++    android::uirenderer::artlet::takePreparedEgl().reset();
++    android::uirenderer::artlet::shutdownRenderThreadGl();
++}
++
++__attribute__((visibility("default")))
++void artlet_hwui_get_stats(ArtletHwuiStats* out) {
++    android::uirenderer::artlet::copyHwuiStats(out);
++}
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_run_ganesh_selftest(int32_t width,
++                                        int32_t height,
++                                        uint8_t* out_rgba,
++                                        size_t out_bytes,
++                                        char* err_buf,
++                                        size_t err_cap) {
++    const size_t need = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
++    if (width <= 0 || height <= 0 || !out_rgba || out_bytes < need) {
++        android::uirenderer::artlet::copyStr(err_buf, err_cap, "Invalid selftest buffer");
++        return 0;
++    }
++
++    android::uirenderer::artlet::HostEglManager egl;
++    std::string err;
++    if (!egl.initialize(&err)) {
++        android::uirenderer::artlet::copyStr(err_buf, err_cap, err);
++        return 0;
++    }
++    sk_sp<GrDirectContext> ctx = egl.createGrContext(&err);
++    if (!ctx) {
++        android::uirenderer::artlet::copyStr(err_buf, err_cap, err);
++        egl.destroy();
++        return 0;
++    }
++
++    SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType, kPremul_SkAlphaType,
++                                         SkColorSpace::MakeSRGB());
++    sk_sp<SkSurface> surf = SkSurfaces::RenderTarget(ctx.get(), skgpu::Budgeted::kYes, info, 0,
++                                                     kTopLeft_GrSurfaceOrigin, nullptr);
++    if (!surf) {
++        android::uirenderer::artlet::copyStr(err_buf, err_cap, "RenderTarget failed");
++        ctx->releaseResourcesAndAbandonContext();
++        ctx.reset();
++        egl.destroy();
++        return 0;
++    }
++
++    SkCanvas* c = surf->getCanvas();
++    c->clear(SK_ColorWHITE);
++
++    const float qx = width * 0.25f;
++    const float qy = height * 0.25f;
++    SkPaint p;
++    p.setAntiAlias(true);
++
++    p.setColor(SkColorSetARGB(255, 220, 30, 40));
++    c->drawRect(SkRect::MakeXYWH(0, 0, qx, qy), p);
++    p.setColor(SkColorSetARGB(255, 30, 210, 50));
++    c->drawRect(SkRect::MakeXYWH(width - qx, 0, qx, qy), p);
++    p.setColor(SkColorSetARGB(255, 35, 60, 230));
++    c->drawRect(SkRect::MakeXYWH(0, height - qy, qx, qy), p);
++    p.setColor(SkColorSetARGB(255, 235, 220, 30));
++    c->drawRect(SkRect::MakeXYWH(width - qx, height - qy, qx, qy), p);
++
++    SkPaint blurPaint;
++    blurPaint.setAntiAlias(true);
++    blurPaint.setColor(SkColorSetARGB(255, 20, 120, 220));
++    blurPaint.setImageFilter(SkImageFilters::Blur(6.0f, 6.0f, nullptr));
++    c->drawRRect(SkRRect::MakeRectXY(SkRect::MakeXYWH(width * 0.28f, height * 0.35f,
++                                                      width * 0.20f, height * 0.30f),
++                                     12.0f, 12.0f),
++                 blurPaint);
++
++    auto [effect, shaderErr] = SkRuntimeEffect::MakeForShader(SkString(
++            "uniform half4 uColor; half4 main(float2 coord) { return uColor; }"));
++    if (!effect) {
++        android::uirenderer::artlet::copyStr(err_buf, err_cap,
++                                             std::string("AGSL compile failed: ") + shaderErr.c_str());
++        surf.reset();
++        ctx->releaseResourcesAndAbandonContext();
++        ctx.reset();
++        egl.destroy();
++        return 0;
++    }
++    float uColor[4] = {200.0f / 255.0f, 50.0f / 255.0f, 210.0f / 255.0f, 1.0f};
++    sk_sp<SkData> uniforms = SkData::MakeWithCopy(uColor, sizeof(uColor));
++    SkPaint shaderPaint;
++    shaderPaint.setShader(effect->makeShader(std::move(uniforms), nullptr, 0));
++    c->drawRect(SkRect::MakeXYWH(width * 0.54f, height * 0.35f, width * 0.20f, height * 0.30f),
++                shaderPaint);
++
++    skgpu::ganesh::FlushAndSubmit(surf);
++    const bool ok = surf->readPixels(info, out_rgba, static_cast<size_t>(width) * 4u, 0, 0);
++    surf.reset();
++    ctx->releaseResourcesAndAbandonContext();
++    ctx.reset();
++    egl.destroy();
++    if (!ok) {
++        android::uirenderer::artlet::copyStr(err_buf, err_cap, "selftest readPixels failed");
++        return 0;
++    }
++    return 1;
++}
++
++}  // extern "C"
+diff --git a/libs/hwui/platform/artlet/HostGraphicsBridge.h b/libs/hwui/platform/artlet/HostGraphicsBridge.h
+new file mode 100644
+index 000000000..e3ab92f6d
+--- /dev/null
++++ b/libs/hwui/platform/artlet/HostGraphicsBridge.h
+@@ -0,0 +1,126 @@
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct _JNIEnv JNIEnv;
++typedef void* jobject_ptr;
++
++#define ARTLET_HWUI_BRIDGE_VERSION 2u
++#define ARTLET_RENDERER_CPU 0
++#define ARTLET_RENDERER_GL  1
++
++typedef void (*ArtletFrameCallback)(const uint8_t* rgba_pixels,
++                                    int32_t width,
++                                    int32_t height,
++                                    int32_t stride_bytes,
++                                    uint64_t frame_number,
++                                    void* userdata);
++
++typedef struct ArtletTextureLayerFrame {
++    const uint8_t* rgba_pixels;
++    int32_t width;
++    int32_t height;
++    int32_t stride_bytes;
++    float transform_4x4[16];
++    int32_t has_transform;
++    void (*release_fn)(void* ctx);
++    void* release_ctx;
++} ArtletTextureLayerFrame;
++
++typedef int32_t (*ArtletTextureSnapshotFn)(uint64_t surface_texture_id,
++                                           ArtletTextureLayerFrame* out_frame,
++                                           void* userdata);
++
++typedef struct ArtletGlProbeResult {
++    int32_t ok;
++    int32_t accelerated;
++    int32_t gles_major;
++    int32_t gles_minor;
++    int32_t max_texture_size;
++    char egl_platform[64];
++    char egl_vendor[128];
++    char egl_version[128];
++    char gl_vendor[128];
++    char gl_renderer[256];
++    char gl_version[256];
++    char error[256];
++} ArtletGlProbeResult;
++
++typedef struct ArtletHwuiStats {
++    int32_t pipeline_mode;  // 0=cpu, 1=gl
++    int32_t gl_initialized;
++    int32_t accelerated;
++    int32_t max_texture_size;
++    uint64_t submitted_frames;
++    uint64_t completed_frames;
++    uint64_t dropped_frames;
++    uint64_t gpu_layers_created;
++    uint64_t context_losses;
++    double readback_ms_last;
++    double readback_ms_p50;
++    char egl_vendor[128];
++    char gl_vendor[128];
++    char gl_renderer[256];
++    char gl_version[256];
++} ArtletHwuiStats;
++
++uint32_t artlet_hwui_get_bridge_version(void);
++int32_t artlet_hwui_probe_gl(ArtletGlProbeResult* out);
++int32_t artlet_hwui_configure_renderer(int32_t mode);
++int32_t artlet_hwui_is_renderer_configured(void);
++int32_t artlet_hwui_create_host_surface(JNIEnv* env,
++                                        int32_t width,
++                                        int32_t height,
++                                        ArtletFrameCallback callback,
++                                        void* userdata,
++                                        void** out_java_surface,
++                                        uint64_t* out_surface_id);
++int32_t artlet_hwui_resize_host_surface(uint64_t surface_id, int32_t width, int32_t height);
++void artlet_hwui_destroy_host_surface(uint64_t surface_id);
++void artlet_hwui_shutdown_gl(void);
++void artlet_hwui_get_stats(ArtletHwuiStats* out);
++int32_t artlet_hwui_run_ganesh_selftest(int32_t width,
++                                        int32_t height,
++                                        uint8_t* out_rgba,
++                                        size_t out_bytes,
++                                        char* err_buf,
++                                        size_t err_cap);
++
++// HostSurface <-> ANativeWindow / Java Surface / App EGL interop.
++void* artlet_hwui_get_host_surface_window(uint64_t surface_id);
++uint64_t artlet_hwui_find_surface_id_by_window(const void* native_window);
++int32_t artlet_hwui_publish_host_surface_rgba(uint64_t surface_id,
++                                              const uint8_t* rgba_pixels,
++                                              int32_t width,
++                                              int32_t height,
++                                              int32_t stride_bytes);
++void* artlet_hwui_create_java_surface_from_id(JNIEnv* env, uint64_t surface_id);
++int64_t artlet_hwui_get_native_surface_ptr_for_id(uint64_t surface_id,
++                                                  int64_t existing_native_ptr);
++int32_t artlet_hwui_get_host_surface_size(uint64_t surface_id,
++                                          int32_t* out_width,
++                                          int32_t* out_height);
++int32_t artlet_hwui_is_host_surface_valid(uint64_t surface_id);
++
++// Host TextureLayer support for unmodified android.view.TextureView.
++void artlet_hwui_set_texture_snapshot_callback(ArtletTextureSnapshotFn fn, void* userdata);
++int64_t artlet_hwui_create_texture_layer(void);
++int32_t artlet_hwui_texture_layer_prepare(int64_t layer_ptr,
++                                          int32_t width,
++                                          int32_t height,
++                                          int32_t is_opaque);
++void artlet_hwui_texture_layer_set_paint(int64_t layer_ptr, int64_t paint_ptr);
++void artlet_hwui_texture_layer_set_transform(int64_t layer_ptr, int64_t matrix_ptr);
++void artlet_hwui_texture_layer_set_surface_texture_id(int64_t layer_ptr, uint64_t st_id);
++void artlet_hwui_texture_layer_mark_updated(int64_t layer_ptr);
++void artlet_hwui_texture_layer_detach(int64_t layer_ptr);
++int32_t artlet_hwui_texture_layer_copy_into_bitmap(int64_t layer_ptr, int64_t bitmap_handle);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/libs/hwui/platform/artlet/HostRuntimeState.h b/libs/hwui/platform/artlet/HostRuntimeState.h
+new file mode 100644
+index 000000000..60d59619d
+--- /dev/null
++++ b/libs/hwui/platform/artlet/HostRuntimeState.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include <SkDrawable.h>
++#include <cstdint>
++#include <memory>
++#include <string>
++
++#include "HostEglManager.h"
++#include "HostGraphicsBridge.h"
++
++namespace android::uirenderer {
++class DeferredLayerUpdater;
++}
++
++namespace android::uirenderer::artlet {
++
++void recordGlInitialized(const HostGlInfo& info);
++void recordGlDestroyed();
++void recordFrameSubmitted();
++void recordFrameCompleted(double readbackMs);
++void recordFrameDropped();
++void recordGpuLayerCreated();
++void recordContextLoss();
++void copyHwuiStats(ArtletHwuiStats* out);
++
++std::unique_ptr<HostEglManager> takePreparedEgl();
++HostEglManager* getRenderThreadEglManager();
++void shutdownRenderThreadGl();
++
++sk_sp<SkDrawable> createHostTextureLayerDrawable(DeferredLayerUpdater* layerUpdater);
++
++}  // namespace android::uirenderer::artlet
+diff --git a/libs/hwui/platform/artlet/HostSkiaOpenGLPipeline.cpp b/libs/hwui/platform/artlet/HostSkiaOpenGLPipeline.cpp
+new file mode 100644
+index 000000000..60204bacd
+--- /dev/null
++++ b/libs/hwui/platform/artlet/HostSkiaOpenGLPipeline.cpp
+@@ -0,0 +1,316 @@
++#include "pipeline/skia/SkiaOpenGLPipeline.h"
++
++#include <SkColorSpace.h>
++#include <SkImageInfo.h>
++#include <SkSurfaceProps.h>
++#include <include/gpu/ganesh/GrDirectContext.h>
++#include <include/gpu/ganesh/SkSurfaceGanesh.h>
++#include <log/log.h>
++#include <system/window.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <sstream>
++
++#include "DamageAccumulator.h"
++#include "DeviceInfo.h"
++#include "HostRuntimeState.h"
++#include "Layer.h"
++#include "LayerUpdateQueue.h"
++#include "LightingInfo.h"
++#include "RenderNode.h"
++#include "renderthread/Frame.h"
++#include "renderthread/RenderThread.h"
++
++using namespace android::uirenderer::renderthread;
++
++namespace android::uirenderer::skiapipeline {
++
++namespace {
++constexpr GrSurfaceOrigin kHostSurfaceOrigin = kTopLeft_GrSurfaceOrigin;
++}  // namespace
++
++SkiaOpenGLPipeline::SkiaOpenGLPipeline(RenderThread& thread) : SkiaGpuPipeline(thread) {
++    setSurfaceColorProperties(mColorMode);
++}
++
++SkiaOpenGLPipeline::~SkiaOpenGLPipeline() {
++    onStop();
++}
++
++void SkiaOpenGLPipeline::setSurfaceColorProperties(ColorMode colorMode) {
++    SkiaPipeline::setSurfaceColorProperties(colorMode);
++    if (mSurfaceColorType == kBGRA_8888_SkColorType) {
++        mSurfaceColorType = kRGBA_8888_SkColorType;
++    }
++    if (!mSurfaceColorSpace) {
++        mSurfaceColorSpace = SkColorSpace::MakeSRGB();
++    }
++}
++
++bool SkiaOpenGLPipeline::ensureRenderTarget(int width, int height) {
++    if (width <= 0 || height <= 0) {
++        mRenderTarget.reset();
++        mTargetContextId.makeInvalid();
++        mTargetWidth = 0;
++        mTargetHeight = 0;
++        return false;
++    }
++    GrDirectContext* grContext = mRenderThread.getGrContext();
++    if (!grContext || grContext->abandoned()) {
++        mRenderTarget.reset();
++        mTargetContextId.makeInvalid();
++        mTargetWidth = 0;
++        mTargetHeight = 0;
++        return false;
++    }
++    const auto ctxId = grContext->directContextID();
++    if (mRenderTarget && mTargetContextId == ctxId &&
++        mTargetWidth == width && mTargetHeight == height) {
++        return true;
++    }
++    mRenderTarget.reset();
++    mTargetContextId.makeInvalid();
++    SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
++                                         kPremul_SkAlphaType, getSurfaceColorSpace());
++    SkSurfaceProps props(0, kUnknown_SkPixelGeometry);
++    mRenderTarget = SkSurfaces::RenderTarget(grContext, skgpu::Budgeted::kYes, info, 0,
++                                             kHostSurfaceOrigin, &props);
++    if (!mRenderTarget) {
++        ALOGE("[Artlet][HWUI] SkSurfaces::RenderTarget(%dx%d) failed", width, height);
++        mTargetWidth = 0;
++        mTargetHeight = 0;
++        return false;
++    }
++    mTargetContextId = ctxId;
++    mTargetWidth = width;
++    mTargetHeight = height;
++    return true;
++}
++
++bool SkiaOpenGLPipeline::createOrUpdateLayer(RenderNode* node,
++                                             const DamageAccumulator& damageAccumulator,
++                                             ErrorHandler* errorHandler) {
++    const int surfaceWidth =
++            std::max(1, static_cast<int>(ceilf(node->getWidth() / float(LAYER_SIZE))) * LAYER_SIZE);
++    const int surfaceHeight =
++            std::max(1, static_cast<int>(ceilf(node->getHeight() / float(LAYER_SIZE))) * LAYER_SIZE);
++
++    GrDirectContext* grContext = mRenderThread.getGrContext();
++    if (!grContext || grContext->abandoned()) {
++        return false;
++    }
++    SkSurface* layer = node->getLayerSurface();
++    if (!layer || layer->recordingContext() != grContext ||
++        layer->width() != surfaceWidth || layer->height() != surfaceHeight) {
++        SkImageInfo info = SkImageInfo::Make(surfaceWidth, surfaceHeight, kRGBA_8888_SkColorType,
++                                             kPremul_SkAlphaType, getSurfaceColorSpace());
++        SkSurfaceProps props(0, kUnknown_SkPixelGeometry);
++        node->setLayerSurface(SkSurfaces::RenderTarget(grContext, skgpu::Budgeted::kYes, info, 0,
++                                                       kHostSurfaceOrigin, &props));
++        if (node->getLayerSurface()) {
++            artlet::recordGpuLayerCreated();
++            Matrix4 windowTransform;
++            damageAccumulator.computeCurrentTransform(&windowTransform);
++            node->getSkiaLayer()->inverseTransformInWindow.loadInverse(windowTransform);
++        } else if (errorHandler) {
++            std::ostringstream err;
++            err << "Unable to create GPU layer for " << node->getName() << ", size "
++                << info.width() << "x" << info.height();
++            errorHandler->onError(err.str());
++        }
++        return true;
++    }
++    return false;
++}
++
++void SkiaOpenGLPipeline::renderLayersImpl(const LayerUpdateQueue& layers, bool /*opaque*/) {
++    GrDirectContext* grContext = mRenderThread.getGrContext();
++    for (size_t i = 0; i < layers.entries().size(); ++i) {
++        RenderNode* layerNode = layers.entries()[i].renderNode.get();
++        if (CC_UNLIKELY(layerNode->getLayerSurface() == nullptr)) {
++            continue;
++        }
++        if (!renderLayerImpl(layerNode, layers.entries()[i].damage)) {
++            return;
++        }
++    }
++    if (grContext) {
++        grContext->flushAndSubmit();
++    }
++}
++
++MakeCurrentResult SkiaOpenGLPipeline::makeCurrent() {
++    auto* egl = artlet::getRenderThreadEglManager();
++    const bool already = egl && egl->isCurrent() && mRenderThread.getGrContext() != nullptr;
++    mRenderThread.requireGlContext();
++    egl = artlet::getRenderThreadEglManager();
++    if (!egl || !egl->isInitialized() || !mRenderThread.getGrContext()) {
++        return MakeCurrentResult::Failed;
++    }
++    std::string err;
++    if (!egl->makeCurrent(&err)) {
++        ALOGE("[Artlet][HWUI] makeCurrent failed: %s", err.c_str());
++        artlet::recordContextLoss();
++        return MakeCurrentResult::Failed;
++    }
++    return already ? MakeCurrentResult::AlreadyCurrent : MakeCurrentResult::Succeeded;
++}
++
++Frame SkiaOpenGLPipeline::getFrame() {
++    int width = 0;
++    int height = 0;
++    if (mNativeWindow) {
++        mNativeWindow->query(mNativeWindow.get(), NATIVE_WINDOW_WIDTH, &width);
++        mNativeWindow->query(mNativeWindow.get(), NATIVE_WINDOW_HEIGHT, &height);
++    }
++    return Frame(width, height, 0);
++}
++
++IRenderPipeline::DrawResult SkiaOpenGLPipeline::draw(
++        const Frame& frame,
++        const SkRect& /*screenDirty*/,
++        const SkRect& dirty,
++        const LightGeometry& lightGeometry,
++        LayerUpdateQueue* layerUpdateQueue,
++        const Rect& contentDrawBounds,
++        bool opaque,
++        const LightInfo& lightInfo,
++        const std::vector<sp<RenderNode>>& renderNodes,
++        FrameInfoVisualizer* /*profiler*/,
++        const HardwareBufferRenderParams& /*bufferParams*/,
++        std::mutex& /*profilerLock*/) {
++    artlet::recordFrameSubmitted();
++    if (!ensureRenderTarget(frame.width(), frame.height())) {
++        artlet::recordFrameDropped();
++        return {false, IRenderPipeline::DrawResult::kUnknownTime, android::base::unique_fd{}};
++    }
++
++    LightingInfo::updateLighting(lightGeometry, lightInfo);
++    renderFrame(*layerUpdateQueue, dirty, renderNodes, opaque, contentDrawBounds, mRenderTarget,
++                SkMatrix::I());
++
++    skgpu::ganesh::FlushAndSubmit(mRenderTarget);
++    if (layerUpdateQueue) {
++        layerUpdateQueue->clear();
++    }
++    return {true, IRenderPipeline::DrawResult::kUnknownTime, android::base::unique_fd{}};
++}
++
++bool SkiaOpenGLPipeline::swapBuffers(const Frame& frame,
++                                     IRenderPipeline::DrawResult& drawResult,
++                                     const SkRect& /*screenDirty*/,
++                                     FrameInfo* currentFrameInfo,
++                                     bool* requireSwap) {
++    if (currentFrameInfo) {
++        currentFrameInfo->markSwapBuffers();
++    }
++    *requireSwap = drawResult.success;
++    if (!drawResult.success || !mNativeWindow || !mRenderTarget) {
++        artlet::recordFrameDropped();
++        return false;
++    }
++
++    ANativeWindowBuffer* buffer = nullptr;
++    int fenceFd = -1;
++    if (mNativeWindow->dequeueBuffer(mNativeWindow.get(), &buffer, &fenceFd) != OK || !buffer) {
++        ALOGE("[Artlet][HWUI] ANativeWindow dequeueBuffer failed");
++        artlet::recordFrameDropped();
++        return false;
++    }
++    if (fenceFd >= 0) {
++        ::close(fenceFd);
++    }
++
++    const int w = frame.width();
++    const int h = frame.height();
++    const size_t strideBytes =
++            static_cast<size_t>(buffer->stride > 0 ? buffer->stride : buffer->width) * 4u;
++    void* dstPixels = buffer->reserved[0];
++    if (!dstPixels || w <= 0 || h <= 0 ||
++        static_cast<int>(buffer->width) != w || static_cast<int>(buffer->height) != h ||
++        mTargetWidth != w || mTargetHeight != h) {
++        // Surface was resized mid-frame or render target dimensions diverged; cancel instead of
++        // publishing a partially-filled buffer.
++        mNativeWindow->cancelBuffer(mNativeWindow.get(), buffer, -1);
++        artlet::recordFrameDropped();
++        return false;
++    }
++
++    SkImageInfo dstInfo = SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kPremul_SkAlphaType,
++                                            getSurfaceColorSpace());
++    const auto t0 = std::chrono::steady_clock::now();
++    const bool readOk = mRenderTarget->readPixels(dstInfo, dstPixels, strideBytes, 0, 0);
++    const auto t1 = std::chrono::steady_clock::now();
++    const double readbackMs =
++            std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() / 1000.0;
++
++    if (!readOk) {
++        ALOGE("[Artlet][HWUI] SkSurface::readPixels(%dx%d) failed", w, h);
++        mNativeWindow->cancelBuffer(mNativeWindow.get(), buffer, -1);
++        artlet::recordFrameDropped();
++        return false;
++    }
++
++    if (mNativeWindow->queueBuffer(mNativeWindow.get(), buffer, -1) != OK) {
++        ALOGE("[Artlet][HWUI] ANativeWindow queueBuffer failed");
++        artlet::recordFrameDropped();
++        return false;
++    }
++
++    artlet::recordFrameCompleted(readbackMs);
++    return true;
++}
++
++bool SkiaOpenGLPipeline::setSurface(ANativeWindow* surface, SwapBehavior /*swapBehavior*/) {
++    if (mNativeWindow.get() == surface) {
++        if (surface) {
++            int w = 0;
++            int h = 0;
++            surface->query(surface, NATIVE_WINDOW_WIDTH, &w);
++            surface->query(surface, NATIVE_WINDOW_HEIGHT, &h);
++            if (w > 0 && h > 0 && mRenderThread.getGrContext()) {
++                ensureRenderTarget(w, h);
++            }
++        }
++        return true;
++    }
++    mRenderTarget.reset();
++    mTargetContextId.makeInvalid();
++    mTargetWidth = 0;
++    mTargetHeight = 0;
++    mNativeWindow = surface;
++    if (surface && mRenderThread.getGrContext()) {
++        int w = 0;
++        int h = 0;
++        surface->query(surface, NATIVE_WINDOW_WIDTH, &w);
++        surface->query(surface, NATIVE_WINDOW_HEIGHT, &h);
++        if (w > 0 && h > 0) {
++            ensureRenderTarget(w, h);
++        }
++    }
++    return true;
++}
++
++void SkiaOpenGLPipeline::onStop() {
++    auto* egl = artlet::getRenderThreadEglManager();
++    if (egl && egl->isInitialized()) {
++        egl->makeCurrent(nullptr);
++    }
++    mRenderTarget.reset();
++    mTargetContextId.makeInvalid();
++    mTargetWidth = 0;
++    mTargetHeight = 0;
++}
++
++bool SkiaOpenGLPipeline::isSurfaceReady() {
++    return mNativeWindow != nullptr;
++}
++
++bool SkiaOpenGLPipeline::isContextReady() {
++    return mRenderThread.getGrContext() != nullptr;
++}
++
++}  // namespace android::uirenderer::skiapipeline
+diff --git a/libs/hwui/platform/artlet/pipeline/skia/SkiaOpenGLPipeline.h b/libs/hwui/platform/artlet/pipeline/skia/SkiaOpenGLPipeline.h
+new file mode 100644
+index 000000000..99728a5b1
+--- /dev/null
++++ b/libs/hwui/platform/artlet/pipeline/skia/SkiaOpenGLPipeline.h
+@@ -0,0 +1,62 @@
++#pragma once
++
++#include <SkSurface.h>
++#include <include/gpu/ganesh/GrDirectContext.h>
++#include <system/window.h>
++#include <utils/StrongPointer.h>
++
++#include "pipeline/skia/SkiaGpuPipeline.h"
++
++namespace android::uirenderer::skiapipeline {
++
++class SkiaOpenGLPipeline : public SkiaGpuPipeline {
++public:
++    explicit SkiaOpenGLPipeline(renderthread::RenderThread& thread);
++    ~SkiaOpenGLPipeline() override;
++
++    void setSurfaceColorProperties(ColorMode colorMode) override;
++
++    bool createOrUpdateLayer(RenderNode* node,
++                             const DamageAccumulator& damageAccumulator,
++                             ErrorHandler* errorHandler) override;
++    void renderLayersImpl(const LayerUpdateQueue& layers, bool opaque) override;
++
++    renderthread::MakeCurrentResult makeCurrent() override;
++    renderthread::Frame getFrame() override;
++    renderthread::IRenderPipeline::DrawResult draw(
++            const renderthread::Frame& frame,
++            const SkRect& screenDirty,
++            const SkRect& dirty,
++            const LightGeometry& lightGeometry,
++            LayerUpdateQueue* layerUpdateQueue,
++            const Rect& contentDrawBounds,
++            bool opaque,
++            const LightInfo& lightInfo,
++            const std::vector<sp<RenderNode>>& renderNodes,
++            FrameInfoVisualizer* profiler,
++            const renderthread::HardwareBufferRenderParams& bufferParams,
++            std::mutex& profilerLock) override;
++    bool swapBuffers(const renderthread::Frame& frame,
++                     renderthread::IRenderPipeline::DrawResult& drawResult,
++                     const SkRect& screenDirty,
++                     FrameInfo* currentFrameInfo,
++                     bool* requireSwap) override;
++    bool setSurface(ANativeWindow* surface, renderthread::SwapBehavior swapBehavior) override;
++    void onStop() override;
++    bool isSurfaceReady() override;
++    bool isContextReady() override;
++    ANativeWindow* getSurface() override { return mNativeWindow.get(); }
++
++    static void invokeFunctor(const renderthread::RenderThread& thread, Functor* functor) {}
++
++private:
++    bool ensureRenderTarget(int width, int height);
++
++    sp<ANativeWindow> mNativeWindow;
++    sk_sp<SkSurface> mRenderTarget;
++    GrDirectContext::DirectContextID mTargetContextId;
++    int mTargetWidth = 0;
++    int mTargetHeight = 0;
++};
++
++}  // namespace android::uirenderer::skiapipeline
+diff --git a/libs/hwui/platform/artlet/renderthread/RenderThread.cpp b/libs/hwui/platform/artlet/renderthread/RenderThread.cpp
+new file mode 100644
+index 000000000..1bc7e8c13
+--- /dev/null
++++ b/libs/hwui/platform/artlet/renderthread/RenderThread.cpp
+@@ -0,0 +1,223 @@
++#include "renderthread/RenderThread.h"
++
++#include <include/gpu/ganesh/GrDirectContext.h>
++#include <log/log.h>
++
++#include <chrono>
++#include <memory>
++
++#include "DeviceInfo.h"
++#include <atomic>
++
++#include "HostEglManager.h"
++#include "HostRuntimeState.h"
++#include "Properties.h"
++#include "Readback.h"
++#include "renderstate/RenderState.h"
++#include "renderthread/CacheManager.h"
++#include "renderthread/VulkanManager.h"
++
++namespace android::uirenderer::renderthread {
++
++namespace {
++std::atomic<RenderThread*> gRenderThreadPtr{nullptr};
++JVMAttachHook gOnStartHook = nullptr;
++thread_local bool sIsRenderThread = false;
++std::unique_ptr<artlet::HostEglManager> gHostEglManager;
++}  // namespace
++
++bool RenderThread::hasInstance() {
++    return gRenderThreadPtr.load(std::memory_order_acquire) != nullptr;
++}
++
++void RenderThread::setOnStartHook(JVMAttachHook onStartHook) {
++    LOG_ALWAYS_FATAL_IF(hasInstance(), "cannot set onStartHook after RenderThread started");
++    gOnStartHook = onStartHook;
++}
++
++JVMAttachHook RenderThread::getOnStartHook() {
++    return gOnStartHook;
++}
++
++RenderThread& RenderThread::getInstance() {
++    [[clang::no_destroy]] static sp<RenderThread> sInstance = []() {
++        sp<RenderThread> thread = sp<RenderThread>::make();
++        thread->start("RenderThread");
++        gRenderThreadPtr.store(thread.get(), std::memory_order_release);
++        return thread;
++    }();
++    return *sInstance;
++}
++
++RenderThread::RenderThread()
++        : ThreadBase()
++        , mVsyncSource(nullptr)
++        , mVsyncRequested(false)
++        , mFrameCallbackTaskPending(false)
++        , mRenderState(nullptr)
++        , mEglManager(nullptr)
++        , mFunctorManager(WebViewFunctorManager::instance())
++        , mGlobalProfileData(mJankDataMutex) {
++    Properties::load();
++}
++
++RenderThread::~RenderThread() {}
++
++void RenderThread::initThreadLocals() {
++    mRenderState = new RenderState(*this);
++    mCacheManager = new CacheManager(*this);
++}
++
++void RenderThread::requireGlContext() {
++    if (mGrContext && gHostEglManager && gHostEglManager->isInitialized()) {
++        gHostEglManager->makeCurrent(nullptr);
++        return;
++    }
++    if (!gHostEglManager) {
++        auto prepared = artlet::takePreparedEgl();
++        if (prepared && prepared->makeCurrent(nullptr)) {
++            gHostEglManager = std::move(prepared);
++        } else {
++            gHostEglManager = std::make_unique<artlet::HostEglManager>();
++        }
++    }
++    std::string err;
++    if (!gHostEglManager->initialize(&err)) {
++        ALOGE("[Artlet][RenderThread] HostEglManager::initialize failed: %s", err.c_str());
++        gHostEglManager->destroy();
++        return;
++    }
++    sk_sp<GrDirectContext> ctx = gHostEglManager->createGrContext(&err);
++    if (!ctx) {
++        ALOGE("[Artlet][RenderThread] createGrContext failed: %s", err.c_str());
++        gHostEglManager->destroy();
++        return;
++    }
++    setGrContext(std::move(ctx));
++    DeviceInfo::setMaxTextureSize(gHostEglManager->info().maxTextureSize);
++    artlet::recordGlInitialized(gHostEglManager->info());
++}
++
++void RenderThread::requireVkContext() {}
++
++void RenderThread::initGrContextOptions(GrContextOptions& /*options*/) {}
++
++void RenderThread::destroyRenderingContext() {
++    if (gHostEglManager && gHostEglManager->isInitialized()) {
++        gHostEglManager->makeCurrent(nullptr);
++    }
++    if (mGrContext) {
++        mGrContext->releaseResourcesAndAbandonContext();
++        mGrContext.reset();
++    }
++    if (gHostEglManager) {
++        gHostEglManager->destroy();
++        gHostEglManager.reset();
++    }
++    artlet::recordGlDestroyed();
++}
++
++VulkanManager& RenderThread::vulkanManager() {
++    return *mVkManager;
++}
++
++void RenderThread::dumpGraphicsMemory(int /*fd*/, bool /*includeProfileData*/) {}
++
++void RenderThread::getMemoryUsage(size_t* cpuUsage, size_t* gpuUsage) {
++    if (cpuUsage) *cpuUsage = 0;
++    if (gpuUsage) {
++        size_t bytes = 0;
++        if (mGrContext) {
++            int count = 0;
++            mGrContext->getResourceCacheUsage(&count, &bytes);
++        }
++        *gpuUsage = bytes;
++    }
++}
++
++Readback& RenderThread::readback() {
++    if (!mReadback) {
++        mReadback = new Readback(*this);
++    }
++    return *mReadback;
++}
++
++void RenderThread::setGrContext(sk_sp<GrDirectContext> context) {
++    if (mGrContext) {
++        mGrContext->releaseResourcesAndAbandonContext();
++    }
++    mGrContext = std::move(context);
++}
++
++sk_sp<GrDirectContext> RenderThread::requireGrContext() {
++    if (!mGrContext && Properties::getRenderPipelineType() == RenderPipelineType::SkiaGL) {
++        requireGlContext();
++    }
++    return mGrContext;
++}
++
++bool RenderThread::threadLoop() {
++    sIsRenderThread = true;
++    if (gOnStartHook) {
++        gOnStartHook("RenderThread");
++    }
++    initThreadLocals();
++
++    while (true) {
++        waitForWork();
++        processQueue();
++        if (mCacheManager) {
++            mCacheManager->onThreadIdle();
++        }
++    }
++    return false;
++}
++
++void RenderThread::postFrameCallback(IFrameCallback* /*callback*/) {}
++bool RenderThread::removeFrameCallback(IFrameCallback* /*callback*/) { return false; }
++void RenderThread::runFrameCallbackImmediately(IFrameCallback* /*callback*/) {}
++void RenderThread::pushBackFrameCallback(IFrameCallback* /*callback*/) {}
++
++sk_sp<Bitmap> RenderThread::allocateHardwareBitmap(SkBitmap& /*skBitmap*/) {
++    return nullptr;
++}
++
++bool RenderThread::isCurrent() {
++    return sIsRenderThread;
++}
++
++void RenderThread::preload() {}
++
++void RenderThread::trimMemory(TrimLevel /*level*/) {
++    if (mGrContext && gHostEglManager && gHostEglManager->makeCurrent(nullptr)) {
++        mGrContext->freeGpuResources();
++    }
++}
++
++void RenderThread::trimCaches(CacheTrimLevel /*level*/) {
++    if (mGrContext && gHostEglManager && gHostEglManager->makeCurrent(nullptr)) {
++        mGrContext->performDeferredCleanup(std::chrono::milliseconds(0));
++    }
++}
++
++}  // namespace android::uirenderer::renderthread
++
++namespace android::uirenderer::artlet {
++
++HostEglManager* getRenderThreadEglManager() {
++    return renderthread::gHostEglManager.get();
++}
++
++void shutdownRenderThreadGl() {
++    auto* rt = renderthread::gRenderThreadPtr.load(std::memory_order_acquire);
++    if (!rt) {
++        return;
++    }
++    if (renderthread::RenderThread::isCurrent()) {
++        rt->destroyRenderingContext();
++    } else {
++        rt->queue().runSync([rt]() { rt->destroyRenderingContext(); });
++    }
++}
++
++}  // namespace android::uirenderer::artlet

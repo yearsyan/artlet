@@ -1,0 +1,14 @@
+diff --git a/android/compliance_metadata.go b/android/compliance_metadata.go
+index cdbfec3..977ed5b 100644
+--- a/android/compliance_metadata.go
++++ b/android/compliance_metadata.go
+@@ -239,6 +239,9 @@ func (c *ComplianceMetadataInfo) AddBuiltFiles(files ...string) {
+ func (c *ComplianceMetadataInfo) SetPrebuiltSrc(ctx ModuleContext, src string) {
+ 	if module, tag := SrcIsModuleWithTag(src); module != "" {
+ 		m := GetModuleProxyFromPathDep(ctx, module, tag)
++		if m.IsNil() {
++			return
++		}
+ 		baseModuleType := OtherModuleProviderOrDefault(ctx, m, CommonModuleInfoProvider).BaseModuleType
+ 		if ctx.OtherModuleType(m) == "cipd_package" || baseModuleType == "cipd_package" ||
+ 			ctx.OtherModuleType(m) == "filegroup" || baseModuleType == "filegroup" {

@@ -1,0 +1,41 @@
+diff --git a/native/android/Android.bp b/native/android/Android.bp
+--- a/native/android/Android.bp
++++ b/native/android/Android.bp
+@@ -27,6 +27,37 @@
+     symbol_file: "libandroid.map.txt",
+     first_version: "9",
+     unversioned_until: "current",
++}
++
++// The Java AssetManager and the NDK must use the same AssetManager2.
++// Resolve androidfw from the JNI image rather than embedding a second copy.
++cc_library_host_shared {
++    name: "libandroid_artlet",
++    srcs: [
++        "asset_manager.cpp",
++        "configuration.cpp",
++        "looper.cpp",
++        ":artlet_gui_choreographer",
++        ":artlet_ndk_choreographer",
++    ],
++    cflags: ["-DARTLET_HOST_CHOREOGRAPHER"],
++    include_dirs: [
++        "frameworks/base/libs/androidfw/include",
++        "frameworks/native/libs/gui/include",
++        "frameworks/native/libs/nativedisplay/include",
++        "frameworks/native/libs/nativedisplay/include-private",
++    ],
++    header_libs: ["native_headers"],
++    static_libs: ["libincfs-utils"],
++    shared_libs: [
++        "libandroid_runtime_artlet",
++        "libbase",
++        "libcutils",
++        "liblog",
++        "libnativehelper",
++        "libutils",
++        "libz",
++    ],
+ }
+ 
+ cc_defaults {
