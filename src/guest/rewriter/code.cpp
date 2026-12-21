@@ -354,7 +354,11 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
                            sysreg == 0xd53b4420 || sysreg == 0xd51b4420;
         // CNTVCT_EL0 and CNTFRQ_EL0 are readable from EL0 on Apple Silicon.
         const bool counter = sysreg == 0xd53be040 || sysreg == 0xd53be000;
-        if (op != 0xd503201f && !barrier && !flags && !counter &&
+        // EL0-safe hints: NOP, YIELD, SEV, SEVL, CSDB, SB.
+        const bool hint = op == 0xd503201f || op == 0xd503203f ||
+                          op == 0xd503209f || op == 0xd50320bf ||
+                          op == 0xd503229f || op == 0xd50330ff;
+        if (!hint && !barrier && !flags && !counter &&
             (special(*decoded) || (op & 0x1c000000) == 0x14000000)) {
             return fail("unsupported system instruction or control transfer");
         }

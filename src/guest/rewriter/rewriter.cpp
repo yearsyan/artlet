@@ -395,6 +395,17 @@ struct Rewriter::Impl {
                 uint64_t tid = 0;
                 return pthread_threadid_np(nullptr, &tid) == 0 ? tid : uint64_t(-5);
             }
+            case 198: case 199: case 200: case 201: case 204: case 205: case 210: {
+                if (!args) return uint64_t(-EFAULT);
+                return static_cast<uint64_t>(net_syscall(nr, args));
+            }
+            case 202: case 203: case 206: case 207: case 242: {
+                if (!args) return uint64_t(-EFAULT);
+                lock.unlock();
+                const int64_t rc = net_syscall(nr, args);
+                lock.lock();
+                return static_cast<uint64_t>(rc);
+            }
             case 214: // __NR_brk (never disturb host allocator break)
                 return uint64_t(-ENOMEM);
             case 220:  // __NR_clone
