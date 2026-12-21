@@ -100,6 +100,7 @@ Resident resident(bool detailed) {
         r.rss = vm.resident_size / 1024;
         r.file = std::min<int64_t>(r.rss, vm.external / 1024);
         r.anon = r.rss - r.file;
+        r.footprint = int64_t(vm.phys_footprint / 1024);
         // Mach has no proportional sharing counter. Use the resident portion
         // of the process footprint and exclude compressed pages.
         r.pss =
@@ -145,6 +146,7 @@ Resident resident(bool detailed) {
     }
 #endif
     if (!r.pss) r.pss = r.rss;
+    if (!r.footprint) r.footprint = r.rss + r.swap;
     return r;
 }
 

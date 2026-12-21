@@ -29,6 +29,7 @@
 #include "graphics/sdl_window.hpp"
 #include "audio/pcm.hpp"
 #endif
+#include "platform/memory_watchdog.hpp"
 #include "platform/pal.hpp"
 #include "platform/startup_trace.hpp"
 #include "runtime/art_backend.hpp"
@@ -697,6 +698,21 @@ int main(int argc, char** argv) {
         }
     }
 
+    artlet::platform::MemoryWatchdog memory_watchdog;
+    const uint64_t max_memory_bytes =
+        cli_opts.max_memory_bytes.value_or(artlet::platform::default_memory_limit_bytes());
+    if (max_memory_bytes > 0) {
+        memory_watchdog.start(
+            max_memory_bytes,
+            [backend_ptr = backend.get()](int32_t level) {
+                backend_ptr->trim_memory(level);
+            });
+    }
+    auto finish_backend = [&](int code) {
+        memory_watchdog.disarm_trim();
+        return stop_backend(*backend, code, ephemeral_cleanup_dir);
+    };
+
     artlet::startup::mark("backend_begin");
     auto prepare_window = [&]() {
 #if defined(ARTLET_ENABLE_SDL)
@@ -708,7 +724,7 @@ int main(int argc, char** argv) {
     if (backend->start_with_task(cfg, &err, prepare_window) != ARTLET_OK) {
         std::cerr << "Error starting backend '" << backend->name() << "': " << err << "\n";
         artlet::shell::VirtualShellHost::instance().reset();
-        return stop_backend(*backend, 1, ephemeral_cleanup_dir);
+        return finish_backend(1);
     }
 
     std::filesystem::path sock_path = data_dir / "artlet.sock";
@@ -743,7 +759,7 @@ int main(int argc, char** argv) {
         if (!adb_server->start(adb_cfg, &err)) {
             std::cerr << "Error starting ADB device server: " << err << "\n";
             artlet::shell::VirtualShellHost::instance().reset();
-            return stop_backend(*backend, 1, ephemeral_cleanup_dir);
+            return finish_backend(1);
         }
         server.set_aux_listener(adb_server->listen_fd(),
                                 [&adb_server]() { adb_server->on_listen_readable(); });
@@ -752,7 +768,7 @@ int main(int argc, char** argv) {
     if (!server.start(&err)) {
         std::cerr << "Error starting control server: " << err << "\n";
         if (adb_server) adb_server->stop();
-        return stop_backend(*backend, 1, ephemeral_cleanup_dir);
+        return finish_backend(1);
     }
 
     artlet::startup::mark("control_ready");
@@ -800,5 +816,5 @@ int main(int argc, char** argv) {
         adb_server->stop();
     }
     artlet::shell::VirtualShellHost::instance().reset();
-    return stop_backend(*backend, exit_code, ephemeral_cleanup_dir);
+    return finish_backend(exit_code);
 }

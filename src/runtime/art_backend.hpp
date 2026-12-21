@@ -208,6 +208,7 @@ public:
     void set_display_resize_listener(DisplayResizeListener listener) override;
     void notify_display_refresh_rate(float refresh_hz) override;
     void set_display_paused(bool paused) override;
+    void trim_memory(int32_t level);
     bool is_controlled_clock() const override;
     bool has_uncaught_error() const override;
     std::string window_title() const override;

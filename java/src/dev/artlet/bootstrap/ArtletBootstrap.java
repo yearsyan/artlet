@@ -1257,6 +1257,21 @@ public final class ArtletBootstrap {
         HostVsyncScheduler.setPaused(paused);
     }
 
+    public static void dispatchTrimMemory(final int level) {
+        final ArtletProcess proc = sProcess;
+        final Handler handler = sMainHandler;
+        if (proc == null || proc.activityManager == null || handler == null || sStopping.get()) {
+            return;
+        }
+        handler.post(() -> {
+            if (sStopping.get()) {
+                return;
+            }
+            proc.activityManager.dispatchTrimMemory(level);
+            Runtime.getRuntime().gc();
+        });
+    }
+
     public static String configureNetwork(final int onlineMode, final int latencyMs) {
         return HostNetworkController.configure(onlineMode, latencyMs);
     }

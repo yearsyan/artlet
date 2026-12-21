@@ -20,12 +20,16 @@ void quad(Code& code, uint64_t value) {
     code.push_back(uint32_t(value >> 32));
 }
 
+// Preserve a 128-byte (0x80) red zone below guest SP across exits and spills.
+constexpr uint32_t kPushIp = 0xa9b747f0u; // stp x16, x17, [sp, #-144]!
+constexpr uint32_t kPopIp  = 0xa8c947f0u; // ldp x16, x17, [sp], #144
+
 // The first B is the only mutable word. After a successful direct lookup it
 // can jump straight to the translated target, bypassing the entire slow exit.
 void edge(Code& out, uintptr_t pc, Exit kind, uint32_t insn = 0, uintptr_t returns = 0) {
     if ((out.size() & 1u) == 0) out.push_back(0xd503201f); // align Edge
     out.push_back(0x14000001); // b .+4
-    out.push_back(0xa9bf47f0); // stp x16,x17,[sp,#-16]!
+    out.push_back(kPushIp);
     out.push_back(0x10000070); // adr x16, .+12
     out.push_back(0x580000d1); // ldr x17, .+24
     out.push_back(0xd61f0220); // br x17
@@ -137,7 +141,7 @@ bool virtualize_x18(csh handle, const cs_insn& original, uintptr_t pc, uint32_t 
         cs_free(check, 1);
         if (!valid) continue;
         edge(out, pc, Exit::Borrow, scratch);
-        out.push_back(0xa8c147f0); // resume immediately after Borrow metadata
+        out.push_back(kPopIp); // resume immediately after Borrow metadata
         out.push_back(rewritten);
         edge(out, pc, Exit::Release, scratch);
         return true;
@@ -182,7 +186,7 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
     }
     // The dispatcher enters at this prefix. Linked branches and the host entry
     // start at the following instruction with x16/x17 already in place.
-    out.push_back(0xa8c147f0); // ldp x16,x17,[sp],#16
+    out.push_back(kPopIp);
     auto* decoded = decoded_;
     for (unsigned i = 0; i < 128 && available >= 4; ++i, pc += 4, available -= 4) {
         const auto* bytes = reinterpret_cast<const uint8_t*>(pc);
@@ -292,6 +296,26 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
             edge(out, pc, Exit::ThreadPointer, op);
             return true;
         }
+        if ((op & 0xffffffe0) == 0xd53b0020) { // MRS Xt, CTR_EL0 (traps in EL0 on Darwin)
+            // RES1=1, DIC=1, IDC=1, CWG=4 (64B), ERG=4 (64B), DminLine=4 (64B),
+            // L1Ip=PIPT (3), IminLine=4 (64B).
+            constexpr uint64_t kCtrEl0 = 0xb444c004ull;
+            const unsigned rt = op & 31;
+            if (rt == 18) {
+                edge(out, pc, Exit::Address);
+                quad(out, kCtrEl0);
+                return true;
+            }
+            if (rt != 31) constant(out, rt, kCtrEl0);
+            continue;
+        }
+        if ((op & 0xffffffe0) == 0xd50b7b20 || // DC CVAU, Xt
+            (op & 0xffffffe0) == 0xd50b7a20 || // DC CVAC, Xt
+            (op & 0xffffffe0) == 0xd50b7e20 || // DC CIVAC, Xt
+            (op & 0xffffffe0) == 0xd50b7520) { // IC IVAU, Xt
+            // Guest memory is never executed directly; cache maintenance is a no-op here.
+            continue;
+        }
         if ((op & 0x3b000000) == 0x18000000) { // literal load / PRFM
             const unsigned rt = op & 31, opc = op >> 30;
             const bool vector = op & (1u << 26);
@@ -303,7 +327,7 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
             const uint32_t simd[] = {0xbd400000, 0xfd400000, 0x3dc00000};
             if (platform) {
                 edge(out, pc, Exit::Borrow, 9);
-                out.push_back(0xa8c147f0);
+                out.push_back(kPopIp);
                 constant(out, 9, addr);
                 out.push_back(scalar[opc] | (9 << 5) | 9);
                 edge(out, pc, Exit::Release, 9);
@@ -311,10 +335,10 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
             }
             const bool spill = vector || rt == 31;
             const unsigned base = spill ? 16 : rt;
-            if (spill) out.push_back(0xa9bf47f0);
+            if (spill) out.push_back(kPushIp);
             constant(out, base, addr);
             out.push_back((vector ? simd : scalar)[opc] | (base << 5) | rt);
-            if (spill) out.push_back(0xa8c147f0);
+            if (spill) out.push_back(kPopIp);
             continue;
         }
         // BTI is a landing pad hint. Other system instructions, unhandled

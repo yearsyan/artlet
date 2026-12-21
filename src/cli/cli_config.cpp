@@ -140,6 +140,46 @@ bool parse_bool_flag(std::string_view text, bool* out) {
     return false;
 }
 
+bool parse_memory_limit(std::string_view text, std::optional<uint64_t>* out_bytes) {
+    if (!out_bytes || text.empty()) return false;
+    std::string low = to_lower_ascii(text);
+    if (low == "auto") {
+        *out_bytes = std::nullopt;
+        return true;
+    }
+    if (low == "0" || low == "off" || low == "none" || low == "unlimited") {
+        *out_bytes = uint64_t{0};
+        return true;
+    }
+    size_t digits = 0;
+    while (digits < low.size() && std::isdigit(static_cast<unsigned char>(low[digits]))) {
+        ++digits;
+    }
+    if (digits == 0 || digits == low.size()) return false;
+    uint64_t value = 0;
+    auto res = std::from_chars(low.data(), low.data() + digits, value);
+    if (res.ec != std::errc{} || res.ptr != low.data() + digits || value == 0) return false;
+
+    std::string_view unit(low.data() + digits, low.size() - digits);
+    uint64_t mult = 0;
+    if (unit == "k" || unit == "kb" || unit == "kib") {
+        mult = 1024ull;
+    } else if (unit == "m" || unit == "mb" || unit == "mib") {
+        mult = 1024ull * 1024ull;
+    } else if (unit == "g" || unit == "gb" || unit == "gib") {
+        mult = 1024ull * 1024ull * 1024ull;
+    } else {
+        return false;
+    }
+    constexpr uint64_t kMinBytes = 64ull * 1024ull * 1024ull;               // 64 MiB
+    constexpr uint64_t kMaxBytes = 1024ull * 1024ull * 1024ull * 1024ull;   // 1 TiB
+    if (value > kMaxBytes / mult) return false;
+    const uint64_t bytes = value * mult;
+    if (bytes < kMinBytes) return false;
+    *out_bytes = bytes;
+    return true;
+}
+
 std::string host_abi_tag() {
 #if defined(__APPLE__)
     return "darwin-arm64";
@@ -444,6 +484,12 @@ bool parse_run_args(int argc,
         }
         opts.nav_bar_dp = dp;
     }
+    if (auto v = env("ARTLET_MAX_MEMORY")) {
+        if (!parse_memory_limit(*v, &opts.max_memory_bytes)) {
+            return fail("invalid ARTLET_MAX_MEMORY value '" + *v +
+                        "' (expected auto, off, or a size >= 64M like 512M or 4G).");
+        }
+    }
 
     std::string cli_data_dir;
     std::string cli_webview_plugins;
@@ -552,6 +598,12 @@ bool parse_run_args(int argc,
             }
         } else if (arg == "--vsync-diag") {
             opts.vsync_diag = true;
+        } else if (arg == "--max-memory") {
+            if (!take_val(tmp, "--max-memory")) return false;
+            if (!parse_memory_limit(tmp, &opts.max_memory_bytes)) {
+                return fail("invalid --max-memory value '" + tmp +
+                            "' (expected auto, off, or a size >= 64M like 512M or 4G).");
+            }
         } else if (arg == "--window-mode") {
             if (!take_val(opts.window_mode_choice, "--window-mode")) return false;
         } else if (arg == "--device-config") {
@@ -739,6 +791,7 @@ void print_usage(std::ostream& out) {
         << "  --uid <10000..19999>         Logical Android UID (default: 10000)\n"
         << "  --clock <realtime|controlled>  Runtime clock mode (default: realtime)\n"
         << "  --compat <trace|counts|off>  APK compatibility log (default: trace, saves artlet-compat.json)\n"
+        << "  --max-memory <size|off>      Process OOM watchdog limit, e.g. 2G, 4096M, off (default: auto, env ARTLET_MAX_MEMORY)\n"
         << "  --vsync-diag                 Enable frame scheduling telemetry (env ARTLET_VSYNC_DIAG=1)\n"
         << "  -V, --version                Print build and ABI version info\n"
         << "  -h, --help                   Show this help message\n"
@@ -864,6 +917,7 @@ int run_doctor(int argc, char** argv, const BuildInfo& info) {
         "ARTLET_STATE_HOME",       "ARTLET_VIRTUAL_STATUS_BAR","ARTLET_VIRTUAL_NAV_BAR",
         "ARTLET_STATUS_BAR_DP",    "ARTLET_NAV_BAR_DP",       "ARTLET_ANGLE_BACKEND",
         "ARTLET_RESIZE_BLUR",      "ARTLET_FRAMEWORK_JAR",    "ARTLET_FRAMEWORK_DEX",
+        "ARTLET_MAX_MEMORY",
     };
     bool any_env = false;
     for (const char* name : kKnownEnvs) {

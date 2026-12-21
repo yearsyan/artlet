@@ -95,6 +95,40 @@ public final class HostActivityManager implements HostServiceRegistry.ActivityMa
         return mTaskStack.size();
     }
 
+    public void dispatchTrimMemory(int level) {
+        if (mProcess.application != null) {
+            try {
+                mProcess.application.onTrimMemory(level);
+            } catch (Throwable ignored) {
+            }
+            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+                try {
+                    mProcess.application.onLowMemory();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        List<ActivityRecord> snapshot;
+        synchronized (this) {
+            snapshot = new ArrayList<>(mTaskStack);
+        }
+        for (ActivityRecord r : snapshot) {
+            if (r == null || r.activity == null || r.state == ActivityRecord.State.DESTROYED) {
+                continue;
+            }
+            try {
+                r.activity.onTrimMemory(level);
+            } catch (Throwable ignored) {
+            }
+            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+                try {
+                    r.activity.onLowMemory();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     @Override
     public boolean stopServiceToken(ComponentName name, IBinder token, int startId) {
         return token != null && mProcess.serviceBindings.stop(name, token, startId);

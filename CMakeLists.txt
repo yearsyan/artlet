@@ -88,6 +88,7 @@ set_target_properties(artlet_gfx PROPERTIES
 
 add_library(artlet_core STATIC
     ${ARTLET_PAL}
+    src/platform/memory_watchdog.cpp
     src/graphics/framebuffer.cpp
     src/graphics/frame_telemetry.cpp
     src/graphics/host_vsync.cpp
