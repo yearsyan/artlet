@@ -179,11 +179,16 @@ Decoder::~Decoder() {
 }
 
 bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& error,
-                        uintptr_t returns) {
+                        uintptr_t returns, size_t* guest_bytes) {
     if (!handle_ || !decoded_) {
         error = "arm64 decoder unavailable";
         return false;
     }
+    const uintptr_t start_pc = pc;
+    auto finish = [&](uintptr_t end_pc) {
+        if (guest_bytes) *guest_bytes = static_cast<size_t>(end_pc - start_pc);
+        return true;
+    };
     // The dispatcher enters at this prefix. Linked branches and the host entry
     // start at the following instruction with x16/x17 already in place.
     out.push_back(kPopIp);
@@ -211,7 +216,7 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
         if ((op & 0x7c000000) == 0x14000000) { // B or BL
             if (op >> 31) constant(out, 30, pc + 4);
             edge(out, pc + (sign_extend(op & 0x03ffffff, 26) << 2), Exit::Direct);
-            return true;
+            return finish(pc + 4);
         }
         const bool test = (op & 0x7e000000) == 0x36000000;
         const bool cond = (op & 0xff000010) == 0x54000000;
@@ -222,21 +227,21 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
             const auto target = pc + (sign_extend((op >> 5) & mask, bits) << 2);
             if (!cond && (op & 31) == 18) {
                 edge(out, pc, Exit::Test, op);
-                return true;
+                return finish(pc + 4);
             }
             const auto index = out.size();
             out.push_back(0);
             edge(out, pc + 4, Exit::Direct);
             out[index] = (op & ~(mask << 5)) | (uint32_t(out.size() - index) << 5);
             edge(out, target, Exit::Direct);
-            return true;
+            return finish(pc + 4);
         }
         const auto branch = op & 0xfffffc1f;
         if (branch == 0xd61f0000 || branch == 0xd63f0000 || branch == 0xd65f0000) {
             if (((op >> 5) & 31) == 31) return fail("invalid register branch");
             edge(out, pc, branch == 0xd63f0000 ? Exit::Call : Exit::Branch, op,
                  op == 0xd65f03c0 ? returns : 0);
-            return true;
+            return finish(pc + 4);
         }
         if ((op & 0x1f000000) == 0x10000000) { // ADR / ADRP
             const uint64_t delta = sign_extend(((op >> 29) & 3) | ((op >> 3) & 0x1ffffc), 21);
@@ -245,7 +250,7 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
             if ((op & 31) == 18) {
                 edge(out, pc, Exit::Address);
                 quad(out, address);
-                return true;
+                return finish(pc + 4);
             }
             constant(out, op & 31, address);
             continue;
@@ -286,15 +291,15 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
         if (op == 0xd65f0bff || op == 0xd65f0fff) {
             out.push_back(op == 0xd65f0bff ? 0xd50323bf : 0xd50323ff);
             edge(out, pc, Exit::Branch, 0xd65f03c0, returns); // RET x30
-            return true;
+            return finish(pc + 4);
         }
         if (op == 0xd4000001) { // Linux SVC #0 is never copied to the cache.
             edge(out, pc, Exit::Syscall);
-            return true;
+            return finish(pc + 4);
         }
         if ((op & 0xffffffe0) == 0xd53bd040) {
             edge(out, pc, Exit::ThreadPointer, op);
-            return true;
+            return finish(pc + 4);
         }
         if ((op & 0xffffffe0) == 0xd53b0020) { // MRS Xt, CTR_EL0 (traps in EL0 on Darwin)
             // RES1=1, DIC=1, IDC=1, CWG=4 (64B), ERG=4 (64B), DminLine=4 (64B),
@@ -304,7 +309,7 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
             if (rt == 18) {
                 edge(out, pc, Exit::Address);
                 quad(out, kCtrEl0);
-                return true;
+                return finish(pc + 4);
             }
             if (rt != 31) constant(out, rt, kCtrEl0);
             continue;
@@ -331,7 +336,7 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
                 constant(out, 9, addr);
                 out.push_back(scalar[opc] | (9 << 5) | 9);
                 edge(out, pc, Exit::Release, 9);
-                return true;
+                return finish(pc + 4);
             }
             const bool spill = vector || rt == 31;
             const unsigned base = spill ? 16 : rt;
@@ -365,13 +370,13 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
         if (platform) {
             if (!virtualize_x18(handle_, *decoded, pc, op, out))
                 return fail("unsupported platform register operation");
-            return true;
+            return finish(pc + 4);
         }
         cached = op;
         out.push_back(op);
     }
     edge(out, pc, Exit::Direct);
-    return true;
+    return finish(pc);
 }
 
 } // namespace artlet::guest::a64
