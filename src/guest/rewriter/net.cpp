@@ -235,6 +235,120 @@ int translate_sockopt(int g_level, int g_opt, int* h_level, int* h_opt,
 
 }  // namespace
 
+int64_t net_syscall(uint64_t number, const uint64_t* args) {
+    auto sys_rc = [](int64_t rc) -> int64_t {
+        return rc < 0 ? -static_cast<int64_t>(darwin_to_linux_errno(errno)) : rc;
+    };
+    switch (number) {
+        case 198: {  // __NR_socket
+            const int h_af = guest_to_host_af(static_cast<int>(args[0]));
+            if (h_af < 0) return -static_cast<int64_t>(darwin_to_linux_errno(EAFNOSUPPORT));
+            const uint64_t gtype = args[1];
+            const int fd = resource_limits::make_socket(h_af, static_cast<int>(gtype & 0x0f),
+                                                        static_cast<int>(args[2]));
+            if (fd >= 0) apply_socket_flags(fd, gtype);
+            return sys_rc(fd);
+        }
+        case 199: {  // __NR_socketpair
+            const int h_af = guest_to_host_af(static_cast<int>(args[0]));
+            if (h_af != AF_UNIX) return -static_cast<int64_t>(darwin_to_linux_errno(EAFNOSUPPORT));
+            auto* pair = reinterpret_cast<int*>(args[3]);
+            if (!pair) return -static_cast<int64_t>(darwin_to_linux_errno(EFAULT));
+            const uint64_t gtype = args[1];
+            const int rc = resource_limits::socket_pair(AF_UNIX, static_cast<int>(gtype & 0x0f),
+                                                        static_cast<int>(args[2]), pair);
+            if (rc == 0) {
+                apply_socket_flags(pair[0], gtype);
+                apply_socket_flags(pair[1], gtype);
+            }
+            return sys_rc(rc);
+        }
+        case 200: {  // __NR_bind
+            sockaddr_storage ss{};
+            socklen_t slen = 0;
+            if (!guest_to_host_sockaddr(reinterpret_cast<const void*>(args[1]),
+                                        static_cast<socklen_t>(args[2]), &ss, &slen)) {
+                return sys_rc(-1);
+            }
+            return sys_rc(bind(static_cast<int>(args[0]),
+                               reinterpret_cast<const sockaddr*>(&ss), slen));
+        }
+        case 201:  // __NR_listen
+            return sys_rc(listen(static_cast<int>(args[0]), static_cast<int>(args[1])));
+        case 202:  // __NR_accept
+        case 242: {  // __NR_accept4
+            sockaddr_storage ss{};
+            socklen_t slen = sizeof(ss);
+            const bool want_addr = args[1] != 0 && args[2] != 0;
+            const int fd = resource_limits::accept_connection(
+                static_cast<int>(args[0]),
+                want_addr ? reinterpret_cast<sockaddr*>(&ss) : nullptr,
+                want_addr ? &slen : nullptr);
+            if (fd >= 0) {
+                apply_socket_flags(fd, number == 242 ? args[3] : 0);
+                if (want_addr) {
+                    write_guest_sockaddr(ss, slen, reinterpret_cast<void*>(args[1]),
+                                         reinterpret_cast<socklen_t*>(args[2]));
+                }
+            }
+            return sys_rc(fd);
+        }
+        case 203: {  // __NR_connect
+            sockaddr_storage ss{};
+            socklen_t slen = 0;
+            if (!guest_to_host_sockaddr(reinterpret_cast<const void*>(args[1]),
+                                        static_cast<socklen_t>(args[2]), &ss, &slen)) {
+                return sys_rc(-1);
+            }
+            return sys_rc(connect(static_cast<int>(args[0]),
+                                  reinterpret_cast<const sockaddr*>(&ss), slen));
+        }
+        case 204:  // __NR_getsockname
+        case 205: {  // __NR_getpeername
+            sockaddr_storage ss{};
+            socklen_t slen = sizeof(ss);
+            const int rc = (number == 204)
+                ? getsockname(static_cast<int>(args[0]), reinterpret_cast<sockaddr*>(&ss), &slen)
+                : getpeername(static_cast<int>(args[0]), reinterpret_cast<sockaddr*>(&ss), &slen);
+            if (rc == 0) {
+                write_guest_sockaddr(ss, slen, reinterpret_cast<void*>(args[1]),
+                                     reinterpret_cast<socklen_t*>(args[2]));
+            }
+            return sys_rc(rc);
+        }
+        case 206: {  // __NR_sendto
+            sockaddr_storage ss{};
+            socklen_t slen = 0;
+            const bool has_dest = args[4] != 0 && args[5] != 0;
+            if (has_dest && !guest_to_host_sockaddr(reinterpret_cast<const void*>(args[4]),
+                                                    static_cast<socklen_t>(args[5]), &ss, &slen)) {
+                return sys_rc(-1);
+            }
+            return sys_rc(sendto(static_cast<int>(args[0]), reinterpret_cast<const void*>(args[1]),
+                                 args[2], translate_msg_flags(args[3]),
+                                 has_dest ? reinterpret_cast<const sockaddr*>(&ss) : nullptr, slen));
+        }
+        case 207: {  // __NR_recvfrom
+            sockaddr_storage ss{};
+            socklen_t slen = sizeof(ss);
+            const bool want_src = args[4] != 0 && args[5] != 0;
+            const ssize_t rc = recvfrom(static_cast<int>(args[0]), reinterpret_cast<void*>(args[1]),
+                                        args[2], translate_msg_flags(args[3]),
+                                        want_src ? reinterpret_cast<sockaddr*>(&ss) : nullptr,
+                                        want_src ? &slen : nullptr);
+            if (rc >= 0 && want_src) {
+                write_guest_sockaddr(ss, slen, reinterpret_cast<void*>(args[4]),
+                                     reinterpret_cast<socklen_t*>(args[5]));
+            }
+            return sys_rc(rc);
+        }
+        case 210:  // __NR_shutdown
+            return sys_rc(shutdown(static_cast<int>(args[0]), static_cast<int>(args[1])));
+        default:
+            return -38;  // -ENOSYS
+    }
+}
+
 void install_net(Rewriter& engine, Imports& imports) {
     auto bind_fn = [&](const char* name, Import fn) {
         imports[name] = engine.add_import(std::move(fn));

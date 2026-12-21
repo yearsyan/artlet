@@ -29,6 +29,137 @@ std::unordered_map<uintptr_t, translate::JniShorty> methods;
 thread_local JNIEnv guest_env{&functions};
 thread_local JNIEnv* host_env = nullptr;
 
+char class_obj_to_shorty_char(JNIEnv* env, jclass cls_obj, jmethodID class_get_name, bool allow_void) {
+    if (!cls_obj || !class_get_name) return 'L';
+    auto name_obj = static_cast<jstring>(env->CallObjectMethod(cls_obj, class_get_name));
+    if (env->ExceptionCheck() || !name_obj) {
+        env->ExceptionClear();
+        return 'L';
+    }
+    const char* utf = env->GetStringUTFChars(name_obj, nullptr);
+    char out = 'L';
+    if (utf) {
+        if (std::strcmp(utf, "boolean") == 0) out = 'Z';
+        else if (std::strcmp(utf, "byte") == 0) out = 'B';
+        else if (std::strcmp(utf, "char") == 0) out = 'C';
+        else if (std::strcmp(utf, "short") == 0) out = 'S';
+        else if (std::strcmp(utf, "int") == 0) out = 'I';
+        else if (std::strcmp(utf, "long") == 0) out = 'J';
+        else if (std::strcmp(utf, "float") == 0) out = 'F';
+        else if (std::strcmp(utf, "double") == 0) out = 'D';
+        else if (allow_void && std::strcmp(utf, "void") == 0) out = 'V';
+        env->ReleaseStringUTFChars(name_obj, utf);
+    }
+    env->DeleteLocalRef(name_obj);
+    return out;
+}
+
+std::string extract_shorty_from_executable(JNIEnv* env, jobject executable) {
+    if (!env || !executable || env->ExceptionCheck()) return {};
+    if (env->PushLocalFrame(32) != JNI_OK) {
+        env->ExceptionClear();
+        return {};
+    }
+    std::string shorty;
+    do {
+        jclass exec_cls = env->FindClass("java/lang/reflect/Executable");
+        jclass method_cls = env->FindClass("java/lang/reflect/Method");
+        jclass class_cls = env->FindClass("java/lang/Class");
+        if (env->ExceptionCheck() || !exec_cls || !method_cls || !class_cls) {
+            env->ExceptionClear();
+            break;
+        }
+        jmethodID get_param_types = env->GetMethodID(exec_cls, "getParameterTypes", "()[Ljava/lang/Class;");
+        jmethodID get_return_type = env->GetMethodID(method_cls, "getReturnType", "()Ljava/lang/Class;");
+        jmethodID class_get_name = env->GetMethodID(class_cls, "getName", "()Ljava/lang/String;");
+        if (env->ExceptionCheck() || !get_param_types || !get_return_type || !class_get_name) {
+            env->ExceptionClear();
+            break;
+        }
+        char ret_ch = 'V';
+        if (env->IsInstanceOf(executable, method_cls)) {
+            auto ret_cls = static_cast<jclass>(env->CallObjectMethod(executable, get_return_type));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                break;
+            }
+            ret_ch = class_obj_to_shorty_char(env, ret_cls, class_get_name, /*allow_void=*/true);
+        }
+        auto params = static_cast<jobjectArray>(env->CallObjectMethod(executable, get_param_types));
+        if (env->ExceptionCheck() || !params) {
+            env->ExceptionClear();
+            break;
+        }
+        const jsize n = env->GetArrayLength(params);
+        shorty.reserve(static_cast<size_t>(n) + 1);
+        shorty.push_back(ret_ch);
+        for (jsize idx = 0; idx < n; ++idx) {
+            auto pcls = static_cast<jclass>(env->GetObjectArrayElement(params, idx));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                shorty.clear();
+                break;
+            }
+            shorty.push_back(class_obj_to_shorty_char(env, pcls, class_get_name, /*allow_void=*/false));
+            env->DeleteLocalRef(pcls);
+        }
+    } while (false);
+    env->PopLocalFrame(nullptr);
+    return shorty;
+}
+
+bool resolve_or_reflect_shorty(JNIEnv* env, jclass cls_hint, jobject obj_hint,
+                               uintptr_t mid_key, bool prefer_static, translate::JniShorty* out) {
+    {
+        std::lock_guard lock(method_mu);
+        auto it = methods.find(mid_key);
+        if (it != methods.end()) {
+            *out = it->second;
+            return true;
+        }
+    }
+    if (!env || !mid_key || env->ExceptionCheck()) return false;
+    if (env->PushLocalFrame(16) != JNI_OK) {
+        env->ExceptionClear();
+        return false;
+    }
+    bool ok = false;
+    jclass cls = cls_hint;
+    if (!cls && obj_hint) {
+        cls = env->GetObjectClass(obj_hint);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            cls = nullptr;
+        }
+    }
+    if (cls) {
+        auto mid = reinterpret_cast<jmethodID>(mid_key);
+        for (jboolean is_static : {prefer_static ? JNI_TRUE : JNI_FALSE,
+                                   prefer_static ? JNI_FALSE : JNI_TRUE}) {
+            jobject reflected = env->ToReflectedMethod(cls, mid, is_static);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                reflected = nullptr;
+            }
+            if (reflected) {
+                std::string shorty_str = extract_shorty_from_executable(env, reflected);
+                if (!shorty_str.empty()) {
+                    auto parsed = translate::parse_jni_descriptor_or_shorty(shorty_str.c_str());
+                    if (parsed.valid()) {
+                        std::lock_guard lock(method_mu);
+                        methods[mid_key] = parsed;
+                        *out = std::move(parsed);
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    env->PopLocalFrame(nullptr);
+    return ok;
+}
+
 bool get_env(Registers& r, std::string&) {
     if (!host_vm) {
         r.x[0] = uint64_t(JNI_EDETACHED);
@@ -193,12 +324,16 @@ Jni::Jni(Rewriter& rewriter) : engine_(rewriter) {
             continue;
         bool nonvirtual = i >= index(offsetof(Table, CallNonvirtualObjectMethod)) &&
                           i <= index(offsetof(Table, CallNonvirtualVoidMethodA));
+        bool is_new_object = i >= index(offsetof(Table, NewObject)) && i <= index(offsetof(Table, NewObjectA));
+        bool is_static_call = i >= index(offsetof(Table, CallStaticObjectMethod)) &&
+                              i <= index(offsetof(Table, CallStaticVoidMethodA));
+        bool is_from_reflected = i == index(offsetof(Table, FromReflectedMethod));
         int variant = 2;
-        if (i >= index(offsetof(Table, NewObject)) && i <= index(offsetof(Table, NewObjectA)))
+        if (is_new_object)
             variant = int(i - index(offsetof(Table, NewObject)));
         if (i >= index(offsetof(Table, CallObjectMethod)) && i <= index(offsetof(Table, CallNonvirtualVoidMethodA)))
             variant = int((i - index(offsetof(Table, CallObjectMethod))) % 3);
-        if (i >= index(offsetof(Table, CallStaticObjectMethod)) && i <= index(offsetof(Table, CallStaticVoidMethodA)))
+        if (is_static_call)
             variant = int((i - index(offsetof(Table, CallStaticObjectMethod))) % 3);
         auto token = engine_.add_import([=](Registers& r, std::string& error) {
             if (!Jni::current_env()) {
@@ -215,14 +350,17 @@ Jni::Jni(Rewriter& rewriter) : engine_(rewriter) {
             std::vector<jvalue> vals;
             if (variant != 2) {
                 unsigned method = nonvirtual ? 3 : 2;
+                jclass cls_hint = (is_new_object || is_static_call)
+                                      ? reinterpret_cast<jclass>(r.x[1])
+                                      : (nonvirtual ? reinterpret_cast<jclass>(r.x[2]) : nullptr);
+                jobject obj_hint = (!is_new_object && !is_static_call)
+                                       ? reinterpret_cast<jobject>(r.x[1])
+                                       : nullptr;
                 translate::JniShorty sig;
-                {
-                    std::lock_guard lock(method_mu);
-                    auto it = methods.find(r.x[method]);
-                    if (it == methods.end()) {
-                        error = "JNI variadic invocation missing method descriptor"; return false;
-                    }
-                    sig = it->second;
+                if (!resolve_or_reflect_shorty(host_env, cls_hint, obj_hint, r.x[method],
+                                               is_static_call, &sig)) {
+                    error = "JNI variadic invocation missing method descriptor";
+                    return false;
                 }
                 unsigned arg = method + 1;
                 auto cursor = variant == 1
@@ -234,6 +372,7 @@ Jni::Jni(Rewriter& rewriter) : engine_(rewriter) {
             bool lookup = i == index(offsetof(Table, GetMethodID)) ||
                           i == index(offsetof(Table, GetStaticMethodID));
             auto* sig = lookup ? reinterpret_cast<const char*>(r.x[3]) : nullptr;
+            jobject reflected_exec = is_from_reflected ? reinterpret_cast<jobject>(r.x[1]) : nullptr;
             if (trace && lookup)
                 std::fprintf(stderr, "[jni] %s %s\n", reinterpret_cast<const char*>(r.x[2]), sig);
             r.x[0] = uintptr_t(host_env);
@@ -241,6 +380,15 @@ Jni::Jni(Rewriter& rewriter) : engine_(rewriter) {
             if (lookup && r.x[0] && sig) {
                 std::lock_guard lock(method_mu);
                 methods[r.x[0]] = translate::parse_jni_descriptor_or_shorty(sig);
+            } else if (is_from_reflected && r.x[0] && reflected_exec) {
+                std::string shorty_str = extract_shorty_from_executable(host_env, reflected_exec);
+                if (!shorty_str.empty()) {
+                    auto parsed = translate::parse_jni_descriptor_or_shorty(shorty_str.c_str());
+                    if (parsed.valid()) {
+                        std::lock_guard lock(method_mu);
+                        methods[r.x[0]] = std::move(parsed);
+                    }
+                }
             }
             return true;
         });

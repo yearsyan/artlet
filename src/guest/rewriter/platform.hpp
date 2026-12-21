@@ -10,6 +10,7 @@ void install_android_imports(Rewriter& engine, Imports& imports);
 void install_threads(Rewriter& engine, Imports& imports);
 void set_io_root(const std::string& lib64);
 int64_t io_syscall(uint64_t number, const uint64_t* args);
+int64_t net_syscall(uint64_t number, const uint64_t* args);
 int64_t vm_syscall(Rewriter& engine, uint64_t number, const uint64_t* args);
 void install_io(Rewriter& engine, Imports& imports);
 void install_net(Rewriter& engine, Imports& imports);
