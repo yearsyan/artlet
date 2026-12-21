@@ -82,7 +82,10 @@ Lmiss:
 _artlet_a64_exit:
     // Generated exit has pushed guest x16/x17, then put its Edge in x16.
     // Save all guest state before using the Darwin C ABI, including LR and NZCV.
-    sub sp, sp, #800
+    sub sp, sp, #816
+    str xzr, [sp, #800]
+Lexit_common:
+    str xzr, [sp, #808]
     stp x0, x1, [sp]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -92,8 +95,8 @@ _artlet_a64_exit:
     stp x12, x13, [sp, #96]
     stp x14, x15, [sp, #112]
     mov x1, x16
-    ldr x16, [sp, #800]
-    ldr x17, [sp, #808]
+    ldr x16, [sp, #816]
+    ldr x17, [sp, #824]
     stp x16, x17, [sp, #128]
     stp xzr, x19, [sp, #144]
     stp x20, x21, [sp, #160]
@@ -170,10 +173,10 @@ _artlet_a64_exit:
     br x16
 Lnormal:
     ldr x17, [sp, #128]
-    str x17, [sp, #800]
+    str x17, [sp, #816]
     ldr x17, [sp, #136]
-    str x17, [sp, #808]
-    add sp, sp, #800
+    str x17, [sp, #824]
+    add sp, sp, #816
     br x16 // resume prefix restores x16/x17 before executing guest code
 
 Lreturn:
@@ -196,6 +199,45 @@ Lreturn:
     msr fpsr, x10
     add sp, sp, #176
     ret
+
+.p2align 4
+.globl _artlet_a64_exit_unaligned
+.private_extern _artlet_a64_exit_unaligned
+_artlet_a64_exit_unaligned:
+    // Re-entered from the SIGBUS alignment handler after sigreturn with sp aligned
+    // below the 128-byte guest red zone and x16 = UnalignedTrap* {x16, x17, sp, edge}.
+    ldr x17, [x16]
+    str x17, [sp]
+    ldr x17, [x16, #8]
+    str x17, [sp, #8]
+    ldr x16, [x16, #24]
+    b _artlet_a64_exit
+
+.p2align 4
+.globl _artlet_a64_return_unaligned
+.private_extern _artlet_a64_return_unaligned
+_artlet_a64_return_unaligned:
+    // Fast path for unaligned-SP returns: sp has been aligned down by pad and
+    // guest x16/x17 saved at [sp, #0..15]; x16 = RetStubMeta* {slot(+0), edge(+8), handler(+16), pad(+24)}.
+    // Keep NZCV intact so outlined LDXR..RET..STXR sequences preserve their exclusive reservation.
+    ldr x17, [x16]
+    ldar x17, [x17]
+    cbz x17, Lret_unaligned_miss
+    str x15, [sp, #-16]!
+    ldr x15, [x17]
+    eor x15, x15, x30
+    cbnz x15, Lret_unaligned_miss_pop
+    ldr x17, [x17, #8]
+    ldr x15, [sp], #16
+    br x17
+Lret_unaligned_miss_pop:
+    ldr x15, [sp], #16
+Lret_unaligned_miss:
+    sub sp, sp, #816
+    ldr w17, [x16, #24]
+    str x17, [sp, #800]
+    ldr x16, [x16, #8]
+    b Lexit_common
 
 .p2align 4
 .globl _artlet_a64_native

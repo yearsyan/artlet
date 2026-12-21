@@ -12,10 +12,12 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <cstdlib>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/ucontext.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -30,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace artlet::guest::a64 {
 namespace {
@@ -37,20 +40,248 @@ namespace {
 constexpr size_t kCapacity = 120u << 20; // within a single B immediate range
 
 extern "C" Result artlet_a64_enter(const Arguments*, void*, uintptr_t*);
+extern "C" void artlet_a64_exit_unaligned();
+extern "C" void artlet_a64_return_unaligned();
 static_assert(sizeof(Arguments) == 144 && offsetof(Arguments, stack) == 128 &&
               offsetof(Arguments, slots) == 136);
 static_assert(offsetof(Registers, resume_sp) == 248 &&
               offsetof(Registers, nzcv) == 256 && offsetof(Registers, host_sp) == 280 &&
-              offsetof(Registers, q) == 288 && sizeof(Registers) == 800);
+              offsetof(Registers, q) == 288 && offsetof(Registers, guest_sp_pad) == 800 &&
+              sizeof(Registers) == 816);
+
+constexpr uint32_t kRetUnalignedMagic = 0x52455455u; // 'RETU'
+
+struct UnalignedTrap {
+    static constexpr uint32_t kNone = 0;
+    static constexpr uint32_t kEdge = 1;
+    static constexpr uint32_t kLiteral = 2;
+    static constexpr uint32_t kRetMismatch = 3;
+
+    uint64_t x16 = 0;
+    uint64_t x17 = 0;
+    uint64_t guest_sp = 0;
+    uint64_t edge = 0;
+    uint32_t kind = kNone;
+};
+static_assert(offsetof(UnalignedTrap, x16) == 0 && offsetof(UnalignedTrap, x17) == 8 &&
+              offsetof(UnalignedTrap, guest_sp) == 16 && offsetof(UnalignedTrap, edge) == 24);
 
 struct Invocation {
     Rewriter::Impl& engine;
     std::string& error;
     uintptr_t host_sp = 0;
+    uintptr_t arena_base = 0;
     uint64_t x18 = 0;
     uint64_t saved = 0;
+    UnalignedTrap trap{};
 };
 thread_local Invocation* current;
+
+// Async-signal-safe per-thread Invocation lookup via pthread TSD (read-only from tpidrro_el0)
+// for SIGBUS / BUS_ADRALN recovery on unaligned guest SP exits and literal-load spills.
+std::atomic<bool> g_inv_key_ready{false};
+pthread_key_t g_inv_key{};
+std::once_flag g_inv_key_once;
+std::once_flag g_sigbus_once;
+struct sigaction g_prev_sigbus{};
+std::atomic<bool> g_prev_sigbus_reset{false};
+
+struct ArtSigchainAction {
+    bool (*sc_sigaction)(int, siginfo_t*, void*);
+    sigset_t sc_mask;
+    uint64_t sc_flags;
+};
+static_assert(sizeof(ArtSigchainAction) == 24 && offsetof(ArtSigchainAction, sc_mask) == 8 &&
+              offsetof(ArtSigchainAction, sc_flags) == 16);
+
+using AddSpecialSignalHandlerFnPtr = void (*)(int, ArtSigchainAction*);
+std::atomic<AddSpecialSignalHandlerFnPtr> g_art_sigchain_add{nullptr};
+
+void init_signal_invocation_key() {
+    std::call_once(g_inv_key_once, [] {
+        if (pthread_key_create(&g_inv_key, nullptr) == 0) {
+            g_inv_key_ready.store(true, std::memory_order_release);
+        }
+    });
+}
+
+bool set_signal_invocation(Invocation* inv, std::string& error) {
+    init_signal_invocation_key();
+    if (!g_inv_key_ready.load(std::memory_order_acquire) ||
+        pthread_setspecific(g_inv_key, inv) != 0) {
+        error = "cannot configure thread-local rewriter signal state";
+        return false;
+    }
+    return true;
+}
+
+void restore_signal_invocation(Invocation* prev) noexcept {
+    if (g_inv_key_ready.load(std::memory_order_acquire)) {
+        pthread_setspecific(g_inv_key, prev);
+    }
+}
+
+Invocation* get_signal_invocation() noexcept {
+    if (!g_inv_key_ready.load(std::memory_order_acquire)) return nullptr;
+    return static_cast<Invocation*>(pthread_getspecific(g_inv_key));
+}
+
+bool match_spilled_literal_load(const uint32_t* code, size_t max_words, size_t& load_words) noexcept {
+    if (max_words < 4 || code[0] != 0xa9b747f0u) return false;
+    // code[1] = MOVZ x16, #imm16
+    if ((code[1] & 0xffe0001fu) != 0xd2800010u) return false;
+    size_t i = 2;
+    // 0..3 MOVK x16, #imm16, LSL #(16*n)
+    while (i < max_words && i <= 4 && (code[i] & 0xff80001fu) == 0xf2800010u) ++i;
+    if (i + 1 >= max_words) return false;
+    const uint32_t ldr_op = code[i] & 0xffffffe0u;
+    const bool valid_ldr =
+        ldr_op == (0xb9400000u | (16u << 5)) || // ldr Wt, [x16]
+        ldr_op == (0xf9400000u | (16u << 5)) || // ldr Xt, [x16]
+        ldr_op == (0xb9800000u | (16u << 5)) || // ldrsw Xt, [x16]
+        ldr_op == (0xbd400000u | (16u << 5)) || // ldr St, [x16]
+        ldr_op == (0xfd400000u | (16u << 5)) || // ldr Dt, [x16]
+        ldr_op == (0x3dc00000u | (16u << 5));   // ldr Qt, [x16]
+    if (!valid_ldr || code[i + 1] != 0xa8c947f0u) return false;
+    load_words = i;
+    return true;
+}
+
+// AArch64 hardware permits unaligned SP across arithmetic and branches as long as
+// guest code never uses [sp] directly (e.g. libhevc's `sub sp, sp, #0x84`).
+// Rewriter exits and spilled literal loads push x16/x17 onto guest SP (`kPushIp`),
+// raising SIGBUS / BUS_ADRALN when SP is misaligned. Redirect cleanly to
+// `_artlet_a64_exit_unaligned` without writing to stack memory inside the signal
+// handler (preserving XNU's live signal frame when no sigaltstack is active).
+bool handle_unaligned_sp_sigbus(int sig, siginfo_t* info, void* uctx_raw) noexcept {
+    if (sig != SIGBUS || !info || info->si_code != BUS_ADRALN || !uctx_raw) return false;
+    auto* uctx = static_cast<ucontext_t*>(uctx_raw);
+    if (!uctx->uc_mcontext) return false;
+    auto& ss = uctx->uc_mcontext->__ss;
+    const uintptr_t pc = static_cast<uintptr_t>(ss.__pc);
+    const uintptr_t sp = static_cast<uintptr_t>(ss.__sp);
+    if (sp < 0x10000 || (sp & 15u) == 0 || (pc & 3u) != 0) return false;
+
+    Invocation* inv = get_signal_invocation();
+    if (!inv || !inv->arena_base || inv->trap.guest_sp != 0) return false;
+    if (pc < inv->arena_base || pc >= inv->arena_base + kCapacity) return false;
+    const size_t avail_bytes = (inv->arena_base + kCapacity) - pc;
+    if (avail_bytes < 16) return false;
+
+    const auto* code = reinterpret_cast<const uint32_t*>(pc);
+    if (code[0] != 0xa9b747f0u) return false;
+
+    uint64_t guest_sp = sp;
+    uint64_t edge_or_pc = 0;
+    uint32_t kind = UnalignedTrap::kNone;
+
+    if (avail_bytes >= 40 && code[1] == 0x10000070u &&
+        code[2] == 0x580000d1u && code[3] == 0xd61f0220u) {
+        // Standard edge() exit stub: kPushIp; adr x16, .+12; ldr x17, .+24; br x17
+        edge_or_pc = pc + 16;
+        kind = UnalignedTrap::kEdge;
+    } else if (avail_bytes >= 52 && code[1] == 0x10000090u &&
+               code[2] == 0xf9400a11u && code[3] == 0xd61f0220u &&
+               code[12] == kRetUnalignedMagic && code[11] >= 1u && code[11] <= 15u) {
+        // Unaligned return stub whose cached pad differs from the caller's alignment.
+        // Undo word 0's `sub sp, sp, #stub_pad` to recover the exact caller SP.
+        guest_sp = sp + code[11];
+        std::memcpy(&edge_or_pc, code + 7, sizeof(edge_or_pc));
+        kind = UnalignedTrap::kRetMismatch;
+    } else {
+        size_t load_words = 0;
+        if (!match_spilled_literal_load(code, avail_bytes / 4, load_words)) return false;
+        edge_or_pc = pc;
+        kind = UnalignedTrap::kLiteral;
+    }
+
+    inv->trap.x16 = ss.__x[16];
+    inv->trap.x17 = ss.__x[17];
+    inv->trap.guest_sp = guest_sp;
+    inv->trap.edge = edge_or_pc;
+    inv->trap.kind = kind;
+
+    ss.__sp = (guest_sp - Registers::kExitFrameBytes) & ~uintptr_t(15);
+    ss.__x[16] = reinterpret_cast<uintptr_t>(&inv->trap);
+    ss.__pc = reinterpret_cast<uintptr_t>(&artlet_a64_exit_unaligned);
+    return true;
+}
+
+void posix_sigbus_handler(int sig, siginfo_t* info, void* uctx) {
+    if (handle_unaligned_sp_sigbus(sig, info, uctx)) return;
+    // On Darwin sa_handler and sa_sigaction share a union; check special dispositions first.
+    const bool prev_is_special =
+        g_prev_sigbus.sa_handler == SIG_DFL ||
+        g_prev_sigbus.sa_handler == SIG_IGN ||
+        g_prev_sigbus.sa_handler == nullptr;
+    if (!prev_is_special) {
+        bool invoke = true;
+        if (g_prev_sigbus.sa_flags & SA_RESETHAND) {
+            invoke = !g_prev_sigbus_reset.exchange(true, std::memory_order_acq_rel);
+        } else if (g_prev_sigbus_reset.load(std::memory_order_acquire)) {
+            invoke = false;
+        }
+        if (invoke) {
+            if (g_prev_sigbus.sa_flags & SA_SIGINFO) {
+                g_prev_sigbus.sa_sigaction(sig, info, uctx);
+            } else {
+                g_prev_sigbus.sa_handler(sig);
+            }
+            return;
+        }
+    } else if (!g_prev_sigbus_reset.load(std::memory_order_acquire) &&
+               g_prev_sigbus.sa_handler == SIG_IGN) {
+        return;
+    }
+
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    ::sigaction(SIGBUS, &dfl, nullptr);
+    sigset_t unblock{};
+    sigemptyset(&unblock);
+    sigaddset(&unblock, SIGBUS);
+    pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
+    pthread_kill(pthread_self(), SIGBUS);
+}
+
+void install_unaligned_sp_sigbus_handler() {
+    init_signal_invocation_key();
+    std::call_once(g_sigbus_once, [] {
+        if (auto* add_special = g_art_sigchain_add.load(std::memory_order_acquire)) {
+            ArtSigchainAction sa{};
+            sa.sc_sigaction = &handle_unaligned_sp_sigbus;
+            // ART's sigchain installs sc_mask via SIG_SETMASK; keep all non-crash signals
+            // (including ART-blocked SIGQUIT/SIGUSR1) masked while our handler runs.
+            sigfillset(&sa.sc_mask);
+            sigdelset(&sa.sc_mask, SIGSEGV);
+            sigdelset(&sa.sc_mask, SIGBUS);
+            sigdelset(&sa.sc_mask, SIGILL);
+            sigdelset(&sa.sc_mask, SIGABRT);
+            sigdelset(&sa.sc_mask, SIGFPE);
+            sa.sc_flags = 0;
+            add_special(SIGBUS, &sa);
+            return;
+        }
+        ::sigaction(SIGBUS, nullptr, &g_prev_sigbus);
+        const bool has_prev_handler =
+            g_prev_sigbus.sa_handler != SIG_DFL &&
+            g_prev_sigbus.sa_handler != SIG_IGN &&
+            g_prev_sigbus.sa_handler != nullptr;
+        struct sigaction act{};
+        act.sa_sigaction = &posix_sigbus_handler;
+        if (has_prev_handler) {
+            act.sa_mask = g_prev_sigbus.sa_mask;
+            act.sa_flags =
+                (g_prev_sigbus.sa_flags & (SA_RESTART | SA_NODEFER | SA_NOCLDSTOP | SA_NOCLDWAIT)) |
+                SA_SIGINFO | SA_ONSTACK;
+        } else {
+            sigemptyset(&act.sa_mask);
+            act.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        }
+        ::sigaction(SIGBUS, &act, nullptr);
+    });
+}
 // A distinct per-thread Android thread pointer for initial-exec loads. This
 // does not implement the dynamic ELF TLS module table.
 alignas(16) thread_local uintptr_t slots[32]{};
@@ -149,6 +380,8 @@ class Arena {
 public:
     ~Arena() { if (base_) munmap(base_, kCapacity); }
 
+    uintptr_t base() const noexcept { return published_base_.load(std::memory_order_acquire); }
+
     uint32_t* publish(const Code& words, std::string& error) {
         if (!base_) {
             // Virtualized macOS ARM64 guests (e.g. Apple Virtualization.framework VMs)
@@ -162,6 +395,8 @@ public:
                 return nullptr;
             }
             base_ = static_cast<uint8_t*>(p);
+            published_base_.store(reinterpret_cast<uintptr_t>(base_), std::memory_order_release);
+            install_unaligned_sp_sigbus_handler();
         }
         const size_t bytes = words.size() * sizeof(uint32_t);
         const size_t size = (bytes + 15) & ~size_t(15);
@@ -184,6 +419,111 @@ public:
         return reinterpret_cast<uint32_t*>(addr);
     }
 
+    uint8_t* alloc_aligned(size_t size, std::string& error) {
+        if (auto slot = free_.find(size); slot != free_.end()) {
+            uint8_t* addr = slot->second;
+            free_.erase(slot);
+            return addr;
+        }
+        if (size > kCapacity - used) {
+            error = "AArch64 code cache full";
+            return nullptr;
+        }
+        uint8_t* addr = base_ + used;
+        used += size;
+        return addr;
+    }
+
+    // Publish a 16-byte resume stub (`kPopIp; add sp, sp, #pad; b target_body`)
+    // that restores an unaligned guest SP after an aligned exit without touching NZCV.
+    uint32_t* publish_unaligned_stub(uint32_t* target_body, unsigned pad, std::string& error) {
+        if (!base_ || pad == 0 || pad >= 16) return nullptr;
+        constexpr size_t kStubSize = 16;
+        uint8_t* addr = alloc_aligned(kStubSize, error);
+        if (!addr) return nullptr;
+        auto* stub = reinterpret_cast<uint32_t*>(addr);
+        const auto disp = (reinterpret_cast<intptr_t>(target_body) -
+                           reinterpret_cast<intptr_t>(stub + 2)) / 4;
+        if (disp < -(1LL << 25) || disp >= (1LL << 25)) {
+            free_.emplace(kStubSize, addr);
+            error = "AArch64 unaligned resume target out of branch range";
+            return nullptr;
+        }
+        const uint32_t words[4] = {
+            0xa8c947f0u,                                   // ldp x16, x17, [sp], #144
+            0x910003ffu | (pad << 10),                     // add sp, sp, #pad
+            0x14000000u | (uint32_t(disp) & 0x03ffffffu),  // b target_body
+            0xd503201fu,                                   // nop
+        };
+        if (write_protect_) pthread_jit_write_protect_np(0);
+        std::memcpy(addr, words, sizeof(words));
+        if (write_protect_) pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(addr, sizeof(words));
+        return stub;
+    }
+
+    // Publish a 32-byte stub executing a spilled literal load (`movz/movk x16; ldr [x16]`)
+    // in normal context on aligned SP, then restoring x16/x17 and the unaligned SP.
+    uint32_t* publish_unaligned_literal_stub(const uint32_t* kpush_code, size_t load_words,
+                                             unsigned pad, std::string& error) {
+        if (!base_ || pad == 0 || pad >= 16 || load_words < 2 || load_words > 5) return nullptr;
+        constexpr size_t kStubSize = 32;
+        uint8_t* addr = alloc_aligned(kStubSize, error);
+        if (!addr) return nullptr;
+        auto* stub = reinterpret_cast<uint32_t*>(addr);
+        const uint32_t* resume_pc = kpush_code + load_words + 2;
+        const size_t branch_idx = load_words + 2;
+        const auto disp = (reinterpret_cast<intptr_t>(resume_pc) -
+                           reinterpret_cast<intptr_t>(stub + branch_idx)) / 4;
+        if (disp < -(1LL << 25) || disp >= (1LL << 25)) {
+            free_.emplace(kStubSize, addr);
+            error = "AArch64 unaligned literal resume target out of branch range";
+            return nullptr;
+        }
+        uint32_t words[8];
+        for (uint32_t& w : words) w = 0xd503201fu; // nop
+        for (size_t i = 0; i < load_words; ++i) words[i] = kpush_code[i + 1];
+        words[load_words]     = 0xa8c947f0u;                                  // ldp x16, x17, [sp], #144
+        words[load_words + 1] = 0x910003ffu | (pad << 10);                    // add sp, sp, #pad
+        words[branch_idx]     = 0x14000000u | (uint32_t(disp) & 0x03ffffffu); // b resume_pc
+        if (write_protect_) pthread_jit_write_protect_np(0);
+        std::memcpy(addr, words, sizeof(words));
+        if (write_protect_) pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(addr, sizeof(words));
+        return stub;
+    }
+
+    // Publish a 64-byte signal-free fast-path return stub for an (edge, pad) pair.
+    // The stub reads an atomic RetTarget* slot in host memory so polymorphic return
+    // targets update lock-free without allocating new JIT stubs.
+    uint32_t* publish_unaligned_ret_stub(const Edge* edge, const void* target_slot,
+                                         unsigned pad, std::string& error) {
+        if (!base_ || pad == 0 || pad >= 16) return nullptr;
+        constexpr size_t kStubSize = 64;
+        uint8_t* addr = alloc_aligned(kStubSize, error);
+        if (!addr) return nullptr;
+        uint32_t words[16]{};
+        words[0] = 0xd10003ffu | (pad << 10);  // sub sp, sp, #pad
+        words[1] = 0xa9b747f0u;                // stp x16, x17, [sp, #-144]!
+        words[2] = 0x10000090u;                // adr x16, .+16 -> +0x18 (words[6])
+        words[3] = 0xf9400a11u;                // ldr x17, [x16, #16] -> handler (words[10..11])
+        words[4] = 0xd61f0220u;                // br x17
+        words[5] = 0xd503201fu;                // nop
+        const uint64_t slot_ptr = reinterpret_cast<uintptr_t>(target_slot);
+        const uint64_t edge_ptr = reinterpret_cast<uintptr_t>(edge);
+        const uint64_t handler_ptr = reinterpret_cast<uintptr_t>(&artlet_a64_return_unaligned);
+        std::memcpy(&words[6],  &slot_ptr,    sizeof(slot_ptr));
+        std::memcpy(&words[8],  &edge_ptr,    sizeof(edge_ptr));
+        std::memcpy(&words[10], &handler_ptr, sizeof(handler_ptr));
+        words[12] = pad;
+        words[13] = kRetUnalignedMagic;
+        if (write_protect_) pthread_jit_write_protect_np(0);
+        std::memcpy(addr, words, sizeof(words));
+        if (write_protect_) pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(addr, sizeof(words));
+        return reinterpret_cast<uint32_t*>(addr);
+    }
+
     // One aligned B -> B transition. Other threads can safely finish the old exit.
     bool link(const Edge* edge, uint32_t* body) {
         auto* slot = reinterpret_cast<uint32_t*>(const_cast<Edge*>(edge)) - 5;
@@ -197,6 +537,22 @@ public:
         if (write_protect_) pthread_jit_write_protect_np(1);
         sys_icache_invalidate(slot, 4);
         links_.push_back(slot);
+        return true;
+    }
+
+    // Atomically retarget an already-linked B slot (or reset it to `b .+4` when body == nullptr).
+    bool relink(const Edge* edge, uint32_t* body) {
+        auto* slot = reinterpret_cast<uint32_t*>(const_cast<Edge*>(edge)) - 5;
+        uint32_t branch = 0x14000001u;
+        if (body) {
+            const auto displacement = (reinterpret_cast<intptr_t>(body) - reinterpret_cast<intptr_t>(slot)) / 4;
+            if (displacement < -(1LL << 25) || displacement >= (1LL << 25)) return false;
+            branch = 0x14000000u | (uint32_t(displacement) & 0x03ffffffu);
+        }
+        if (write_protect_) pthread_jit_write_protect_np(0);
+        std::atomic_ref<uint32_t>(*slot).store(branch, std::memory_order_release);
+        if (write_protect_) pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(slot, 4);
         return true;
     }
 
@@ -221,6 +577,7 @@ private:
     std::vector<uint32_t*> links_;
     std::multimap<size_t, uint8_t*> free_;
     uint8_t* base_ = nullptr;
+    std::atomic<uintptr_t> published_base_{0};
     bool write_protect_ = false;
 };
 
@@ -346,9 +703,56 @@ struct Rewriter::Impl {
     static_assert(std::atomic<Block*>::is_always_lock_free);
     std::atomic<Block*> returns[65536]{};
     std::unordered_map<uintptr_t, std::unique_ptr<Block>> blocks;
+    struct UnalignedStubKey {
+        uintptr_t target_body;
+        uint8_t pad;
+        uint8_t kind; // 0 = block resume stub, 1 = spilled literal-load stub
+        bool operator==(const UnalignedStubKey&) const = default;
+    };
+    struct UnalignedStubKeyHash {
+        size_t operator()(const UnalignedStubKey& k) const noexcept {
+            return std::hash<uintptr_t>{}(k.target_body) ^
+                   ((size_t(k.pad) | (size_t(k.kind) << 8)) * 0x9e3779b97f4a7c15ULL);
+        }
+    };
+    struct RetTarget {
+        uint64_t lr = 0;
+        uint32_t* stub = nullptr;
+    };
+    static_assert(offsetof(RetTarget, lr) == 0 && offsetof(RetTarget, stub) == 8);
+    struct UnalignedStubEntry {
+        uint32_t* stub = nullptr;
+        size_t bytes = 0;
+        std::unique_ptr<RetTarget> ret_target;
+    };
+    std::unordered_map<UnalignedStubKey, UnalignedStubEntry, UnalignedStubKeyHash> unaligned_stubs;
+    struct UnalignedRetKey {
+        const Edge* edge;
+        uint8_t pad; // 1..15 -> bounded at <=15 stubs per RET edge
+        bool operator==(const UnalignedRetKey&) const = default;
+    };
+    struct UnalignedRetKeyHash {
+        size_t operator()(const UnalignedRetKey& k) const noexcept {
+            return std::hash<const Edge*>{}(k.edge) ^ (size_t(k.pad) * 0x517cc1b727220a95ULL);
+        }
+    };
+    struct UnalignedRetEntry {
+        uint32_t* stub = nullptr;
+        std::unique_ptr<std::atomic<const RetTarget*>> slot;
+    };
+    std::unordered_map<UnalignedRetKey, UnalignedRetEntry, UnalignedRetKeyHash> unaligned_ret_stubs;
+    std::unordered_map<const Edge*, uint32_t*> active_ret_edge_stub;
+    std::unordered_set<const Edge*> linked_ret_edges;
+    struct RetiredStub {
+        uint32_t* entry = nullptr;
+        size_t bytes = 0;
+    };
     struct RetiredBatch {
         uint64_t cutoff_epoch = 0;
         std::vector<std::unique_ptr<Block>> blocks;
+        std::vector<RetiredStub> stubs;
+        std::vector<std::unique_ptr<RetTarget>> ret_targets;
+        std::vector<std::unique_ptr<std::atomic<const RetTarget*>>> ret_slots;
     };
     std::list<RetiredBatch> retired_batches;
     alignas(128) std::atomic<uint64_t> global_epoch{1};
@@ -450,6 +854,7 @@ struct Rewriter::Impl {
         for (auto bit = retired_batches.begin(); bit != retired_batches.end();) {
             if (bit->cutoff_epoch < min_active) {
                 for (auto& node : bit->blocks) arena.recycle(node->entry, node->bytes);
+                for (const auto& stub : bit->stubs) arena.recycle(stub.entry, stub.bytes);
                 bit = retired_batches.erase(bit);
             } else {
                 ++bit;
@@ -514,6 +919,13 @@ struct Rewriter::Impl {
         if (it == live_host_blocks.begin()) return false;
         const auto prev = std::prev(it);
         return addr >= prev->first + 5 * sizeof(uint32_t) && addr + sizeof(Edge) <= prev->second;
+    }
+
+    bool is_live_host_target_locked(uintptr_t addr) const {
+        auto it = live_host_blocks.upper_bound(addr);
+        if (it == live_host_blocks.begin()) return false;
+        const auto prev = std::prev(it);
+        return addr >= prev->first && addr < prev->second;
     }
 
     // Lock-free probe of the atomic return index. Caller must hold a Running guard.
@@ -864,12 +1276,182 @@ struct Rewriter::Impl {
         }
         return entry;
     }
+
+    void retire_stub_locked(uint32_t* stub, size_t bytes) {
+        const uint64_t cutoff = global_epoch.fetch_add(1, std::memory_order_seq_cst);
+        retired_batches.push_back(RetiredBatch{cutoff, {}, {RetiredStub{stub, bytes}}, {}, {}});
+        pending.store(true, std::memory_order_release);
+    }
+
+    void sync_active_icache() {
+        if (ReaderSlot* slot = (tl_active_slot && tl_active_engine_id == engine_id)
+                                   ? tl_active_slot
+                                   : try_cached_slot()) {
+            ensure_icache_sync(*slot);
+        }
+    }
+
+    uint32_t* unaligned_resume(uint32_t* entry, unsigned pad, std::string& error) {
+        if (!entry || pad == 0 || pad >= 16 || entry[0] != 0xa8c947f0u) return entry;
+        uint32_t* const body = entry + 1;
+        const UnalignedStubKey key{reinterpret_cast<uintptr_t>(body), static_cast<uint8_t>(pad), 0};
+        uint32_t* stub = nullptr;
+        {
+            std::lock_guard lock(mu);
+            if (pending.load(std::memory_order_relaxed)) collect_locked();
+            if (auto it = unaligned_stubs.find(key); it != unaligned_stubs.end()) {
+                stub = it->second.stub;
+            } else {
+                stub = arena.publish_unaligned_stub(body, pad, error);
+                if (stub) {
+                    code_gen.fetch_add(1, std::memory_order_release);
+                    if (is_live_host_target_locked(reinterpret_cast<uintptr_t>(body))) {
+                        unaligned_stubs.emplace(key, UnalignedStubEntry{stub, 16, nullptr});
+                    } else {
+                        // Target block was already retired for this pinned reader; do not cache.
+                        retire_stub_locked(stub, 16);
+                    }
+                }
+            }
+        }
+        if (stub) sync_active_icache();
+        return stub;
+    }
+
+    uint32_t* unaligned_literal_resume(uintptr_t kpush_pc, unsigned pad, std::string& error) {
+        if (!kpush_pc || pad == 0 || pad >= 16) return nullptr;
+        const uintptr_t base = arena.base();
+        if (!base || kpush_pc < base || kpush_pc >= base + kCapacity) return nullptr;
+        const auto* code = reinterpret_cast<const uint32_t*>(kpush_pc);
+        size_t load_words = 0;
+        if (!match_spilled_literal_load(code, (base + kCapacity - kpush_pc) / 4, load_words)) {
+            return nullptr;
+        }
+        const UnalignedStubKey key{kpush_pc, static_cast<uint8_t>(pad), 1};
+        uint32_t* stub = nullptr;
+        {
+            std::lock_guard lock(mu);
+            if (pending.load(std::memory_order_relaxed)) collect_locked();
+            if (auto it = unaligned_stubs.find(key); it != unaligned_stubs.end()) {
+                stub = it->second.stub;
+            } else {
+                stub = arena.publish_unaligned_literal_stub(code, load_words, pad, error);
+                if (stub) {
+                    code_gen.fetch_add(1, std::memory_order_release);
+                    if (is_live_host_target_locked(kpush_pc)) {
+                        unaligned_stubs.emplace(key, UnalignedStubEntry{stub, 32, nullptr});
+                    } else {
+                        retire_stub_locked(stub, 32);
+                    }
+                }
+            }
+        }
+        if (stub) sync_active_icache();
+        return stub;
+    }
+
+    void unlink_unaligned_return(const Edge* edge) {
+        std::lock_guard lock(mu);
+        if (linked_ret_edges.find(edge) == linked_ret_edges.end()) return;
+        active_ret_edge_stub.erase(edge);
+        if (is_live_host_edge_locked(edge)) {
+            arena.relink(edge, nullptr);
+            code_gen.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    void maybe_link_unaligned_return(const Edge* edge, uint64_t cached_lr,
+                                     uint32_t* resume_stub, uint32_t* target_entry,
+                                     unsigned pad) {
+        Edge metadata;
+        std::memcpy(&metadata, edge, sizeof(metadata));
+        // Only RET x30 (with fast return-table slot) benefits from signal-free return linking.
+        if (metadata.kind != Exit::Branch || metadata.insn != 0xd65f03c0u) return;
+        if (imports.find(cached_lr) != nullptr) return;
+        bool need_icache_sync = false;
+        {
+            std::lock_guard lock(mu);
+            auto bit = blocks.find(cached_lr);
+            if (bit == blocks.end() || bit->second->entry != target_entry ||
+                !is_live_host_edge_locked(edge)) {
+                return;
+            }
+            const UnalignedStubKey skey{reinterpret_cast<uintptr_t>(target_entry + 1),
+                                        static_cast<uint8_t>(pad), 0};
+            auto sit = unaligned_stubs.find(skey);
+            if (sit == unaligned_stubs.end() || sit->second.stub != resume_stub) {
+                return;
+            }
+            if (!sit->second.ret_target) {
+                sit->second.ret_target = std::make_unique<RetTarget>(RetTarget{cached_lr, resume_stub});
+            }
+            const RetTarget* target_desc = sit->second.ret_target.get();
+
+            const UnalignedRetKey rkey{edge, static_cast<uint8_t>(pad)};
+            uint32_t* ret_stub = nullptr;
+            if (auto it = unaligned_ret_stubs.find(rkey); it != unaligned_ret_stubs.end()) {
+                it->second.slot->store(target_desc, std::memory_order_release);
+                ret_stub = it->second.stub;
+            } else {
+                auto slot = std::make_unique<std::atomic<const RetTarget*>>(target_desc);
+                std::string ignore_err;
+                ret_stub = arena.publish_unaligned_ret_stub(edge, slot.get(), pad, ignore_err);
+                if (!ret_stub) return;
+                unaligned_ret_stubs.emplace(rkey, UnalignedRetEntry{ret_stub, std::move(slot)});
+                need_icache_sync = true;
+            }
+            auto& active = active_ret_edge_stub[edge];
+            if (active != ret_stub) {
+                if (linked_ret_edges.find(edge) == linked_ret_edges.end()) {
+                    if (!arena.link(edge, ret_stub)) return;
+                    linked_ret_edges.insert(edge);
+                } else {
+                    if (!arena.relink(edge, ret_stub)) return;
+                }
+                active = ret_stub;
+                need_icache_sync = true;
+            }
+            if (need_icache_sync) code_gen.fetch_add(1, std::memory_order_release);
+        }
+        if (need_icache_sync) sync_active_icache();
+    }
 };
 
 extern "C" void* artlet_a64_resolve(Registers* regs, const Edge* edge) {
     auto& inv = *current;
     regs->host_sp = inv.host_sp;
-    return inv.engine.resolve(*regs, edge, inv.error);
+    const uint64_t trap_sp = inv.trap.guest_sp;
+    const uint32_t trap_kind = inv.trap.kind;
+    inv.trap.guest_sp = 0;
+    inv.trap.kind = UnalignedTrap::kNone;
+    if (trap_kind == UnalignedTrap::kLiteral) {
+        return inv.engine.unaligned_literal_resume(
+            reinterpret_cast<uintptr_t>(edge), static_cast<unsigned>(trap_sp & 15u), inv.error);
+    }
+    if (trap_sp) {
+        regs->guest_sp_pad = trap_sp & 15u;
+    }
+    const unsigned entry_pad = static_cast<unsigned>(regs->guest_sp_pad);
+    if (trap_kind == UnalignedTrap::kRetMismatch && entry_pad == 0) {
+        inv.engine.unlink_unaligned_return(edge);
+    }
+    void* target = inv.engine.resolve(*regs, edge, inv.error);
+    if (!target) return nullptr;
+    const unsigned resume_pad = static_cast<unsigned>(
+        regs->resume_sp ? (regs->resume_sp & 15u) : entry_pad);
+    if (!resume_pad) return target;
+    if (regs->resume_sp) regs->resume_sp &= ~uint64_t(15);
+    auto* target_entry = reinterpret_cast<uint32_t*>(target);
+    uint32_t* stub = inv.engine.unaligned_resume(target_entry, resume_pad, inv.error);
+    if (stub && stub != target_entry && !regs->resume_sp) {
+        inv.engine.maybe_link_unaligned_return(edge, regs->x[30], stub, target_entry, resume_pad);
+    }
+    return stub;
+}
+
+void Rewriter::set_art_sigchain_add(void* fn) {
+    g_art_sigchain_add.store(reinterpret_cast<AddSpecialSignalHandlerFnPtr>(fn),
+                             std::memory_order_release);
 }
 
 Rewriter::Rewriter() : impl_(std::make_unique<Impl>(*this)) {}
@@ -948,12 +1530,37 @@ void Rewriter::remove_code(uintptr_t start, uintptr_t end) {
         removed.push_back(std::move(node));
         bit = impl_->blocks.erase(bit);
     }
+    std::vector<Impl::RetiredStub> removed_stubs;
+    std::vector<std::unique_ptr<Impl::RetTarget>> removed_ret_targets;
+    std::vector<std::unique_ptr<std::atomic<const Impl::RetTarget*>>> removed_ret_slots;
+    if (!removed.empty() && !impl_->unaligned_stubs.empty()) {
+        for (auto sit = impl_->unaligned_stubs.begin(); sit != impl_->unaligned_stubs.end();) {
+            if (!impl_->is_live_host_target_locked(sit->first.target_body)) {
+                removed_stubs.push_back(Impl::RetiredStub{sit->second.stub, sit->second.bytes});
+                if (sit->second.ret_target) {
+                    removed_ret_targets.push_back(std::move(sit->second.ret_target));
+                }
+                sit = impl_->unaligned_stubs.erase(sit);
+            } else {
+                ++sit;
+            }
+        }
+    }
     if (!removed.empty()) {
         impl_->arena.unlink();
+        for (auto& [rkey, rentry] : impl_->unaligned_ret_stubs) {
+            removed_stubs.push_back(Impl::RetiredStub{rentry.stub, 64});
+            if (rentry.slot) removed_ret_slots.push_back(std::move(rentry.slot));
+        }
+        impl_->unaligned_ret_stubs.clear();
+        impl_->active_ret_edge_stub.clear();
+        impl_->linked_ret_edges.clear();
         impl_->unlink_gen.fetch_add(1, std::memory_order_release);
         impl_->code_gen.fetch_add(1, std::memory_order_release);
         const uint64_t cutoff = impl_->global_epoch.fetch_add(1, std::memory_order_seq_cst);
-        impl_->retired_batches.push_back(Impl::RetiredBatch{cutoff, std::move(removed)});
+        impl_->retired_batches.push_back(
+            Impl::RetiredBatch{cutoff, std::move(removed), std::move(removed_stubs),
+                               std::move(removed_ret_targets), std::move(removed_ret_slots)});
         impl_->pending.store(true, std::memory_order_release);
     }
     impl_->collect_locked();
@@ -1014,11 +1621,13 @@ bool Rewriter::invoke(uintptr_t pc, const Arguments& args, Result* result, std::
         if (!static_cast<Rewriter*>(ctx)->invoke(handler,a,nullptr,why))
             std::fprintf(stderr, "[signal] %s\n",why.c_str());
     });
-    Invocation inv{*impl_, error};
+    Invocation inv{*impl_, error, 0, impl_->arena.base()};
+    if (!set_signal_invocation(&inv, error)) return false;
     auto* previous = current;
     current = &inv;
     Result value = artlet_a64_enter(&args, entry + 1, &inv.host_sp);
     current = previous;
+    restore_signal_invocation(previous);
     if (result) *result = value;
     return error.empty();
 }

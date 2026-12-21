@@ -28,10 +28,14 @@ struct alignas(16) Registers {
     uint64_t resume_sp;
     uint64_t nzcv, fpcr, fpsr, host_sp;
     alignas(16) std::byte q[32][16];
+    uint64_t guest_sp_pad;
+    uint64_t reserved_pad;
 
     // Exits push x16/x17 below a 128-byte red zone above this frame on every exit.
     static constexpr size_t kExitFrameBytes = 144;
-    uintptr_t guest_sp() const { return reinterpret_cast<uintptr_t>(this + 1) + kExitFrameBytes; }
+    uintptr_t guest_sp() const {
+        return reinterpret_cast<uintptr_t>(this + 1) + kExitFrameBytes + guest_sp_pad;
+    }
 };
 
 struct Statistics {
@@ -66,6 +70,7 @@ public:
     Statistics stats() const;
     int64_t linux_syscall(uint64_t nr, const uint64_t* args = nullptr);
     static uintptr_t thread_pointer();
+    static void set_art_sigchain_add(void* fn);
     struct Impl;
 
 private:

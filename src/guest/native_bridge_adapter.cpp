@@ -26,6 +26,7 @@
 #if defined(__APPLE__)
 #include "guest/rewriter/loader.hpp"
 #include "guest/rewriter/jni.hpp"
+#include "guest/rewriter/rewriter.hpp"
 using Loader = artlet::guest::a64::Loader;
 constexpr auto kBridgeIsa = "arm64";
 #else
@@ -497,6 +498,12 @@ __attribute__((visibility("default"))) void artlet_nb_set_shell_hooks(
     artlet::guest::GuestShellSystemFn system_fn) {
     artlet::guest::set_shell_hooks(popen_fn, pclose_fn, system_fn);
 }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+__attribute__((visibility("default"))) void artlet_nb_set_art_sigchain_add(void* fn) {
+    artlet::guest::a64::Rewriter::set_art_sigchain_add(fn);
+}
+#endif
 
 __attribute__((visibility("default"))) bool artlet_nb_is_initialized() {
     return g_nb_initialized.load(std::memory_order_acquire);

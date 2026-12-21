@@ -426,7 +426,7 @@ void install_platform(Rewriter& engine, Imports& imports) {
     bind("longjmp", [](Registers& r, std::string& error) {
         Jump state;
         std::memcpy(&state, reinterpret_cast<void*>(r.x[0]), sizeof(state));
-        if (state.host_sp != r.host_sp || (state.sp & 15) ||
+        if (state.host_sp != r.host_sp ||
             state.sp < r.guest_sp() || state.sp >= r.host_sp) {
             error = "invalid or cross-invocation guest longjmp";
             return false;
