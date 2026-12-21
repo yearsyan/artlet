@@ -225,18 +225,21 @@ private:
 };
 
 // Append-only segmented table of immutable import callables.
-// Tokens occupy [kReturn - 4 * kMaxImports, kReturn - 4], disjoint from guest mappings.
+// Fast-path tokens occupy [kReturn - 4 * kMaxFastImports, kReturn - 4]; any
+// overflow beyond kMaxFastImports falls back to a synchronized stable map.
 struct ImportTable {
     static constexpr size_t kPageSize = 256;
-    static constexpr size_t kMaxPages = 256;
-    static constexpr size_t kMaxImports = kPageSize * kMaxPages;
+    static constexpr size_t kMaxPages = 1024;
+    static constexpr size_t kMaxFastImports = kPageSize * kMaxPages;
     struct Page {
         std::array<Import, kPageSize> slots;
     };
 
-    std::mutex write_mu;
+    mutable std::mutex write_mu;
     std::array<std::atomic<Page*>, kMaxPages> pages{};
     std::atomic<size_t> count{0};
+    std::atomic<bool> has_overflow{false};
+    std::unordered_map<uintptr_t, std::unique_ptr<Import>> overflow;
 
     ~ImportTable() {
         for (auto& p : pages) delete p.load(std::memory_order_relaxed);
@@ -245,17 +248,22 @@ struct ImportTable {
     uintptr_t add(Import fn) {
         std::lock_guard lock(write_mu);
         const size_t idx = count.load(std::memory_order_relaxed);
-        if (idx >= kMaxImports) std::abort();
-        const size_t page_idx = idx / kPageSize;
-        const size_t slot_idx = idx % kPageSize;
-        Page* page = pages[page_idx].load(std::memory_order_relaxed);
-        if (!page) {
-            page = new Page();
-            pages[page_idx].store(page, std::memory_order_release);
+        const uintptr_t token = Rewriter::kReturn - 4 * (idx + 1);
+        if (idx < kMaxFastImports) {
+            const size_t page_idx = idx / kPageSize;
+            const size_t slot_idx = idx % kPageSize;
+            Page* page = pages[page_idx].load(std::memory_order_relaxed);
+            if (!page) {
+                page = new Page();
+                pages[page_idx].store(page, std::memory_order_release);
+            }
+            page->slots[slot_idx] = std::move(fn);
+        } else {
+            overflow.emplace(token, std::make_unique<Import>(std::move(fn)));
+            has_overflow.store(true, std::memory_order_release);
         }
-        page->slots[slot_idx] = std::move(fn);
         count.store(idx + 1, std::memory_order_release);
-        return Rewriter::kReturn - 4 * (idx + 1);
+        return token;
     }
 
     const Import* find(uintptr_t token) const noexcept {
@@ -264,8 +272,14 @@ struct ImportTable {
         const uint64_t idx = (diff >> 2) - 1;
         const size_t n = count.load(std::memory_order_acquire);
         if (idx >= n) return nullptr;
-        const Page* page = pages[idx / kPageSize].load(std::memory_order_acquire);
-        return &page->slots[idx % kPageSize];
+        if (idx < kMaxFastImports) {
+            const Page* page = pages[idx / kPageSize].load(std::memory_order_acquire);
+            return &page->slots[idx % kPageSize];
+        }
+        if (!has_overflow.load(std::memory_order_acquire)) return nullptr;
+        std::lock_guard lock(write_mu);
+        auto it = overflow.find(token);
+        return it != overflow.end() ? it->second.get() : nullptr;
     }
 };
 
@@ -289,6 +303,21 @@ struct ThreadSlotCache {
             s->epoch.store(0, std::memory_order_seq_cst);
             s->alive.store(false, std::memory_order_release);
         }
+    }
+};
+
+// Trivially destructible TLS handle so late re-entry from guest pthread TLS
+// destructors after C++ thread_local teardown never accesses a destroyed cache.
+thread_local ThreadSlotCache* tl_slot_cache = nullptr;
+thread_local bool tl_slot_torn_down = false;
+thread_local ReaderSlot* tl_active_slot = nullptr;
+thread_local uint64_t tl_active_engine_id = 0;
+
+struct ThreadSlotCacheGuard {
+    ~ThreadSlotCacheGuard() {
+        tl_slot_torn_down = true;
+        delete tl_slot_cache;
+        tl_slot_cache = nullptr;
     }
 };
 
@@ -328,10 +357,10 @@ struct Rewriter::Impl {
     std::atomic<bool> pending{false};
 
     mutable std::mutex slot_mu;
-    std::list<std::shared_ptr<ReaderSlot>> reader_slots;
-    uint64_t folded_hits = 0;
-    uint64_t folded_syscalls = 0;
-    uint64_t folded_unsupported_syscalls = 0;
+    mutable std::list<std::shared_ptr<ReaderSlot>> reader_slots;
+    mutable uint64_t folded_hits = 0;
+    mutable uint64_t folded_syscalls = 0;
+    mutable uint64_t folded_unsupported_syscalls = 0;
 
     ImportTable imports;
     Arena arena;
@@ -354,21 +383,52 @@ struct Rewriter::Impl {
         return returns[((pc ^ (pc >> 16)) >> 2) & 0xffff];
     }
 
-    ReaderSlot& current_slot() {
-        thread_local ThreadSlotCache cache;
-        if (cache.last_id == engine_id && cache.last_slot) return *cache.last_slot;
-        auto it = cache.slots.find(engine_id);
-        if (it == cache.slots.end()) {
-            auto slot = std::make_shared<ReaderSlot>();
-            {
-                std::lock_guard lock(slot_mu);
-                reader_slots.push_back(slot);
+    // Fold exited slots under slot_mu (strict lock order: always mu -> slot_mu).
+    uint64_t reap_and_min_epoch_locked() const {
+        uint64_t min_active = UINT64_MAX;
+        for (auto it = reader_slots.begin(); it != reader_slots.end();) {
+            auto& s = *it;
+            const uint64_t ep = s->epoch.load(std::memory_order_seq_cst);
+            if (ep != 0) {
+                if (ep < min_active) min_active = ep;
+                ++it;
+            } else if (!s->alive.load(std::memory_order_acquire)) {
+                folded_hits += s->hits.load(std::memory_order_relaxed);
+                folded_syscalls += s->syscalls.load(std::memory_order_relaxed);
+                folded_unsupported_syscalls += s->unsupported_syscalls.load(std::memory_order_relaxed);
+                it = reader_slots.erase(it);
+            } else {
+                ++it;
             }
-            it = cache.slots.emplace(engine_id, std::move(slot)).first;
         }
-        cache.last_id = engine_id;
-        cache.last_slot = it->second;
-        return *it->second;
+        return min_active;
+    }
+
+    std::shared_ptr<ReaderSlot> register_slot() {
+        auto slot = std::make_shared<ReaderSlot>();
+        std::lock_guard lock(slot_mu);
+        (void)reap_and_min_epoch_locked();
+        reader_slots.push_back(slot);
+        return slot;
+    }
+
+    ReaderSlot* try_cached_slot() {
+        if (tl_slot_torn_down) return nullptr;
+        if (!tl_slot_cache) {
+            tl_slot_cache = new ThreadSlotCache();
+            thread_local ThreadSlotCacheGuard guard;
+            (void)guard;
+        }
+        if (tl_slot_cache->last_id == engine_id && tl_slot_cache->last_slot) {
+            return tl_slot_cache->last_slot.get();
+        }
+        auto it = tl_slot_cache->slots.find(engine_id);
+        if (it == tl_slot_cache->slots.end()) {
+            it = tl_slot_cache->slots.emplace(engine_id, register_slot()).first;
+        }
+        tl_slot_cache->last_id = engine_id;
+        tl_slot_cache->last_slot = it->second;
+        return it->second.get();
     }
 
     void ensure_icache_sync(ReaderSlot& slot) const noexcept {
@@ -385,21 +445,7 @@ struct Rewriter::Impl {
         uint64_t min_active = UINT64_MAX;
         {
             std::lock_guard slock(slot_mu);
-            for (auto it = reader_slots.begin(); it != reader_slots.end();) {
-                auto& s = *it;
-                const uint64_t ep = s->epoch.load(std::memory_order_seq_cst);
-                if (ep != 0) {
-                    if (ep < min_active) min_active = ep;
-                    ++it;
-                } else if (!s->alive.load(std::memory_order_acquire)) {
-                    folded_hits += s->hits.load(std::memory_order_relaxed);
-                    folded_syscalls += s->syscalls.load(std::memory_order_relaxed);
-                    folded_unsupported_syscalls += s->unsupported_syscalls.load(std::memory_order_relaxed);
-                    it = reader_slots.erase(it);
-                } else {
-                    ++it;
-                }
-            }
+            min_active = reap_and_min_epoch_locked();
         }
         for (auto bit = retired_batches.begin(); bit != retired_batches.end();) {
             if (bit->cutoff_epoch < min_active) {
@@ -414,20 +460,38 @@ struct Rewriter::Impl {
 
     struct Running {
         Impl& impl;
-        ReaderSlot& slot;
-        explicit Running(Impl& owner) : impl(owner), slot(owner.current_slot()) {
-            if (slot.depth++ == 0) {
+        std::shared_ptr<ReaderSlot> temp_slot;
+        ReaderSlot* slot = nullptr;
+        ReaderSlot* prev_active = nullptr;
+        uint64_t prev_engine_id = 0;
+        explicit Running(Impl& owner)
+            : impl(owner), prev_active(tl_active_slot), prev_engine_id(tl_active_engine_id) {
+            slot = impl.try_cached_slot();
+            if (!slot) {
+                // Late re-entry during thread teardown (e.g. guest pthread TLS destructor):
+                // allocate a temporary epoch-tracked slot that retires cleanly on exit.
+                temp_slot = impl.register_slot();
+                slot = temp_slot.get();
+            }
+            tl_active_slot = slot;
+            tl_active_engine_id = impl.engine_id;
+            if (slot->depth++ == 0) {
                 uint64_t e = 0;
                 do {
                     e = impl.global_epoch.load(std::memory_order_seq_cst);
-                    slot.epoch.store(e, std::memory_order_seq_cst);
+                    slot->epoch.store(e, std::memory_order_seq_cst);
                 } while (impl.global_epoch.load(std::memory_order_seq_cst) != e);
-                impl.ensure_icache_sync(slot);
+                impl.ensure_icache_sync(*slot);
             }
         }
         ~Running() {
-            if (--slot.depth == 0) {
-                slot.epoch.store(0, std::memory_order_seq_cst);
+            tl_active_slot = prev_active;
+            tl_active_engine_id = prev_engine_id;
+            if (--slot->depth == 0) {
+                slot->epoch.store(0, std::memory_order_seq_cst);
+                if (temp_slot) {
+                    slot->alive.store(false, std::memory_order_release);
+                }
                 if (impl.pending.load(std::memory_order_acquire)) {
                     if (std::unique_lock lock(impl.mu, std::try_to_lock); lock.owns_lock()) {
                         impl.collect_locked();
@@ -515,8 +579,15 @@ struct Rewriter::Impl {
     }
 
     uint64_t syscall(uint64_t nr, const uint64_t* args) {
-        ReaderSlot& slot = current_slot();
-        slot.syscalls.fetch_add(1, std::memory_order_relaxed);
+        ReaderSlot* slot = (tl_active_slot && tl_active_engine_id == engine_id)
+                               ? tl_active_slot
+                               : try_cached_slot();
+        if (slot) {
+            slot->syscalls.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            std::lock_guard slock(slot_mu);
+            ++folded_syscalls;
+        }
         if (auto result = bionic_system::dispatch(nr, args, true)) return uint64_t(*result);
         if (args) {
             if (auto io_res = io_syscall(nr, args)) return static_cast<uint64_t>(*io_res);
@@ -695,7 +766,12 @@ struct Rewriter::Impl {
                 return n;
             }
             default:
-                slot.unsupported_syscalls.fetch_add(1, std::memory_order_relaxed);
+                if (slot) {
+                    slot->unsupported_syscalls.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    std::lock_guard slock(slot_mu);
+                    ++folded_unsupported_syscalls;
+                }
                 artlet::guest::compat::missing_syscall(nr);
                 return uint64_t(-38); // Linux -ENOSYS. Never issue a Darwin syscall by number.
         }
@@ -760,8 +836,10 @@ struct Rewriter::Impl {
             target = regs.x[30];
         }
         if (target == kReturn) return nullptr;
-        ReaderSlot& slot = current_slot();
-        auto* entry = lookup(target, slot, error);
+        ReaderSlot* slot = (tl_active_slot && tl_active_engine_id == engine_id)
+                               ? tl_active_slot
+                               : try_cached_slot();
+        auto* entry = lookup(target, *slot, error);
         if (!entry && !error.empty()) {
             char context[96];
             std::snprintf(context, sizeof(context), " (from %#llx, lr=%#llx, op=%#x)",
@@ -770,8 +848,8 @@ struct Rewriter::Impl {
             error += context;
         }
         if (entry && kind == Exit::Direct && pc == target) {
-            const auto* patch_slot = reinterpret_cast<const uint32_t*>(edge) - 5;
-            if (__atomic_load_n(patch_slot, __ATOMIC_RELAXED) == 0x14000001u) {
+            auto* patch_slot = reinterpret_cast<uint32_t*>(const_cast<Edge*>(edge)) - 5;
+            if (std::atomic_ref<uint32_t>(*patch_slot).load(std::memory_order_relaxed) == 0x14000001u) {
                 if (std::unique_lock link_lock(mu, std::try_to_lock); link_lock.owns_lock()) {
                     if (unlink_gen.load(std::memory_order_relaxed) == unlink_before &&
                         is_live_host_edge_locked(edge)) {
@@ -852,6 +930,7 @@ void Rewriter::remove_code(uintptr_t start, uintptr_t end) {
         }
     }
     std::vector<std::unique_ptr<Impl::Block>> removed;
+    removed.reserve(impl_->blocks.size());
     for (auto bit = impl_->blocks.begin(); bit != impl_->blocks.end();) {
         const uintptr_t pc = bit->first;
         const size_t len = bit->second->guest_bytes;
@@ -924,7 +1003,7 @@ bool Rewriter::invoke(uintptr_t pc, const Arguments& args, Result* result, std::
         return true;
     }
     Impl::Running running(*impl_);
-    uint32_t* entry = impl_->lookup(pc, running.slot, error);
+    uint32_t* entry = impl_->lookup(pc, *running.slot, error);
     if (!entry) return false;
     Arm64Signals::current().attach(this, [](void* ctx, uintptr_t handler, unsigned sig, const void* info) {
         Arguments a;
@@ -946,6 +1025,7 @@ bool Rewriter::invoke(uintptr_t pc, const Arguments& args, Result* result, std::
 
 void* Rewriter::make_entry(void* binding, NativeCall call, std::string& error) {
     std::lock_guard lock(impl_->mu);
+    if (impl_->pending.load(std::memory_order_relaxed)) impl_->collect_locked();
     Code code;
     constant(code, 16, reinterpret_cast<uintptr_t>(binding));
     constant(code, 15, reinterpret_cast<uintptr_t>(call));
@@ -993,10 +1073,11 @@ Statistics Rewriter::stats() const {
     auto ret = impl_->counters;
     ret.blocks = impl_->blocks.size();
     ret.used_bytes = impl_->arena.used;
+    std::lock_guard slock(impl_->slot_mu);
+    (void)impl_->reap_and_min_epoch_locked();
     ret.hits = impl_->folded_hits;
     ret.syscalls = impl_->folded_syscalls;
     ret.unsupported_syscalls = impl_->folded_unsupported_syscalls;
-    std::lock_guard slock(impl_->slot_mu);
     for (const auto& s : impl_->reader_slots) {
         ret.hits += s->hits.load(std::memory_order_relaxed);
         ret.syscalls += s->syscalls.load(std::memory_order_relaxed);

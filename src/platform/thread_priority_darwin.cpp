@@ -63,6 +63,7 @@ void update_self_qos(int nice) {
         if (pthread_set_qos_class_self_np(st.original_class, st.original_relative) == 0) {
             st.changed = false;
             st.applied_valid = false;
+            st.original_valid = false;
         }
         return;
     }

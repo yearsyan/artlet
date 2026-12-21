@@ -276,22 +276,29 @@ int64_t do_getdents64(int fd, void* buf, size_t count) {
     if (::fstat(fd, &st) < 0) return -1;
     if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }
 
+    active_dir_streams.fetch_add(1, std::memory_order_acq_rel);
+    bool created_stream = false;
     std::lock_guard lock(dir_streams_mu);
     auto it = dir_streams.find(fd);
     if (it == dir_streams.end()) {
         const int dup_fd = ::dup(fd);
-        if (dup_fd < 0) return -1;
+        if (dup_fd < 0) {
+            active_dir_streams.fetch_sub(1, std::memory_order_release);
+            return -1;
+        }
         ::fcntl(dup_fd, F_SETFD, FD_CLOEXEC);
         DIR* dir = ::fdopendir(dup_fd);
         if (!dir) {
             const int saved = errno;
             ::close(dup_fd);
+            active_dir_streams.fetch_sub(1, std::memory_order_release);
             errno = saved;
             return -1;
         }
         it = dir_streams.emplace(fd, DirStream{dir, false, 0, 0, 0, {}}).first;
-        active_dir_streams.fetch_add(1, std::memory_order_release);
+        created_stream = true;
     }
+    if (!created_stream) active_dir_streams.fetch_sub(1, std::memory_order_release);
     DirStream& stream = it->second;
     auto* out = static_cast<uint8_t*>(buf);
     size_t written = 0;
@@ -427,11 +434,12 @@ bool transfer(Registers& r, bool writing) {
     if (writing) std::memcpy(&value, data, sizeof(value));
     if (value == UINT64_MAX) { errno = EINVAL; return result(r, -1); }
     std::unique_lock lock(counter->mu);
-    while (writing ? counter->count > UINT64_MAX - 1 - value : !counter->count) {
+    if (counter->closed) { errno = EBADF; return result(r, -1); }
+    while (!counter->closed && (writing ? counter->count > UINT64_MAX - 1 - value : !counter->count)) {
         if (fcntl(fd, F_GETFL) & O_NONBLOCK) { errno = EAGAIN; return result(r, -1); }
         counter->wake.wait(lock);
-        if (counter->closed) { errno = EBADF; return result(r, -1); }
     }
+    if (counter->closed) { errno = EBADF; return result(r, -1); }
     if (writing) {
         if (value && !counter->count && write(counter->peer, "!", 1) < 0) return result(r, -1);
         counter->count += value;
@@ -476,19 +484,19 @@ bool close_fd(Registers& r, std::string&) {
         return result(r, session::close_fd(fd));
     if (fd <= STDERR_FILENO) { errno = EBADF; return result(r,-1); }
     if (maybe_event_fd(fd)) {
-        std::shared_ptr<EventCounter> closing;
-        {
-            std::lock_guard lock(counters_mu);
-            if (auto it = counters.find(fd); it != counters.end()) {
-                closing = std::move(it->second);
-                counters.erase(it);
-                mark_event_fd(fd, false);
+        // Mark closed and notify waiters under counters_mu -> counter->mu before
+        // removing the registry entry and closing the fd so concurrent transfers
+        // never miss closure or fall through to raw readiness-socket I/O.
+        std::lock_guard lock(counters_mu);
+        if (auto it = counters.find(fd); it != counters.end()) {
+            auto closing = std::move(it->second);
+            {
+                std::lock_guard clock(closing->mu);
+                closing->closed = true;
+                closing->wake.notify_all();
             }
-        }
-        if (closing) {
-            std::lock_guard clock(closing->mu);
-            closing->closed = true;
-            closing->wake.notify_all();
+            counters.erase(it);
+            mark_event_fd(fd, false);
         }
     }
     if (active_timers.load(std::memory_order_acquire) != 0) {

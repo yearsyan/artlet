@@ -64,6 +64,7 @@ struct ThreadState {
     std::atomic<bool> owner_registered{false};
     uint64_t generation = 0;
     // Protected by the owning shard mutex:
+    uint64_t peer_revision = 0;
     CpuMask affinity;  // Empty means all online CPUs.
     std::optional<std::string> name;
 
@@ -122,9 +123,27 @@ struct SelfRegistration {
     }
 };
 
-SelfRegistration& self_registration(int tid) {
-    thread_local SelfRegistration registration(tid);
-    return registration;
+// Trivially destructible TLS handle so late re-entry from pthread destructors
+// after C++ thread_local teardown never touches a destroyed SelfRegistration.
+thread_local SelfRegistration* tl_self_reg = nullptr;
+thread_local bool tl_self_torn_down = false;
+
+struct SelfRegistrationGuard {
+    ~SelfRegistrationGuard() {
+        tl_self_torn_down = true;
+        delete tl_self_reg;
+        tl_self_reg = nullptr;
+    }
+};
+
+SelfRegistration* try_self_registration(int tid) {
+    if (tl_self_torn_down) return nullptr;
+    if (!tl_self_reg) {
+        tl_self_reg = new SelfRegistration(tid);
+        thread_local SelfRegistrationGuard guard;
+        (void)guard;
+    }
+    return tl_self_reg;
 }
 
 void sweep_dead_peers(Shard& s, int skip_tid) {
@@ -132,16 +151,15 @@ void sweep_dead_peers(Shard& s, int skip_tid) {
         int tid;
         const ThreadState* ptr;
         uint64_t generation;
+        uint64_t peer_revision;
     };
     std::vector<Candidate> candidates;
     {
         std::lock_guard lock(s.mutex);
-        candidates.reserve(16);
         for (const auto& [entry_tid, st] : s.states) {
             if (entry_tid == skip_tid) continue;
             if (st->owner_registered.load(std::memory_order_acquire)) continue;
-            candidates.push_back({entry_tid, st.get(), st->generation});
-            if (candidates.size() >= 16) break;
+            candidates.push_back({entry_tid, st.get(), st->generation, st->peer_revision});
         }
     }
     if (candidates.empty()) return;
@@ -155,6 +173,7 @@ void sweep_dead_peers(Shard& s, int skip_tid) {
         auto it = s.states.find(c.tid);
         if (it != s.states.end() && it->second.get() == c.ptr &&
             it->second->generation == c.generation &&
+            it->second->peer_revision == c.peer_revision &&
             !it->second->owner_registered.load(std::memory_order_acquire)) {
             s.states.erase(it);
         }
@@ -175,11 +194,12 @@ int with_thread_locked(int tid, bool create_if_missing, F operation) {
         return error;
     }
     if (self) {
-        auto& reg = self_registration(tid);
-        Shard& s = shard_for(tid);
-        std::lock_guard lock(s.mutex);
-        operation(*reg.state, true);
-        return 0;
+        if (auto* reg = try_self_registration(tid)) {
+            Shard& s = shard_for(tid);
+            std::lock_guard lock(s.mutex);
+            operation(*reg->state, true);
+            return 0;
+        }
     }
     bool should_sweep = false;
     Shard& s = shard_for(tid);
@@ -187,7 +207,8 @@ int with_thread_locked(int tid, bool create_if_missing, F operation) {
         std::lock_guard lock(s.mutex);
         auto it = s.states.find(tid);
         if (it != s.states.end()) {
-            operation(*it->second, false);
+            operation(*it->second, self);
+            ++it->second->peer_revision;
             if (!it->second->owner_registered.load(std::memory_order_acquire) &&
                 it->second->peer_empty()) {
                 s.states.erase(it);
@@ -196,12 +217,13 @@ int with_thread_locked(int tid, bool create_if_missing, F operation) {
         }
         if (!create_if_missing) {
             ThreadState empty_state;
-            operation(empty_state, false);
+            operation(empty_state, self);
             return 0;
         }
         auto st = std::make_shared<ThreadState>();
         st->generation = next_generation.fetch_add(1, std::memory_order_relaxed);
-        operation(*st, false);
+        st->peer_revision = 1;
+        operation(*st, self);
         if (st->peer_empty()) return 0;
         s.states.emplace(tid, std::move(st));
         if (++s.peer_insertions >= 32) {
@@ -232,8 +254,10 @@ int get_thread_nice(int tid, int& nice) {
     bool self = false;
     int error = detail::resolve(tid, self);
     if (!error && self) {
-        nice = self_registration(tid).state->nice.load(std::memory_order_relaxed);
-        return 0;
+        if (auto* reg = try_self_registration(tid)) {
+            nice = reg->state->nice.load(std::memory_order_relaxed);
+            return 0;
+        }
     }
     return with_thread_locked(tid, false, [&](const ThreadState& state, bool) {
         nice = state.nice.load(std::memory_order_relaxed);
@@ -265,15 +289,21 @@ int set_thread_nice(int tid, int nice) {
     bool self = false;
     int error = detail::resolve(tid, self);
     if (!error && self) {
-        self_registration(tid).state->nice.store(nice, std::memory_order_relaxed);
+        if (auto* reg = try_self_registration(tid)) {
+            reg->state->nice.store(nice, std::memory_order_relaxed);
 #ifdef __APPLE__
-        detail::update_self_qos(nice);
+            detail::update_self_qos(nice);
 #endif
-        return 0;
+            return 0;
+        }
     }
-    return with_thread_locked(tid, true, [&](ThreadState& state, bool) {
+    int rc = with_thread_locked(tid, true, [&](ThreadState& state, bool) {
         state.nice.store(nice, std::memory_order_relaxed);
     });
+#ifdef __APPLE__
+    if (!rc && self) detail::update_self_qos(nice);
+#endif
+    return rc;
 }
 
 int get_affinity(int tid, CpuMask& mask) {
@@ -299,8 +329,8 @@ int current_cpu() {
     int tid = 0;
     bool self = false;
     if (detail::resolve(tid, self) == 0 && self) {
-        auto& reg = self_registration(tid);
-        if (!reg.state->has_affinity.load(std::memory_order_relaxed)) {
+        if (auto* reg = try_self_registration(tid);
+            reg && !reg->state->has_affinity.load(std::memory_order_relaxed)) {
 #ifdef __linux__
             int host = ::sched_getcpu();
             if (host >= 0 && static_cast<unsigned>(host) < cpu_count()) return host;
