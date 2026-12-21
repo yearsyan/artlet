@@ -30,6 +30,7 @@ enum class TokenKind {
     Word,
     Pipe,       // |
     AndIf,      // &&
+    Background, // &
     OrIf,       // ||
     Semi,       // ;
     RedirOut,   // >
@@ -123,9 +124,14 @@ std::vector<Token> tokenize(const std::string& line,
             }
             continue;
         }
-        if (line[i] == '&' && i + 1 < n && line[i + 1] == '&') {
-            out.push_back({TokenKind::AndIf, "&&"});
-            i += 2;
+        if (line[i] == '&') {
+            ++i;
+            if (i < n && line[i] == '&') {
+                ++i;
+                out.push_back({TokenKind::AndIf, "&&"});
+            } else {
+                out.push_back({TokenKind::Background, "&"});
+            }
             continue;
         }
         if (line[i] == ';') {
@@ -222,6 +228,9 @@ bool parse_pipelines(const std::vector<Token>& tokens,
     for (size_t i = 0; i < tokens.size(); ++i) {
         const auto& tk = tokens[i];
         switch (tk.kind) {
+            case TokenKind::Background:
+                if (err) *err = "background jobs are not supported";
+                return false;
             case TokenKind::Word:
                 cur_cmd.argv.push_back(tk.text);
                 break;

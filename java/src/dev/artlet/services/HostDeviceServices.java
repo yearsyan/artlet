@@ -33,6 +33,16 @@ public final class HostDeviceServices {
     private HostDeviceServices() {}
 
     static void install() throws Exception {
+        HostServiceRegistry.registerLocalAidlService(Context.RESTRICTIONS_SERVICE,
+                "android.content.IRestrictionsManager", (p, m, a) -> {
+                    switch (m.getName()) {
+                        case "getApplicationRestrictions": return new Bundle();
+                        case "getApplicationRestrictionsPerAdmin": return Collections.emptyList();
+                        case "hasRestrictionsProvider": return false;
+                        case "createLocalApprovalIntent": return null;
+                        default: return HostServiceRegistry.UNHANDLED;
+                    }
+                });
         stats = HostServiceRegistry.registerLocalAidlService("batterystats", STATS, (p, m, a) -> {
             PowerConfig power = VirtualDeviceConfig.get().power;
             switch (m.getName()) {
@@ -117,6 +127,9 @@ public final class HostDeviceServices {
     public static Object create(Context context, String service) {
         try {
             switch (service) {
+                case Context.RESTRICTIONS_SERVICE:
+                    return HostServiceRegistry.createManager(context, service,
+                            android.content.RestrictionsManager.class, "android.content.IRestrictionsManager");
                 case Context.KEYGUARD_SERVICE:
                     return construct(KeyguardManager.class, new Class<?>[]{Context.class}, context);
                 case Context.INPUT_SERVICE:

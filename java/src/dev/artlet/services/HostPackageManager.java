@@ -50,6 +50,7 @@ public final class HostPackageManager extends PackageManager {
     private final HostPackageCatalog mCatalog;
     private final HostIntentResolver mResolver;
     private final Context mContext;
+    private PackageInstaller mInstaller;
 
     public HostPackageManager(DeviceState state, Resources resources, Context context) {
         mContext = context;
@@ -644,6 +645,33 @@ public final class HostPackageManager extends PackageManager {
     }
     @Override public boolean isSafeMode() { return false; }
     @Override public void setApplicationCategoryHint(String packageName, int categoryHint) {}
-    @Override public PackageInstaller getPackageInstaller() { return null; }
+    @Override public synchronized PackageInstaller getPackageInstaller() {
+        if (mInstaller != null) return mInstaller;
+        try {
+            // The catalog has no install sessions. Keep the local interface stable
+            // so callbacks can be registered and removed on the same installer.
+            Class<?> api = Class.forName("android.content.pm.IPackageInstaller");
+            Object service = HostServiceRegistry.createLocalAidlInterface(api.getName(), (proxy, method, args) -> {
+                switch (method.getName()) {
+                    case "getMySessions":
+                    case "getAllSessions":
+                    case "getStagedSessions":
+                        return method.getReturnType().getConstructor(List.class)
+                                .newInstance(Collections.emptyList());
+                    case "getSessionInfo":
+                    case "registerCallback":
+                    case "unregisterCallback":
+                        return null;
+                    default:
+                        throw new UnsupportedOperationException("Read-only package catalog: " + method.getName());
+                }
+            });
+            mInstaller = PackageInstaller.class.getConstructor(api, String.class, String.class, int.class)
+                    .newInstance(service, mState.packageName, mContext.getAttributionTag(), 0);
+            return mInstaller;
+        } catch (Exception e) {
+            throw new IllegalStateException("Unable to initialize PackageInstaller", e);
+        }
+    }
     @Override public boolean canRequestPackageInstalls() { return false; }
 }

@@ -257,6 +257,11 @@ public final class HostContext extends ContextWrapper {
 
         mTheme = resources.newTheme();
         mThemeResId = themeResId != 0 ? themeResId : android.R.style.Theme_Material_Light_NoActionBar;
+        // A splash activity may specify only window attributes. Inherit the
+        // application defaults before applying its local overrides.
+        if (mAppInfo.theme != 0 && mAppInfo.theme != mThemeResId) {
+            mTheme.applyStyle(mAppInfo.theme, true);
+        }
         mTheme.applyStyle(mThemeResId, true);
     }
 
@@ -287,7 +292,11 @@ public final class HostContext extends ContextWrapper {
         mServiceBindings = source.mServiceBindings;
         mThemeResId = source.mThemeResId;
         mTheme = mResources.newTheme();
-        mTheme.applyStyle(mThemeResId, true);
+        if (mResources.getAssets() == source.mAssets) {
+            mTheme.setTo(source.mTheme);
+        } else {
+            mTheme.applyStyle(mThemeResId, true);
+        }
     }
 
     private File storageSubDir(String name) {
@@ -788,7 +797,7 @@ public final class HostContext extends ContextWrapper {
         if (Context.KEYGUARD_SERVICE.equals(name) || Context.INPUT_SERVICE.equals(name)
                 || Context.SHORTCUT_SERVICE.equals(name) || Context.MEDIA_ROUTER_SERVICE.equals(name)
                 || Context.BATTERY_SERVICE.equals(name) || Context.USB_SERVICE.equals(name)
-                || HostDeviceServices.VOICE.equals(name)) {
+                || Context.RESTRICTIONS_SERVICE.equals(name) || HostDeviceServices.VOICE.equals(name)) {
             synchronized (mDeviceServices) {
                 Object service = mDeviceServices.get(name);
                 if (service == null) {
@@ -1100,6 +1109,7 @@ public final class HostContext extends ContextWrapper {
         if (serviceClass == android.app.LocaleManager.class) return Context.LOCALE_SERVICE;
         if (serviceClass == android.app.AppOpsManager.class) return Context.APP_OPS_SERVICE;
         if (serviceClass == android.os.UserManager.class) return Context.USER_SERVICE;
+        if (serviceClass == android.content.RestrictionsManager.class) return Context.RESTRICTIONS_SERVICE;
         if (serviceClass == android.net.ConnectivityManager.class) return Context.CONNECTIVITY_SERVICE;
         if (serviceClass == android.app.job.JobScheduler.class) return Context.JOB_SCHEDULER_SERVICE;
         if (serviceClass == android.app.NotificationManager.class) return Context.NOTIFICATION_SERVICE;

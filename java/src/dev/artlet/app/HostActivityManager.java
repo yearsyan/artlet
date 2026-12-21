@@ -215,7 +215,17 @@ public final class HostActivityManager implements HostServiceRegistry.ActivityMa
                 Thread worker = new Thread(() -> {
                     dev.artlet.services.HostDocumentsProvider.PickerOutcome outcome =
                             dev.artlet.services.HostDocumentsProvider.handlePickerIntent(pickerIntent);
-                    if (outcome != null && resultToToken != null && requestCode >= 0) {
+                    if (outcome != null && outcome.browseIntent != null) {
+                        String picker = dev.artlet.services.HostDocumentPicker.class.getName();
+                        Intent browse = outcome.browseIntent.setClassName(mProcess.deviceState.packageName, picker);
+                        mProcess.mainHandler.post(() -> {
+                            synchronized (this) {
+                                ActivityRecord caller = mRecordsByToken.get(resultToToken);
+                                if (resultToToken != null && (caller == null || caller.finishing)) return;
+                            }
+                            performStartActivityOnMain(resultToToken, resultWho, picker, browse, requestCode);
+                        });
+                    } else if (outcome != null && resultToToken != null && requestCode >= 0) {
                         sendActivityResult(resultToToken, resultWho, requestCode,
                                 outcome.resultCode, outcome.resultData);
                     }

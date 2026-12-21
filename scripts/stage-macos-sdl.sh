@@ -21,7 +21,7 @@ if [[ -z $linked || ! "$linked" -ef "$prefix/lib/$sdl" ]]; then
   exit 1
 fi
 mkdir "$dest"
-cp -p "$build"/{artlet,artlet-framework.jar,libartlet_gfx.dylib,libartlet_nb.dylib,libstats_jni.dylib,librs_jni.dylib,libmedia_jni.dylib,libsoundpool.dylib,libframework-connectivity-jni.dylib,libframework-connectivity-tiramisu-jni.dylib} "$dest/"
+cp -p "$build"/{artlet,artlet-framework.jar,libartlet_gfx.dylib,libartlet_nb.dylib,libstats_jni.dylib,librs_jni.dylib,libaudioeffect_jni.dylib,libmedia_jni.dylib,libsoundpool.dylib,libframework-connectivity-jni.dylib,libframework-connectivity-tiramisu-jni.dylib} "$dest/"
 cp -p "$prefix/lib/$sdl" "$dest/"
 cp "$prefix/LICENSE.txt" "$dest/SDL3-LICENSE.txt"
 cp "$capstone/LICENSE.TXT" "$dest/Capstone-LICENSE.txt"
