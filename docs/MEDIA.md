@@ -45,7 +45,7 @@ When `ARTLET_AUDIO_DECODING=ON` (default), OpenSL ES (`SLDataFormat_MIME` / `And
 - **PCM-only builds**: Configure with `-DARTLET_AUDIO_DECODING=OFF` to skip downloading and compiling compressed audio libraries while retaining PCM playback, recording, AAudio, and hardware video.
 - **Playback volume** combines the player's gain with Android stream volume, stream mute, master mute, and ringer policy. The SDL mixer applies volume changes to queued audio over at most 4 ms. Playback continues while muted. The host's system volume stays unchanged.
 - **Streaming AudioTrack buffers** initially hold at least three device periods, converted to source frames. An app can request a smaller active buffer with `setBufferSizeInFrames`. With `--audio off` or no available output device, playback uses a clock at the nominal sample rate.
-- **Audio diagnostics** use `ARTLET_TRACE_AUDIO=1`. The trace includes the device period in frames, requested and allocated buffer sizes, effective gain, queued bytes, non-silent sample counts, and underruns. An underrun counts a transition from a full device request to a short one. Initial silence is excluded.
+- **Audio diagnostics** use `ARTLET_TRACE_AUDIO=1`. The trace includes the device period in frames, requested and allocated buffer sizes, effective gain, queued bytes, non-silent sample counts, and underruns. An underrun counts a transition from a full device request to a short one. Initial silence is excluded. When the producer falls behind, the mixer fades into the silent padding over at most 2 ms and ramps back up when data resumes.
 
 ---
 
