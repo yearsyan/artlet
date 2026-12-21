@@ -34,6 +34,7 @@ import android.widget.EditText;
 
 import dev.artlet.bootstrap.NativeBridge;
 import dev.artlet.inspection.ViewTreeInspector;
+import dev.artlet.services.DeviceState;
 import dev.artlet.services.HostServiceRegistry;
 
 import java.lang.reflect.Constructor;
@@ -3030,7 +3031,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     private HostWindowInsets.ComputedInsets computeCurrentWindowInsets(int width, int height) {
         int dpi = mContext != null && mContext.getDeviceState() != null
                 ? mContext.getDeviceState().densityDpi
-                : 320;
+                : DeviceState.DEFAULT_DENSITY_DPI;
         return HostWindowInsets.computeForWindow(
                 width, height, dpi, mActivity, mDecorView, mDecorInsetsController);
     }

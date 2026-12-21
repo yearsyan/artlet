@@ -483,8 +483,8 @@ bool SdlWindow::prepare(bool hidden, std::string* error) {
     artlet::startup::mark("video_ready");
     video_ready = true;
     prepared_hidden = hidden;
-    uint32_t fb_w = options.display_width > 0 ? options.display_width : 720u;
-    uint32_t fb_h = options.display_height > 0 ? options.display_height : 1280u;
+    uint32_t fb_w = options.display_width > 0 ? options.display_width : runtime::kDefaultDisplayWidth;
+    uint32_t fb_h = options.display_height > 0 ? options.display_height : runtime::kDefaultDisplayHeight;
 
     // Fit portrait phone framebuffers comfortably on standard desktop displays while preserving aspect ratio.
     double max_h = 840.0;
@@ -540,8 +540,8 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
         return false;
     }
     artlet::startup::mark("sdl_activate");
-    uint32_t fb_w = options.display_width > 0 ? options.display_width : 720u;
-    uint32_t fb_h = options.display_height > 0 ? options.display_height : 1280u;
+    uint32_t fb_w = options.display_width > 0 ? options.display_width : runtime::kDefaultDisplayWidth;
+    uint32_t fb_h = options.display_height > 0 ? options.display_height : runtime::kDefaultDisplayHeight;
     const bool freeform_mode = options.freeform;
     const char* vdrv_init = SDL_GetCurrentVideoDriver();
     const bool is_dummy_driver = vdrv_init && std::strcmp(vdrv_init, "dummy") == 0;
@@ -834,10 +834,17 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
     };
 
     auto map_win_to_fb = [&](int w_pt, int h_pt, uint32_t* out_w, uint32_t* out_h) {
+        double raw_w = std::max(1.0, static_cast<double>(w_pt) * base_px_per_pt);
+        double raw_h = std::max(1.0, static_cast<double>(h_pt) * base_px_per_pt);
+        if (raw_w > 4096.0 || raw_h > 4096.0) {
+            const double fit = std::min(4096.0 / raw_w, 4096.0 / raw_h);
+            raw_w *= fit;
+            raw_h *= fit;
+        }
         uint32_t rw = static_cast<uint32_t>(
-            std::clamp(static_cast<int>(std::lround(w_pt * base_px_per_pt)), 240, 4096));
+            std::clamp(static_cast<int>(std::lround(raw_w)), 240, 4096));
         uint32_t rh = static_cast<uint32_t>(
-            std::clamp(static_cast<int>(std::lround(h_pt * base_px_per_pt)), 240, 4096));
+            std::clamp(static_cast<int>(std::lround(raw_h)), 240, 4096));
         rw = (rw + 1u) & ~1u;
         rh = (rh + 1u) & ~1u;
         *out_w = std::clamp(rw, 240u, 4096u);
@@ -1468,7 +1475,8 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                                     // inside the target widget at y=cy and span >= 380px (> mMinSpan).
                                     pinching = true;
                                     const int32_t max_half = std::max<int32_t>(40, static_cast<int32_t>(fb_w) / 2 - 16);
-                                    pinch_base_half = std::min<int32_t>(max_half, 190);
+                                    const int32_t target_half = std::max<int32_t>(190, static_cast<int32_t>(fb_w) / 4);
+                                    pinch_base_half = std::min<int32_t>(max_half, target_half);
                                     pinch_anchor_x = std::clamp(cx, pinch_base_half + 8,
                                                                 std::max(pinch_base_half + 8,
                                                                          static_cast<int32_t>(fb_w) - 8 - pinch_base_half));

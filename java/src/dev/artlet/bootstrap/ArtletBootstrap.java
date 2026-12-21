@@ -987,7 +987,7 @@ public final class ArtletBootstrap {
         final CountDownLatch latch = new CountDownLatch(1);
         final boolean[] handled = new boolean[]{false};
         final boolean[] ok = new boolean[]{false};
-        final int[] dims = new int[]{720, 1280};
+        final int[] dims = new int[]{DeviceState.DEFAULT_WIDTH_PX, DeviceState.DEFAULT_HEIGHT_PX};
         final long errSeqBefore = sRuntimeErrorSeq.get();
         handler.post(() -> {
             try {
@@ -1113,7 +1113,7 @@ public final class ArtletBootstrap {
         final int[] idx = new int[]{0};
         final long[] gestureToken = new long[]{0L};
         final long[] startGen = new long[]{0L};
-        final int[] dims = new int[]{720, 1280};
+        final int[] dims = new int[]{DeviceState.DEFAULT_WIDTH_PX, DeviceState.DEFAULT_HEIGHT_PX};
         final float[] geom = new float[]{190.0f, 280.0f, (float) cx, (float) cy};
 
         stepRunner[0] = () -> {

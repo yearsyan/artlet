@@ -13,8 +13,8 @@ namespace artlet::gfx {
 
 struct SdlWindowOptions {
     std::string title = "Artlet";
-    uint32_t display_width = 720;
-    uint32_t display_height = 1280;
+    uint32_t display_width = runtime::kDefaultDisplayWidth;
+    uint32_t display_height = runtime::kDefaultDisplayHeight;
     bool freeform = true;
 };
 

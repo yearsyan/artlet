@@ -28,6 +28,9 @@ public final class DeviceState {
     public final String apkPath;
     private volatile String mProcessName;
 
+    public static final int DEFAULT_WIDTH_PX = 1080;
+    public static final int DEFAULT_HEIGHT_PX = 2400;
+    public static final int DEFAULT_DENSITY_DPI = DisplayMetrics.DENSITY_420;
     public static final int MIN_DISPLAY_PX = 240;
     public static final int MAX_DISPLAY_PX = 4096;
     public static final int MIN_DENSITY_DPI = 120;
@@ -42,9 +45,9 @@ public final class DeviceState {
                        String apkPath,
                        boolean applicationOnly) {
         this.applicationOnly = applicationOnly;
-        this.widthPx = clampDisplayPx(widthPx > 0 ? widthPx : 720);
-        this.heightPx = clampDisplayPx(heightPx > 0 ? heightPx : 1280);
-        this.densityDpi = clampDensityDpi(densityDpi > 0 ? densityDpi : DisplayMetrics.DENSITY_XHIGH);
+        this.widthPx = clampDisplayPx(widthPx > 0 ? widthPx : DEFAULT_WIDTH_PX);
+        this.heightPx = clampDisplayPx(heightPx > 0 ? heightPx : DEFAULT_HEIGHT_PX);
+        this.densityDpi = clampDensityDpi(densityDpi > 0 ? densityDpi : DEFAULT_DENSITY_DPI);
         this.density = this.densityDpi / 160.0f;
         this.freeformMode = "freeform".equalsIgnoreCase(System.getProperty("artlet.window_mode", ""));
         this.logicalUid = logicalUid >= 10000 ? logicalUid : 10000;

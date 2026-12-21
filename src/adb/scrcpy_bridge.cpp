@@ -221,8 +221,8 @@ void compute_output_dimensions(uint32_t src_w,
 }
 
 struct ControlSharedState {
-    std::atomic<uint32_t> fb_w{720};
-    std::atomic<uint32_t> fb_h{1280};
+    std::atomic<uint32_t> fb_w{runtime::kDefaultDisplayWidth};
+    std::atomic<uint32_t> fb_h{runtime::kDefaultDisplayHeight};
     std::atomic<bool> reset_video{false};
     std::atomic<bool> client_resized{false};
     std::atomic<bool> stop{false};
@@ -876,9 +876,9 @@ int run_scrcpy_server_session(AdbDeviceServer& adb_server,
         auto st = backend->status_json();
         if (st.has("display")) {
             auto d = st.get("display");
-            shared_state.fb_w.store(static_cast<uint32_t>(d.get("width").as_int(720)),
+            shared_state.fb_w.store(static_cast<uint32_t>(d.get("width").as_int(runtime::kDefaultDisplayWidth)),
                                     std::memory_order_release);
-            shared_state.fb_h.store(static_cast<uint32_t>(d.get("height").as_int(1280)),
+            shared_state.fb_h.store(static_cast<uint32_t>(d.get("height").as_int(runtime::kDefaultDisplayHeight)),
                                     std::memory_order_release);
         }
     }

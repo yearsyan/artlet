@@ -55,9 +55,9 @@ struct RunCliOptions {
     std::string runtime_pack_dir;
     std::string runtime_pack_source;  // "cli", "env", "bundled"
 
-    uint32_t width = 720;
-    uint32_t height = 1280;
-    uint32_t dpi = 320;
+    uint32_t width = 1080;
+    uint32_t height = 2400;
+    uint32_t dpi = 420;
     uint32_t logical_uid = 10000;
     std::string clock_choice = "realtime";
     std::string renderer_choice = "auto";

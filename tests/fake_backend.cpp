@@ -6,8 +6,8 @@ namespace artlet::tests {
 
 artlet_status_t FakeBackend::start(const artlet_runtime_config_t& config, std::string* error) {
     std::lock_guard<std::mutex> lock(mu_);
-    uint32_t w = config.display_width > 0 ? config.display_width : 720u;
-    uint32_t h = config.display_height > 0 ? config.display_height : 1280u;
+    uint32_t w = config.display_width > 0 ? config.display_width : runtime::kDefaultDisplayWidth;
+    uint32_t h = config.display_height > 0 ? config.display_height : runtime::kDefaultDisplayHeight;
     if (!fb_.allocate(w, h, error)) {
         return ARTLET_ERR_RUNTIME_INIT;
     }

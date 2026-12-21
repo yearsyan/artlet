@@ -251,7 +251,7 @@ bool seed_android_system_properties(JNIEnv* env,
     const std::string api_str =
         std::to_string(manifest.android_api_level > 0 ? manifest.android_api_level : 37u);
     const std::string api_full_str = api_str + ".0";
-    const std::string dpi_str = std::to_string(dpi > 0 ? dpi : 320u);
+    const std::string dpi_str = std::to_string(dpi > 0 ? dpi : kDefaultDisplayDpi);
     const std::string arch = abi64 == "arm64-v8a" ? "arm64" : "x86_64";
     std::vector<std::pair<std::string, std::string>> props = {
         {"ro.product.cpu.abi", abi64},
