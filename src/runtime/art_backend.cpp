@@ -910,6 +910,15 @@ void ArtRuntimeBackend::set_display_paused(bool paused) {
     cv_.notify_all();
 }
 
+void ArtRuntimeBackend::trim_memory(int32_t level) {
+    BootstrapCall call(*this, nullptr);
+    if (!call.env) return;
+    if (auto mid = call.method("dispatchTrimMemory", "(I)V", nullptr)) {
+        call.env->CallStaticVoidMethod(call.cls, mid, static_cast<jint>(level));
+        call.exception("exception in dispatchTrimMemory", nullptr);
+    }
+}
+
 artlet_status_t ArtRuntimeBackend::start_activity(const std::string& action,
                                                   const std::string& data_uri,
                                                   const std::string& component,

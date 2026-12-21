@@ -78,6 +78,8 @@ struct RunCliOptions {
     bool virtual_nav_bar = false;
     std::optional<int> status_bar_dp;
     std::optional<int> nav_bar_dp;
+    // nullopt = auto (clamp(host_ram / 2, 1 GiB, 4 GiB)); 0 = disabled; >0 = hard limit in bytes.
+    std::optional<uint64_t> max_memory_bytes;
 };
 
 // Default environment lookup wrapping std::getenv.
@@ -88,6 +90,7 @@ bool parse_uint32(std::string_view text, uint32_t* out, uint32_t min_val, uint32
 bool parse_int(std::string_view text, int* out, int min_val, int max_val);
 bool parse_size_wxh(std::string_view text, uint32_t* out_w, uint32_t* out_h);
 bool parse_bool_flag(std::string_view text, bool* out);
+bool parse_memory_limit(std::string_view text, std::optional<uint64_t>* out_bytes);
 
 // Host ABI label matching Runtime Pack manifest conventions.
 std::string host_abi_tag();

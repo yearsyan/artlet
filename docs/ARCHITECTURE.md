@@ -69,7 +69,7 @@ When stopping an APK, the CLI first closes the control socket, then posts Activi
 
 During host-to-Java calls, `BootstrapCall` holds a shared lock until the calling thread detaches from the VM. On shutdown, the VM thread acquires the exclusive lock, releases global class references, and invokes `DestroyJavaVM` while keeping NativeBridge available to report late background exceptions. Shared libraries are closed only after the VM thread exits.
 
-The standalone CLI enforces a 3-second shutdown watchdog and exits with code `124` if `DestroyJavaVM` stalls, bypassing destructors that would race a live VM. When embedding `ArtRuntimeBackend` directly as a library, `stop()` blocks until the VM thread finishes.
+The standalone CLI enforces a 3-second shutdown watchdog and exits with code `124` if `DestroyJavaVM` stalls, bypassing destructors that would race a live VM. It also runs a process memory watchdog (`--max-memory <size|off>` / `ARTLET_MAX_MEMORY`, defaulting to `clamp(host_ram / 2, 1 GiB, 4 GiB)`) that dispatches Android `onTrimMemory`/`onLowMemory` at 80% of the limit and terminates the process with exit code `137` if physical memory footprint (`phys_footprint` on macOS, `VmRSS + VmSwap` on Linux) sustains above the hard limit. When embedding `ArtRuntimeBackend` directly as a library, `stop()` blocks until the VM thread finishes.
 
 ---
 

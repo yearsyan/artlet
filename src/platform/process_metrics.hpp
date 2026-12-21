@@ -16,6 +16,7 @@ struct Memory {
 struct Resident {
     int64_t size{}, rss{}, file{}, anon{}, shmem{}, swap{};
     int64_t pss{}, private_dirty{}, private_clean{}, shared_dirty{}, shared_clean{}, swap_pss{};
+    int64_t footprint{};
     bool has_swap_pss{};
 };
 
