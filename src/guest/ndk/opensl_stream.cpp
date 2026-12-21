@@ -335,6 +335,7 @@ Result AudioObject::open() {
         } else if (!decode_only()) {
             output = audio::open(int(hz), int(channels), format);
             if (audio::factory && !output) return Resource;
+            if (output) output->set_stream_type(int(stream_type));
         }
         if (std::getenv("ARTLET_TRACE_AUDIO"))
             std::fprintf(stderr, "[Artlet][OpenSL] %s backend=%s rate=%u channels=%u "

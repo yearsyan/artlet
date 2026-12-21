@@ -43,7 +43,9 @@ When `ARTLET_AUDIO_DECODING=ON` (default), OpenSL ES (`SLDataFormat_MIME` / `And
 - **Dependencies & offline builds**: [src/media/codecs/CMakeLists.txt](../src/media/codecs/CMakeLists.txt) pins each codec source archive by version and SHA-256. For offline builds, pass `-DFETCHCONTENT_SOURCE_DIR_ARTLET_<NAME>=/path/to/src` (`MINIAUDIO`, `OPUS`, `OPUSFILE`, `OGG`, `VORBIS`, `NESTEGG`, plus `XAAC` and `MINIMP4` on Linux).
 - **Redistribution**: Include the generated `<build-dir>/audio-licenses/` directory alongside binary distributions.
 - **PCM-only builds**: Configure with `-DARTLET_AUDIO_DECODING=OFF` to skip downloading and compiling compressed audio libraries while retaining PCM playback, recording, AAudio, and hardware video.
-- **Audio diagnostics**: Set `ARTLET_TRACE_AUDIO=1` to inspect output drivers, queued bytes, and non-silent sample counts. With `--audio off` (or when no host audio device is available), `AudioTrack` continues draining buffers at nominal sample-rate timing.
+- **Playback volume** combines the player's gain with Android stream volume, stream mute, master mute, and ringer policy. The SDL mixer applies volume changes to queued audio over at most 4 ms. Playback continues while muted. The host's system volume stays unchanged.
+- **Streaming AudioTrack buffers** initially hold at least three device periods, converted to source frames. An app can request a smaller active buffer with `setBufferSizeInFrames`. With `--audio off` or no available output device, playback uses a clock at the nominal sample rate.
+- **Audio diagnostics** use `ARTLET_TRACE_AUDIO=1`. The trace includes the device period in frames, requested and allocated buffer sizes, effective gain, queued bytes, non-silent sample counts, and underruns. An underrun counts a transition from a full device request to a short one. Initial silence is excluded.
 
 ---
 

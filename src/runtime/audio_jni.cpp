@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -33,15 +35,17 @@ jint attributes(JNIEnv* env, jclass, jint stream, jobject builder) {
     return 0;
 }
 jint legacy_stream(JNIEnv* env, jclass, jobject attr) {
+    if (!attr) return audio::Music;
     auto get = env->GetMethodID(env->GetObjectClass(attr), "getUsage", "()I");
-    switch (env->CallIntMethod(attr, get)) {
-        case 2: return 0;
-        case 4: return 4;
-        case 5: return 5;
-        case 6: return 2;
-        case 13: return 1;
-        default: return 3;
-    }
+    return get ? audio::stream_for_usage(env->CallIntMethod(attr, get)) : audio::Music;
+}
+
+void set_stream_gain(JNIEnv*, jclass, jint stream, jfloat value) {
+    if (stream < 0 || stream >= audio::StreamCount || !std::isfinite(value)) return;
+    float gain = std::clamp(value, 0.f, 1.f);
+    float old = audio::stream_gains[stream].exchange(gain, std::memory_order_relaxed);
+    if (old != gain && std::getenv("ARTLET_TRACE_AUDIO"))
+        std::fprintf(stderr, "[Artlet][Audio] stream=%d gain=%.4f\n", stream, gain);
 }
 jint channels(JNIEnv*, jclass) { return 2; }
 jint max_rate(JNIEnv*, jclass) { return kRate; }
@@ -145,8 +149,8 @@ std::shared_ptr<Track> lookup_track(JNIEnv* env, jobject obj) {
     return it == tracks.end() ? nullptr : it->second;
 }
 
-jint track_setup(JNIEnv* env, jobject obj, jobject, jobject, jintArray rate, jobject masks, jint format,
-                 jint capacity, jint, jintArray session, jobject, jlong, jboolean offload, jint, jobject,
+jint track_setup(JNIEnv* env, jobject obj, jobject, jobject attr, jintArray rate, jobject masks, jint format,
+                 jint capacity, jint mode, jintArray session, jobject, jlong, jboolean offload, jint, jobject,
                  jstring, jstring) {
     if (offload || !sample_size(format) || !rate || !session || !masks) return -20;
     jint id = 0, hz = 0;
@@ -172,6 +176,25 @@ jint track_setup(JNIEnv* env, jobject obj, jobject, jobject, jintArray rate, job
     audio::Format fmt;
     if (to_audio_format(format, &fmt)) {
         track->output = audio::open(hz, ch, fmt);
+    }
+    if (track->output) {
+        const int stream = legacy_stream(env, nullptr, attr);
+        if (env->ExceptionCheck()) return -20;
+        track->output->set_stream_type(stream);
+        // SDL pulls complete device periods. Keep one in flight and two in
+        // reserve for the producer, in source frames even when resampling.
+        const auto device = track->output->device();
+        if (mode == 1 /* MODE_STREAM */ && device.rate > 0 && device.burst_frames > 0) {
+            int64_t burst = (int64_t(device.burst_frames) * hz + device.rate - 1) / device.rate;
+            if (burst <= INT32_MAX / track->frame_size / 3) {
+                track->buffer_frames = std::max(track->buffer_frames, int(3 * burst));
+                track->capacity = track->buffer_frames * track->frame_size;
+            }
+        }
+        if (std::getenv("ARTLET_TRACE_AUDIO"))
+            std::fprintf(stderr, "[Artlet][AudioTrack] stream=%d rate=%d deviceRate=%d burst=%d "
+                         "requested=%d capacity=%d\n", stream, hz, device.rate, device.burst_frames,
+                         capacity / track->frame_size, track->buffer_frames);
     }
     std::lock_guard guard(tracks_mu);
     static jlong next_handle = 1;
@@ -262,7 +285,12 @@ jint track_buffer_capacity_frames(JNIEnv* env, jobject obj) {
     std::lock_guard guard(t->mu);
     return t->capacity / t->frame_size;
 }
-jint track_underrun_count(JNIEnv*, jobject) { return 0; }
+jint track_underrun_count(JNIEnv* env, jobject obj) {
+    auto t = lookup_track(env, obj);
+    if (!t) return 0;
+    std::lock_guard guard(t->mu);
+    return t->output ? t->output->underruns() : 0;
+}
 jint track_latency(JNIEnv*, jobject) { return kLatencyMs; }
 jint track_get_playback_rate(JNIEnv* env, jobject obj) {
     auto t = lookup_track(env, obj);
@@ -602,6 +630,9 @@ const JNINativeMethod policy_methods[] = {
     METHOD("native_get_legacy_stream_for_audio_attributes",
            "(Landroid/media/AudioAttributes;)I", legacy_stream),
 };
+const JNINativeMethod service_methods[] = {
+    METHOD("nativeSetStreamGain", "(IF)V", set_stream_gain),
+};
 const JNINativeMethod system_methods[] = {
     METHOD("listAudioPorts", "(Ljava/util/ArrayList;[II)I", audio_ports),
     METHOD("listAudioPatches", "(Ljava/util/ArrayList;[I)I", audio_patches),
@@ -710,7 +741,8 @@ bool register_audio_natives(JNIEnv* env, std::string* error) {
         if (error) *error = std::string("RegisterNatives failed for ") + name;
         return false;
     };
-    return bind("android/media/AudioSystem", system_methods) &&
+    return bind("dev/artlet/services/HostAudioService", service_methods) &&
+           bind("android/media/AudioSystem", system_methods) &&
            bind("android/media/AudioPortEventHandler", port_handler_methods) &&
            bind("android/media/audiopolicy/AudioProductStrategy", policy_methods) &&
            bind("android/media/MediaRecorder", media_recorder_methods) &&
