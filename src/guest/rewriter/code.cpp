@@ -430,11 +430,27 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
                 edge(out, pc, Exit::Release, 9);
                 return finish(pc + 4);
             }
-            const bool spill = vector || rt == 31;
+            if (vector) {
+                // Destination v[rt] is dead before the load. Reserve 144 bytes on SP
+                // (preserving the 128-byte red zone and protecting the spill slot from
+                // async host signals), stash x16 via d[rt], and spill/reload through
+                // GPR x16 so unaligned SP never triggers SIGBUS.
+                out.push_back(0xd10243ffu);            // sub sp, sp, #144
+                out.push_back(0x9e670200u | rt);       // fmov d<rt>, x16
+                out.push_back(0x910003f0u);            // mov x16, sp
+                out.push_back(0xfd000200u | rt);       // str d<rt>, [x16]
+                constant(out, 16, addr);
+                out.push_back(simd[opc] | (16u << 5) | rt);
+                out.push_back(0x910003f0u);            // mov x16, sp
+                out.push_back(0xf9400210u);            // ldr x16, [x16]
+                out.push_back(0x910243ffu);            // add sp, sp, #144
+                continue;
+            }
+            const bool spill = rt == 31;
             const unsigned base = spill ? 16 : rt;
             if (spill) out.push_back(kPushIp);
             constant(out, base, addr);
-            out.push_back((vector ? simd : scalar)[opc] | (base << 5) | rt);
+            out.push_back(scalar[opc] | (base << 5) | rt);
             if (spill) out.push_back(kPopIp);
             continue;
         }
