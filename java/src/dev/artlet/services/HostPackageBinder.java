@@ -5,17 +5,29 @@ import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.VersionedPackage;
+import android.os.Binder;
 import android.os.Build;
+import android.os.IBinder;
 
 import com.android.internal.compat.CompatibilityRules;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 
 import dev.artlet.window.HostContext;
 
-/** Keep framework IPackageManager queries on the same catalog as Context.getPackageManager(). */
+/** Keep framework IPackageManager and IPermissionManager queries aligned with HostPackageManager. */
 final class HostPackageBinder {
+    private static final Map<IBinder, Boolean> REGISTERED_ATTRIBUTION_TOKENS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static volatile int sPermStateGranted = 0;
+    private static volatile int sPermStateHardDenied = 2;
+    private static volatile boolean sPermStatesResolved = false;
+
     private HostPackageBinder() {}
 
     private static Object slice(Method method, List<?> items) throws ReflectiveOperationException {
@@ -130,6 +142,93 @@ final class HostPackageBinder {
         } catch (PackageManager.NameNotFoundException missing) {
             if ("getPackageUid".equals(name)) return -1;
             if ("isPackageAvailable".equals(name)) return false;
+            return null;
+        }
+    }
+
+    static Object invokePermission(DeviceState state, Method method, Object[] args) throws Exception {
+        String name = method.getName();
+        switch (name) {
+            case "checkPermission": {
+                if (args == null || args.length < 4) return PackageManager.PERMISSION_DENIED;
+                int userId = (args[3] instanceof Integer) ? (Integer) args[3] : -1;
+                if (userId != 0) return PackageManager.PERMISSION_DENIED;
+                String pkg = (args[0] instanceof String) ? (String) args[0] : null;
+                String perm = (args[1] instanceof String) ? (String) args[1] : null;
+                return state.packageName.equals(pkg)
+                        ? HostPackageManager.applicationPermission(perm)
+                        : PackageManager.PERMISSION_DENIED;
+            }
+            case "checkUidPermission": {
+                if (args == null || args.length < 2) return PackageManager.PERMISSION_DENIED;
+                int uid = (args[0] instanceof Integer) ? (Integer) args[0] : -1;
+                String perm = (args[1] instanceof String) ? (String) args[1] : null;
+                return uid == state.logicalUid
+                        ? HostPackageManager.applicationPermission(perm)
+                        : PackageManager.PERMISSION_DENIED;
+            }
+            case "getPermissionRequestState": {
+                if (args == null || args.length < 2) return permissionRequestState(false);
+                String pkg = (args[0] instanceof String) ? (String) args[0] : null;
+                String perm = (args[1] instanceof String) ? (String) args[1] : null;
+                boolean granted = state.packageName.equals(pkg)
+                        && HostPackageManager.applicationPermission(perm) == PackageManager.PERMISSION_GRANTED;
+                return permissionRequestState(granted);
+            }
+            case "getPermissionFlags":
+                return 0;
+            case "shouldShowRequestPermissionRationale":
+            case "isPermissionRevokedByPolicy":
+            case "isAutoRevokeExempted":
+                return Boolean.FALSE;
+            case "getSplitPermissions":
+            case "getAllowlistedRestrictedPermissions":
+            case "getAutoRevokeExemptionGrantedPackages":
+            case "getAutoRevokeExemptionRequestedPackages":
+                return Collections.emptyList();
+            case "getAllPermissionStates":
+                return Collections.emptyMap();
+            case "getAllPermissionGroups":
+            case "queryPermissionsByGroup":
+                return slice(method, Collections.emptyList());
+            case "addOnPermissionsChangeListener":
+            case "removeOnPermissionsChangeListener":
+                return null;
+            case "registerAttributionSource": {
+                IBinder token = new Binder();
+                REGISTERED_ATTRIBUTION_TOKENS.put(token, Boolean.TRUE);
+                return token;
+            }
+            case "isRegisteredAttributionSource": {
+                IBinder token = extractAttributionToken(args != null && args.length >= 1 ? args[0] : null);
+                return token != null && REGISTERED_ATTRIBUTION_TOKENS.containsKey(token);
+            }
+            default:
+                return HostServiceRegistry.UNHANDLED;
+        }
+    }
+
+    private static int permissionRequestState(boolean granted) {
+        if (!sPermStatesResolved) {
+            try {
+                Class<?> pmCls = Class.forName("android.permission.PermissionManager");
+                sPermStateGranted = pmCls.getField("PERMISSION_GRANTED").getInt(null);
+                sPermStateHardDenied = pmCls.getField("PERMISSION_HARD_DENIED").getInt(null);
+            } catch (Throwable ignored) {
+                // Keep defaults matching Android's PermissionManager constants.
+            }
+            sPermStatesResolved = true;
+        }
+        return granted ? sPermStateGranted : sPermStateHardDenied;
+    }
+
+    private static IBinder extractAttributionToken(Object sourceState) {
+        if (sourceState == null) return null;
+        try {
+            Field f = sourceState.getClass().getField("token");
+            Object val = f.get(sourceState);
+            return val instanceof IBinder ? (IBinder) val : null;
+        } catch (Throwable ignored) {
             return null;
         }
     }

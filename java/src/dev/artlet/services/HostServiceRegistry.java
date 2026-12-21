@@ -61,6 +61,9 @@ public final class HostServiceRegistry {
         boolean sendActivityResult(IBinder token, String who, int requestCode, int resultCode, Intent data);
         boolean isForeground();
         boolean stopServiceToken(ComponentName name, IBinder token, int startId);
+        android.app.ActivityManager.RecentTaskInfo getRecentTaskInfo();
+        android.app.ActivityManager.RunningTaskInfo getRunningTaskInfo(boolean keepIntentExtra);
+        void finishTask();
     }
 
     private static final ConcurrentHashMap<String, IBinder> SERVICES = new ConcurrentHashMap<>();
@@ -393,6 +396,28 @@ public final class HostServiceRegistry {
                     return UNHANDLED;
                 });
 
+        final IBinder appTaskBinder = createLocalAidlBinder("android.app.IAppTask", (proxy, method, args) -> {
+            String name = method.getName();
+            ActivityManagerBridge am = sActivityManagerBridge;
+            if ("getTaskInfo".equals(name)) {
+                return am != null ? am.getRecentTaskInfo() : null;
+            }
+            if ("finishAndRemoveTask".equals(name)) {
+                if (am != null) am.finishTask();
+                return null;
+            }
+            if ("moveToFront".equals(name) || "setExcludeFromRecents".equals(name)) {
+                return null;
+            }
+            if ("startActivity".equals(name) && args != null && args.length >= 4) {
+                if (am != null && args[3] instanceof Intent) {
+                    return am.startActivity(null, null, (Intent) args[3], -1);
+                }
+                return -92;  // ActivityManager.START_CLASS_NOT_FOUND
+            }
+            return UNHANDLED;
+        });
+
         registerLocalAidlService("activity_task", "android.app.IActivityTaskManager", (proxy, method, args) -> {
             String name = method.getName();
             if ("startActivityIntentSender".equals(name)) return sPendingIntents.invoke(method, args);
@@ -401,6 +426,52 @@ public final class HostServiceRegistry {
             }
             if ("getActivityClientController".equals(name)) {
                 return activityClientController;
+            }
+            if ("getAppTasks".equals(name)) {
+                String callingPkg = (args != null && args.length >= 1 && args[0] instanceof String)
+                        ? (String) args[0] : null;
+                if (callingPkg != null && !callingPkg.isEmpty() && !state.packageName.equals(callingPkg)) {
+                    return java.util.Collections.emptyList();
+                }
+                ActivityManagerBridge am = sActivityManagerBridge;
+                if (am == null || am.getRecentTaskInfo() == null) {
+                    return java.util.Collections.emptyList();
+                }
+                return java.util.Collections.singletonList(appTaskBinder);
+            }
+            if ("getTasks".equals(name)) {
+                int maxNum = (args != null && args.length >= 1 && args[0] instanceof Integer)
+                        ? (Integer) args[0] : 0;
+                boolean keepIntentExtra = (args != null && args.length >= 3 && args[2] instanceof Boolean)
+                        && (Boolean) args[2];
+                int displayId = (args != null && args.length >= 4 && args[3] instanceof Integer)
+                        ? (Integer) args[3] : -1;
+                if (maxNum <= 0 || (displayId != -1 && displayId != Display.DEFAULT_DISPLAY)) {
+                    return java.util.Collections.emptyList();
+                }
+                ActivityManagerBridge am = sActivityManagerBridge;
+                android.app.ActivityManager.RunningTaskInfo info =
+                        am != null ? am.getRunningTaskInfo(keepIntentExtra) : null;
+                return info != null
+                        ? java.util.Collections.singletonList(info)
+                        : java.util.Collections.emptyList();
+            }
+            if ("getRecentTasks".equals(name)) {
+                int maxNum = (args != null && args.length >= 1 && args[0] instanceof Integer)
+                        ? (Integer) args[0] : 0;
+                int userId = (args != null && args.length >= 3 && args[2] instanceof Integer)
+                        ? (Integer) args[2] : 0;
+                java.util.List<android.app.ActivityManager.RecentTaskInfo> list =
+                        java.util.Collections.emptyList();
+                if (maxNum > 0 && (userId == 0 || userId == -2)) {
+                    ActivityManagerBridge am = sActivityManagerBridge;
+                    android.app.ActivityManager.RecentTaskInfo info =
+                            am != null ? am.getRecentTaskInfo() : null;
+                    if (info != null) {
+                        list = java.util.Collections.singletonList(info);
+                    }
+                }
+                return method.getReturnType().getConstructor(java.util.List.class).newInstance(list);
             }
             if (("startActivity".equals(name) || "startActivityAsUser".equals(name))
                     && args != null && args.length >= 8) {
@@ -520,6 +591,8 @@ public final class HostServiceRegistry {
         registerLocalAidlService(android.content.Context.SHORTCUT_SERVICE,
                 HostShortcutService.INTERFACE, new HostShortcutService(state));
         registerLocalAidlService("package", "android.content.pm.IPackageManager", HostPackageBinder::invoke);
+        registerLocalAidlService("permissionmgr", "android.permission.IPermissionManager",
+                (proxy, method, args) -> HostPackageBinder.invokePermission(state, method, args));
         HostStorageServices.install(state);
         HostWifiService.install(state);
         HostLocationService.install(state);

@@ -1,8 +1,10 @@
 package dev.artlet.app;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.Application;
 import android.app.Instrumentation;
+import android.app.TaskInfo;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -14,7 +16,9 @@ import android.content.res.TypedArray;
 import android.content.res.Resources;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -339,6 +343,100 @@ public final class HostActivityManager implements HostServiceRegistry.ActivityMa
             if (r.token == token) return 1;
         }
         return -1;
+    }
+
+    @Override
+    public synchronized ActivityManager.RecentTaskInfo getRecentTaskInfo() {
+        if (mTaskStack.isEmpty()) return null;
+        ActivityRecord root = mTaskStack.get(0);
+        ActivityRecord top = mTaskStack.get(mTaskStack.size() - 1);
+        ActivityManager.RecentTaskInfo info = new ActivityManager.RecentTaskInfo();
+        info.id = 1;
+        info.persistentId = 1;
+        info.affiliatedTaskId = 1;
+        populateTaskInfo(info, root, top, mTaskStack.size(), /*keepIntentExtra=*/true);
+        return info;
+    }
+
+    @Override
+    public synchronized ActivityManager.RunningTaskInfo getRunningTaskInfo(boolean keepIntentExtra) {
+        if (mTaskStack.isEmpty()) return null;
+        ActivityRecord root = mTaskStack.get(0);
+        ActivityRecord top = mTaskStack.get(mTaskStack.size() - 1);
+        int runningCount = 0;
+        for (ActivityRecord r : mTaskStack) {
+            if (!r.finishing && r.state != ActivityRecord.State.DESTROYED) {
+                runningCount++;
+            }
+        }
+        ActivityManager.RunningTaskInfo info = new ActivityManager.RunningTaskInfo();
+        info.id = 1;
+        info.numRunning = runningCount;
+        populateTaskInfo(info, root, top, mTaskStack.size(), keepIntentExtra);
+        return info;
+    }
+
+    @Override
+    public void finishTask() {
+        List<IBinder> tokens = new ArrayList<>();
+        synchronized (this) {
+            for (int i = mTaskStack.size() - 1; i >= 0; i--) {
+                ActivityRecord r = mTaskStack.get(i);
+                if (!r.finishing && r.state != ActivityRecord.State.DESTROYED) {
+                    tokens.add(r.token);
+                }
+            }
+        }
+        for (IBinder token : tokens) {
+            finishActivity(token, Activity.RESULT_CANCELED, null);
+        }
+    }
+
+    private void populateTaskInfo(TaskInfo info,
+                                  ActivityRecord root,
+                                  ActivityRecord top,
+                                  int stackSize,
+                                  boolean keepIntentExtra) {
+        String pkg = mProcess.deviceState.packageName;
+        ComponentName baseComp = new ComponentName(pkg, root.effectiveClassName());
+        ComponentName topComp = new ComponentName(pkg, top.effectiveClassName());
+        Intent baseIntent = root.intent != null
+                ? new Intent(root.intent)
+                : new Intent(Intent.ACTION_MAIN).setComponent(baseComp);
+        if (!keepIntentExtra) {
+            baseIntent.replaceExtras((Bundle) null);
+        }
+        boolean focused = top.state == ActivityRecord.State.RESUMED;
+        boolean visible = focused || top.state == ActivityRecord.State.PAUSED;
+
+        info.taskId = 1;
+        info.numActivities = stackSize;
+        info.isRunning = true;
+        info.baseIntent = baseIntent;
+        info.baseActivity = baseComp;
+        info.origActivity = baseComp;
+        info.topActivity = topComp;
+
+        setFieldIfPresent(TaskInfo.class, info, "realActivity", baseComp);
+        setFieldIfPresent(TaskInfo.class, info, "topActivityInfo", top.activityInfo);
+        setFieldIfPresent(TaskInfo.class, info, "displayId", Display.DEFAULT_DISPLAY);
+        setFieldIfPresent(TaskInfo.class, info, "userId", 0);
+        setFieldIfPresent(TaskInfo.class, info, "isVisible", visible);
+        setFieldIfPresent(TaskInfo.class, info, "isVisibleRequested", visible);
+        setFieldIfPresent(TaskInfo.class, info, "isFocused", focused);
+        setFieldIfPresent(TaskInfo.class, info, "isResizeable", mProcess.deviceState.freeformMode);
+        setFieldIfPresent(TaskInfo.class, info, "supportsMultiWindow", mProcess.deviceState.freeformMode);
+        setFieldIfPresent(TaskInfo.class, info, "lastActiveTime", SystemClock.uptimeMillis());
+        try {
+            Field cfgField = TaskInfo.class.getDeclaredField("configuration");
+            cfgField.setAccessible(true);
+            Object cfgObj = cfgField.get(info);
+            if (cfgObj instanceof Configuration) {
+                ((Configuration) cfgObj).setTo(mProcess.configuration);
+            }
+        } catch (Throwable ignored) {
+            // Optional across Android versions.
+        }
     }
 
     /**
