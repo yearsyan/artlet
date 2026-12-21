@@ -541,8 +541,10 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
 
     private static void dispatchFocus(WindowFrame frame, boolean focused) {
         Object info = frame.attachInfo;
+        if (info == null) return;
         setFieldIfPresent(info.getClass(), info, "mHasWindowFocus", focused);
         frame.rootView.dispatchWindowFocusChanged(focused);
+        dispatchTreeObserverWindowFocusChange(info, focused);
     }
 
     private void setVisible(boolean visible) {
@@ -2813,6 +2815,28 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
             return vto.dispatchOnPreDraw();
         }
         return false;
+    }
+
+    private static void dispatchTreeObserverWindowFocusChange(Object attachInfo, boolean hasFocus) {
+        ViewTreeObserver vto = extractTreeObserver(attachInfo);
+        if (vto == null) return;
+        Method m;
+        try {
+            m = ViewTreeObserver.class.getDeclaredMethod("dispatchOnWindowFocusChange", boolean.class);
+            m.setAccessible(true);
+        } catch (Throwable ignored) {
+            // Optional across Android API levels.
+            return;
+        }
+        try {
+            m.invoke(vto, hasFocus);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+            if (cause instanceof Error) throw (Error) cause;
+        } catch (IllegalAccessException ignored) {
+            // Unreachable after setAccessible(true).
+        }
     }
 
     private static void dispatchTreeObserverDraw(Object attachInfo) {
