@@ -100,6 +100,7 @@ struct Pool {
     std::map<jint, Sample> sounds;
     std::map<jint, Stream> streams;
     audio::Factory output;
+    int stream_type = audio::Music;
 
     void shutdown(JNIEnv* env) {
         {
@@ -153,7 +154,10 @@ struct Pool {
 
     void mix_loop() {
         std::unique_ptr<audio::Output> sink(output ? output(kRate, 2, audio::Format::Float) : nullptr);
-        if (sink) sink->play(true);
+        if (sink) {
+            sink->set_stream_type(stream_type);
+            sink->play(true);
+        }
         std::unique_lock lock(mutex);
         while (!closing) {
             wake.wait(lock, [&] { return closing || playing(); });
@@ -194,12 +198,20 @@ std::shared_ptr<Pool> lookup(JNIEnv* env, jobject self) {
     return it == pools.end() ? nullptr : it->second;
 }
 
-jint setup(JNIEnv* env, jobject self, jint max_streams, jobject, jstring) {
+jint setup(JNIEnv* env, jobject self, jint max_streams, jobject attributes, jstring) {
+    int stream_type = audio::Music;
+    if (attributes) {
+        auto usage = env->GetMethodID(env->GetObjectClass(attributes), "getUsage", "()I");
+        if (!usage) return -1;
+        stream_type = audio::stream_for_usage(env->CallIntMethod(attributes, usage));
+        if (env->ExceptionCheck()) return -1;
+    }
     std::lock_guard lock(registry_mutex);
     if (shutting_down || env->GetLongField(self, context_field)) return -1;
     auto pool = std::make_shared<Pool>();
     pool->limit = std::clamp(max_streams, 1, 32);
     pool->output = factory;
+    pool->stream_type = stream_type;
     pool->owner = env->NewWeakGlobalRef(self);
     if (!pool->owner) return -1;
     pools.emplace(++next_pool, pool);

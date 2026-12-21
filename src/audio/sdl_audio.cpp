@@ -5,6 +5,7 @@
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_error.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -71,15 +72,87 @@ public:
 class SdlOutput final : public Output {
     SDL_AudioStream* stream_;
     Device device_;
+    std::atomic<int> stream_type_{Music};
+    std::atomic<float> player_gain_{1.f};
+    std::atomic<bool> primed_{false};
+    std::atomic<int> underruns_{0};
+    // Only the SDL mixer thread pulls from this stream and runs postmix.
+    float previous_gain_ = -1.f;
+    bool short_read_ = false;
+    std::array<float, 8> tail_{};
+    int tail_channels_ = 0;
     std::atomic<uint64_t> mixed_{0}, audible_{0};
     uint64_t submitted_ = 0, next_report_ = 1;
     const uint8_t silence_;
     bool signal_ = false;
     bool trace_ = std::getenv("ARTLET_TRACE_AUDIO") != nullptr;
 
-    static void SDLCALL inspect(void* context, const SDL_AudioSpec*, float* samples, int bytes) {
+    float gain_target() const {
+        int type = stream_type_.load(std::memory_order_relaxed);
+        return player_gain_.load(std::memory_order_relaxed) *
+               stream_gains[type].load(std::memory_order_relaxed);
+    }
+
+    static void SDLCALL demand(void* context, SDL_AudioStream*, int additional, int total) {
         auto& out = *static_cast<SdlOutput*>(context);
-        int count = bytes / int(sizeof(float));
+        out.short_read_ = total > 0 && additional > 0;
+    }
+
+    void finish_period(const SDL_AudioSpec& spec, float* samples, int count, int valid) {
+        const int channels = spec.channels;
+        if (valid == count) {
+            tail_channels_ = channels <= int(tail_.size()) ? channels : 0;
+            if (tail_channels_) std::copy_n(samples + count - channels, channels, tail_.data());
+            primed_.store(true, std::memory_order_relaxed);
+            return;
+        }
+        // SDL pads a short pull with silence. Smooth the edge inside that
+        // padding only, without inserting frames or advancing the track clock.
+        const bool first = primed_.exchange(false, std::memory_order_relaxed);
+        if (first) underruns_.fetch_add(1, std::memory_order_relaxed);
+        const float* last = valid ? samples + valid - channels :
+                            first && tail_channels_ == channels ? tail_.data() : nullptr;
+        if (last && previous_gain_ > 0.f) {
+            const int fade = std::min((count - valid) / channels, spec.freq / 500);
+            for (int i = 1; i <= fade; ++i) {
+                const float gain = 1.f - float(i) / fade;
+                for (int ch = 0; ch < channels; ++ch) samples[valid++] = last[ch] * gain;
+            }
+        }
+        previous_gain_ = 0.f; // ramp up when data resumes
+    }
+
+    // SDL_OpenAudioDeviceStream gives each output a separate logical device.
+    // Apply changes at playback time, including to already buffered samples.
+    static void SDLCALL mix(void* context, const SDL_AudioSpec* spec, float* samples, int bytes) {
+        auto& out = *static_cast<SdlOutput*>(context);
+        const int count = bytes / int(sizeof(float));
+        if (spec->channels <= 0 || count < spec->channels) return;
+        int valid = count;
+        if (out.short_read_) {
+            // SDL's input deficit is approximate when resampling. Verify
+            // actual trailing silence and preserve whole interleaved frames.
+            while (valid && samples[valid - 1] == 0.f) --valid;
+            valid += (count - valid) % spec->channels;
+        }
+        const float target = out.gain_target();
+        int pos = 0;
+        if (out.previous_gain_ >= 0.f && out.previous_gain_ != target) {
+            // Ramp over at most 4 ms. Keep channels of each frame together.
+            const int frames = std::min(valid / spec->channels, std::max(1, spec->freq / 250));
+            for (int i = 1; i <= frames; ++i) {
+                const float gain = std::lerp(out.previous_gain_, target, float(i) / frames);
+                for (int ch = 0; ch < spec->channels; ++ch) samples[pos++] *= gain;
+            }
+        }
+        out.previous_gain_ = target;
+        if (target == 0.f) {
+            std::fill(samples + pos, samples + valid, 0.f);
+        } else if (target != 1.f) {
+            for (; pos < valid; ++pos) samples[pos] *= target;
+        }
+        out.finish_period(*spec, samples, count, valid);
+        if (!out.trace_) return;
         int audible = 0;
         for (int i = 0; i < count; ++i)
             audible += std::abs(samples[i]) > 0.0001f;
@@ -87,20 +160,24 @@ class SdlOutput final : public Output {
         out.audible_.fetch_add(audible, std::memory_order_relaxed);
     }
     void report() const {
-        std::fprintf(stderr, "[Artlet][Audio] submittedBytes=%llu queuedBytes=%d mixedSamples=%llu nonSilentSamples=%llu inputSignal=%d\n",
+        std::fprintf(stderr, "[Artlet][Audio] submittedBytes=%llu queuedBytes=%d mixedSamples=%llu "
+                     "nonSilentSamples=%llu inputSignal=%d gain=%.4f underruns=%d\n",
             (unsigned long long)submitted_, queued(), (unsigned long long)mixed_.load(),
-            (unsigned long long)audible_.load(), signal_);
+            (unsigned long long)audible_.load(), signal_, gain_target(), underruns());
     }
 public:
     SdlOutput(SDL_AudioStream* stream, Format format)
-        : stream_(stream), device_(stream), silence_(format == Format::U8 ? 128 : 0) {
-        if (trace_) SDL_SetAudioPostmixCallback(SDL_GetAudioStreamDevice(stream_), inspect, this);
+        : stream_(stream), device_(stream), silence_(format == Format::U8 ? 128 : 0) {}
+    bool attach() {
+        return SDL_SetAudioPostmixCallback(SDL_GetAudioStreamDevice(stream_), mix, this) &&
+               SDL_SetAudioStreamGetCallback(stream_, demand, this);
     }
     ~SdlOutput() override {
-        if (trace_) {
-            SDL_SetAudioPostmixCallback(SDL_GetAudioStreamDevice(stream_), nullptr, nullptr);
-            report();
-        }
+        // Do not let a queued tail play at full volume after detaching mix.
+        device_.enable(false);
+        SDL_SetAudioPostmixCallback(SDL_GetAudioStreamDevice(stream_), nullptr, nullptr);
+        SDL_SetAudioStreamGetCallback(stream_, nullptr, nullptr);
+        if (trace_) report();
         SDL_DestroyAudioStream(stream_);
     }
     bool put(const void* data, int bytes) override {
@@ -122,12 +199,21 @@ public:
     }
     int queued() const override { return SDL_GetAudioStreamQueued(stream_); }
     bool drain() override { return SDL_FlushAudioStream(stream_); }
-    void clear() override { SDL_ClearAudioStream(stream_); }
+    void clear() override {
+        SDL_ClearAudioStream(stream_);
+        primed_.store(false, std::memory_order_relaxed);
+    }
     DeviceSpec device() const override { return device_.spec(); }
     bool connected() const override { return device_.connected(); }
     void play(bool enabled) override { device_.enable(enabled); }
     bool speed(float ratio) override { return SDL_SetAudioStreamFrequencyRatio(stream_, ratio); }
-    void gain(float value) override { SDL_SetAudioStreamGain(stream_, std::clamp(value, 0.f, 1.f)); }
+    void set_stream_type(int stream) override {
+        stream_type_.store(stream >= 0 && stream < StreamCount ? stream : Music, std::memory_order_relaxed);
+    }
+    void gain(float value) override {
+        player_gain_.store(std::isfinite(value) ? std::clamp(value, 0.f, 1.f) : 0.f, std::memory_order_relaxed);
+    }
+    int underruns() const override { return underruns_.load(std::memory_order_relaxed); }
 };
 
 class SdlInput final : public Input {
@@ -159,7 +245,12 @@ Output* create_output(int rate, int channels, Format format) {
     if (std::getenv("ARTLET_TRACE_AUDIO"))
         std::fprintf(stderr, "[Artlet][Audio] output driver=%s rate=%d channels=%d bits=%d\n",
             SDL_GetCurrentAudioDriver(), rate, channels, SDL_AUDIO_BITSIZE(spec.format));
-    return new SdlOutput(stream, format);
+    auto output = std::make_unique<SdlOutput>(stream, format);
+    if (!output->attach()) {
+        std::fprintf(stderr, "[Artlet][Audio] cannot configure playback: %s\n", SDL_GetError());
+        return nullptr;
+    }
+    return output.release();
 }
 
 Input* create_input(int rate, int channels, Format format) {
@@ -182,6 +273,7 @@ SdlAudio::SdlAudio(bool headless) {
     auto* mode = std::getenv("ARTLET_AUDIO");
     const bool automatic = !mode || !*mode || std::strcmp(mode, "auto") == 0;
     if (automatic ? !headless : std::strcmp(mode, "sdl") == 0) {
+        for (auto& gain : stream_gains) gain.store(1.f, std::memory_order_relaxed);
         factory = create_output;
         input_factory = create_input;
     }

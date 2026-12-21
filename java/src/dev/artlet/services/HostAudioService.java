@@ -109,6 +109,21 @@ public final class HostAudioService {
 
     private HostAudioService() {}
 
+    // Keep policy on the service side. SDL consumes just the effective linear
+    // gain, including for buffers that were queued before a volume change.
+    private static native void nativeSetStreamGain(int stream, float gain);
+
+    private static void publishVolumeLocked(int s) {
+        float gain = mutedLocked(s) ? 0f : (float) sVolumes[s] / MAX_VOLUMES[s];
+        nativeSetStreamGain(s, gain);
+    }
+
+    static void publishVolumes() {
+        synchronized (LOCK) {
+            for (int s = 0; s < NUM_STREAMS; ++s) publishVolumeLocked(s);
+        }
+    }
+
     private static final class PlayerRecord {
         volatile int state = PLAYER_STATE_IDLE;
         volatile int sessionId = 0;
@@ -159,6 +174,7 @@ public final class HostAudioService {
             sAllowedCapturePolicy = AudioAttributes.ALLOW_CAPTURE_BY_ALL;
             sForcedVolumeStream = AudioManager.USE_DEFAULT_STREAM_TYPE;
             sFocusStack.clear();
+            publishVolumes();
         }
         sPlayers.clear();
         sModeDispatchers.clear();
@@ -246,10 +262,12 @@ public final class HostAudioService {
             case "getStreamMaxVolume":
                 return MAX_VOLUMES[clampStream(intArg(args, 0, AudioManager.STREAM_MUSIC))];
             case "setStreamVolume":
+            case "setStreamVolumeForUid":
             case "setStreamVolumeWithAttribution":
                 setStreamVolume(intArg(args, 0, AudioManager.STREAM_MUSIC), intArg(args, 1, 0));
                 return null;
             case "adjustStreamVolume":
+            case "adjustStreamVolumeForUid":
             case "adjustStreamVolumeWithAttribution":
                 adjustStreamVolume(intArg(args, 0, AudioManager.STREAM_MUSIC), intArg(args, 1, AudioManager.ADJUST_SAME));
                 return null;
@@ -270,6 +288,7 @@ public final class HostAudioService {
             case "setMasterMute":
                 synchronized (LOCK) {
                     sMasterMuted = boolArg(args, 0, false);
+                    publishVolumes();
                 }
                 return null;
             case "isVolumeFixed":
@@ -319,6 +338,7 @@ public final class HostAudioService {
                 if (isValidRingerMode(mode)) {
                     synchronized (LOCK) {
                         sRingerMode = mode;
+                        publishVolumes();
                     }
                 }
                 return null;
@@ -512,27 +532,21 @@ public final class HostAudioService {
                 || stream == AudioManager.STREAM_SYSTEM;
     }
 
+    private static boolean mutedLocked(int s) {
+        return sMasterMuted || sStreamMuted[s] || sVolumes[s] == 0
+                || (sRingerMode != AudioManager.RINGER_MODE_NORMAL && isStreamAffectedByRingerMode(s));
+    }
+
     private static boolean isStreamMute(int streamType) {
-        int s = clampStream(streamType);
         synchronized (LOCK) {
-            if (sMasterMuted || sStreamMuted[s]) return true;
-            if (sRingerMode != AudioManager.RINGER_MODE_NORMAL && isStreamAffectedByRingerMode(s)) {
-                return true;
-            }
-            return sVolumes[s] == 0 && MIN_VOLUMES[s] == 0;
+            return mutedLocked(clampStream(streamType));
         }
     }
 
     private static int getStreamVolume(int streamType) {
         int s = clampStream(streamType);
         synchronized (LOCK) {
-            if (sMasterMuted || sStreamMuted[s]) {
-                return MIN_VOLUMES[s];
-            }
-            if (sRingerMode != AudioManager.RINGER_MODE_NORMAL && isStreamAffectedByRingerMode(s)) {
-                return 0;
-            }
-            return sVolumes[s];
+            return mutedLocked(s) ? MIN_VOLUMES[s] : sVolumes[s];
         }
     }
 
@@ -554,12 +568,17 @@ public final class HostAudioService {
             } else {
                 sStreamMuted[s] = true;
             }
+            publishVolumeLocked(s);
         }
     }
 
     private static void adjustStreamVolume(int streamType, int direction) {
         int s = clampStream(streamType);
         synchronized (LOCK) {
+            if (direction == AudioManager.ADJUST_TOGGLE_MUTE) {
+                direction = sStreamMuted[s] || sVolumes[s] == 0
+                        ? AudioManager.ADJUST_UNMUTE : AudioManager.ADJUST_MUTE;
+            }
             switch (direction) {
                 case AudioManager.ADJUST_RAISE:
                     sStreamMuted[s] = false;
@@ -579,13 +598,11 @@ public final class HostAudioService {
                         sVolumes[s] = sLastAudible[s];
                     }
                     break;
-                case AudioManager.ADJUST_TOGGLE_MUTE:
-                    sStreamMuted[s] = !sStreamMuted[s];
-                    break;
                 case AudioManager.ADJUST_SAME:
                 default:
-                    break;
+                    return;
             }
+            publishVolumeLocked(s);
         }
     }
 
@@ -594,6 +611,8 @@ public final class HostAudioService {
         switch (aa.getUsage()) {
             case AudioAttributes.USAGE_VOICE_COMMUNICATION:
                 return AudioManager.STREAM_VOICE_CALL;
+            case AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING:
+                return AudioManager.STREAM_DTMF;
             case AudioAttributes.USAGE_ALARM:
                 return AudioManager.STREAM_ALARM;
             case AudioAttributes.USAGE_NOTIFICATION:

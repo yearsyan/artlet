@@ -82,6 +82,7 @@ int32_t Stream::initialize() {
     } else if (!input && audio::factory) {
         output_ = audio::open(c.sample_rate, c.channel_count, fmt);
         if (!output_) return Unavailable;
+        output_->set_stream_type(audio::stream_for_usage(c.usage));
         hardware = output_->device();
     } else {
         // Only the explicitly device-less backend uses a synthetic clock.

@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -7,6 +8,25 @@ namespace artlet::audio {
 // Shared by Java AudioTrack/AudioRecord and guest OpenSL/AAudio adapters.
 // Keep SDL on the executable side: the native bridge must not load another SDL instance.
 enum class Format { U8, S16, S32, Float };
+
+// The service and the SDL mixer both live in the executable. NativeBridge
+// and SoundPool only select a stream on the output returned by its factory.
+inline constexpr int Music = 3;
+inline constexpr int StreamCount = 12;
+inline std::atomic<float> stream_gains[StreamCount];
+
+inline int stream_for_usage(int usage) {
+    switch (usage) {
+        case 2: return 0;  // voice communication
+        case 3: return 8;  // DTMF
+        case 4: return 4;  // alarm
+        case 5: case 7: case 8: case 9: case 10: return 5;  // notification
+        case 6: return 2;  // ringtone
+        case 11: return 10; // accessibility
+        case 13: return 1; // system sounds
+        default: return Music;
+    }
+}
 
 // SDL's signed 32-bit format uses the full dynamic range. Preserve the high
 // 24 bits and do byte copies so unaligned buffers work on either guest ABI.
@@ -46,6 +66,8 @@ public:
     virtual void play(bool enabled) = 0;
     virtual void gain(float value) = 0;
     virtual bool speed(float ratio) { return ratio == 1.0f; }
+    virtual void set_stream_type(int stream) {}
+    virtual int underruns() const { return 0; }
 };
 
 class Input : public Endpoint {
