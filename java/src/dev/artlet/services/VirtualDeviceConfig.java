@@ -284,7 +284,7 @@ public final class VirtualDeviceConfig {
 
         public static int dpToPx(int dp, int densityDpi) {
             if (dp <= 0) return 0;
-            int dpi = densityDpi > 0 ? densityDpi : 320;
+            int dpi = densityDpi > 0 ? densityDpi : DeviceState.DEFAULT_DENSITY_DPI;
             return Math.round(dp * (dpi / 160.0f));
         }
 

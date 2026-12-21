@@ -136,8 +136,8 @@ artlet_status_t ArtRuntimeBackend::start_with_task(const artlet_runtime_config_t
         return ARTLET_ERR_NOT_FOUND;
     }
 
-    uint32_t w = config.display_width > 0 ? config.display_width : 720u;
-    uint32_t h = config.display_height > 0 ? config.display_height : 1280u;
+    uint32_t w = config.display_width > 0 ? config.display_width : kDefaultDisplayWidth;
+    uint32_t h = config.display_height > 0 ? config.display_height : kDefaultDisplayHeight;
     if (!fb_.allocate(w, h, error)) {
         return ARTLET_ERR_RUNTIME_INIT;
     }
@@ -155,7 +155,7 @@ artlet_status_t ArtRuntimeBackend::start_with_task(const artlet_runtime_config_t
         logical_uid_ = config.logical_uid >= 10000u ? config.logical_uid : 10000u;
         display_width_ = w;
         display_height_ = h;
-        display_dpi_ = config.display_dpi > 0 ? config.display_dpi : 320u;
+        display_dpi_ = config.display_dpi > 0 ? config.display_dpi : kDefaultDisplayDpi;
         handles_resize_in_place_ = false;
         handles_resize_in_place_atomic_.store(false, std::memory_order_release);
         data_dir_ = std::filesystem::absolute(config.data_dir).lexically_normal().string();

@@ -562,7 +562,7 @@ bool parse_run_args(int argc,
         } else if (arg == "--size") {
             if (!take_val(tmp, "--size")) return false;
             if (!parse_size_wxh(tmp, &opts.width, &opts.height)) {
-                return fail("--size must have format <width>x<height> (240..4096 each), e.g. 720x1280.");
+                return fail("--size must have format <width>x<height> (240..4096 each), e.g. 1080x2400.");
             }
         } else if (arg == "--dpi") {
             if (!take_val(tmp, "--dpi")) return false;
@@ -766,10 +766,10 @@ void print_usage(std::ostream& out) {
         << "  --device-config <json>       Virtual device profile JSON (env ARTLET_DEVICE_CONFIG)\n"
         << "\n"
         << "Display & Window:\n"
-        << "  --width <px>                 Display width 240..4096 (default: 720)\n"
-        << "  --height <px>                Display height 240..4096 (default: 1280)\n"
+        << "  --width <px>                 Display width 240..4096 (default: 1080)\n"
+        << "  --height <px>                Display height 240..4096 (default: 2400)\n"
         << "  --size <WxH>                 Shorthand for --width and --height (e.g. 1080x2400)\n"
-        << "  --dpi <dpi>                  Display density DPI 120..640 (default: 320)\n"
+        << "  --dpi <dpi>                  Display density DPI 120..640 (default: 420)\n"
         << "  --window-mode <freeform|fixed>  Resize mode (default: freeform for SDL, fixed for headless)\n"
         << "  --refresh-hz <15..360>       Override virtual display refresh rate (e.g. 60, 90, 120, 144)\n"
         << "  --max-fps <0..360>           Optional app frame cadence cap on high-refresh displays\n"

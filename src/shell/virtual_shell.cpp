@@ -467,13 +467,13 @@ bool VirtualShellEngine::is_app_public_property(std::string_view key) {
 }
 
 std::unordered_map<std::string, std::string> VirtualShellEngine::build_base_properties() const {
-    uint32_t dpi = 320;
+    uint32_t dpi = runtime::kDefaultDisplayDpi;
     if (config_.backend) {
         auto st = config_.backend->status_json();
         if (st.is_object() && st.has("display")) {
             auto disp = st.get("display");
             if (disp.is_object() && disp.has("dpi")) {
-                dpi = static_cast<uint32_t>(disp.get("dpi").as_int(320));
+                dpi = static_cast<uint32_t>(disp.get("dpi").as_int(runtime::kDefaultDisplayDpi));
             }
         }
     }
@@ -1646,9 +1646,9 @@ int VirtualShellEngine::invoke_builtin(const std::vector<std::string>& argv,
         if (!config_.backend) return 1;
         auto st = config_.backend->status_json();
         auto disp = st.has("display") ? st.get("display") : st;
-        uint32_t cur_w = static_cast<uint32_t>(disp.get("width").as_int(720));
-        uint32_t cur_h = static_cast<uint32_t>(disp.get("height").as_int(1280));
-        uint32_t cur_dpi = static_cast<uint32_t>(disp.get("dpi").as_int(320));
+        uint32_t cur_w = static_cast<uint32_t>(disp.get("width").as_int(runtime::kDefaultDisplayWidth));
+        uint32_t cur_h = static_cast<uint32_t>(disp.get("height").as_int(runtime::kDefaultDisplayHeight));
+        uint32_t cur_dpi = static_cast<uint32_t>(disp.get("dpi").as_int(runtime::kDefaultDisplayDpi));
         if (argv.size() < 2) {
             streams.err("usage: wm [size [WxH|reset] | density [DPI|reset]]\n");
             return 1;
@@ -1658,7 +1658,8 @@ int VirtualShellEngine::invoke_builtin(const std::vector<std::string>& argv,
                 streams.out("Physical size: " + std::to_string(cur_w) + "x" + std::to_string(cur_h) + "\n");
                 return 0;
             }
-            uint32_t nw = 720, nh = 1280;
+            uint32_t nw = runtime::kDefaultDisplayWidth;
+            uint32_t nh = runtime::kDefaultDisplayHeight;
             if (argv[2] != "reset") {
                 size_t x = argv[2].find('x');
                 if (x == std::string::npos) x = argv[2].find('X');
@@ -1683,7 +1684,7 @@ int VirtualShellEngine::invoke_builtin(const std::vector<std::string>& argv,
                 return 0;
             }
             uint32_t ndpi = (argv[2] == "reset")
-                                ? 320u
+                                ? runtime::kDefaultDisplayDpi
                                 : static_cast<uint32_t>(std::strtoul(argv[2].c_str(), nullptr, 10));
             runtime::DisplayResizeResult r;
             std::string err;
@@ -1838,9 +1839,9 @@ int VirtualShellEngine::invoke_builtin(const std::vector<std::string>& argv,
         }
         if (sub == "display") {
             auto d = st.has("display") ? st.get("display") : st;
-            streams.out("Artlet Display: " + std::to_string(d.get("width").as_int(720)) + "x" +
-                        std::to_string(d.get("height").as_int(1280)) + " @" +
-                        std::to_string(d.get("dpi").as_int(320)) + "dpi (" +
+            streams.out("Artlet Display: " + std::to_string(d.get("width").as_int(runtime::kDefaultDisplayWidth)) + "x" +
+                        std::to_string(d.get("height").as_int(runtime::kDefaultDisplayHeight)) + " @" +
+                        std::to_string(d.get("dpi").as_int(runtime::kDefaultDisplayDpi)) + "dpi (" +
                         d.get("windowMode").as_string("fixed") + ")\n");
             return 0;
         }

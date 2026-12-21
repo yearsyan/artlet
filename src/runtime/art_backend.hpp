@@ -308,9 +308,9 @@ private:
     std::string remaining_non_daemon_threads_;
 
     uint32_t logical_uid_ = 10000;
-    uint32_t display_width_ = 720;
-    uint32_t display_height_ = 1280;
-    uint32_t display_dpi_ = 320;
+    uint32_t display_width_ = kDefaultDisplayWidth;
+    uint32_t display_height_ = kDefaultDisplayHeight;
+    uint32_t display_dpi_ = kDefaultDisplayDpi;
     bool freeform_mode_ = false;
     bool handles_resize_in_place_ = false;
     std::atomic<bool> handles_resize_in_place_atomic_{false};

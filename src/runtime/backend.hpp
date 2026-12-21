@@ -12,6 +12,10 @@
 
 namespace artlet::runtime {
 
+inline constexpr uint32_t kDefaultDisplayWidth = 1080;
+inline constexpr uint32_t kDefaultDisplayHeight = 2400;
+inline constexpr uint32_t kDefaultDisplayDpi = 420;
+
 struct UiNode {
     std::string node_id;
     std::string test_tag;
