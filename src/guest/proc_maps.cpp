@@ -92,11 +92,14 @@ std::string android_path(const Paths& p, std::string_view file) {
         auto rel = file.substr(p.data.size());
         constexpr std::string_view arm64_prefix = "host/code/lib/arm64-v8a/";
         constexpr std::string_view x86_prefix = "host/code/lib/x86_64/";
+        constexpr std::string_view dex_nested_prefix = "host/code/dex/code_cache/artlet-dex/";
         constexpr std::string_view dex_prefix = "host/code/dex/";
         if (rel.starts_with(arm64_prefix))
             return p.app + "/lib/arm64/" + std::string(rel.substr(arm64_prefix.size()));
         if (rel.starts_with(x86_prefix))
             return p.app + "/lib/x86_64/" + std::string(rel.substr(x86_prefix.size()));
+        if (rel.starts_with(dex_nested_prefix))
+            return p.user + "code_cache/artlet-dex/" + std::string(rel.substr(dex_nested_prefix.size()));
         if (rel.starts_with(dex_prefix))
             return p.user + "code_cache/artlet-dex/" + std::string(rel.substr(dex_prefix.size()));
         if (rel.starts_with("app/"))

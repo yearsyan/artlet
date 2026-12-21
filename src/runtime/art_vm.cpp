@@ -594,7 +594,28 @@ bool ArtRuntimeBackend::init_vm_and_host_runtime(const std::filesystem::path& fr
         return ok;
     };
     std::future<bool> pending_probe;
-#if !defined(__APPLE__)
+    const bool has_android_runtime =
+        (!manifest_.core_native_classes.empty() || !manifest_.graphics_native_classes.empty()) &&
+        !manifest_.libandroid_runtime_path.empty() &&
+        std::filesystem::exists(manifest_.libandroid_runtime_path);
+#if defined(__APPLE__)
+    // Darwin links the host HWUI bridge into libandroid_runtime_artlet.dylib, which has no
+    // dependency on a started ART VM until JNI_OnLoad. Open it and start the ANGLE Metal probe
+    // before JNI_CreateJavaVM so probe latency overlaps VM initialization (matching Linux).
+    bool runtime_preloaded = false;
+    if (has_android_runtime) {
+        if (!libandroid_runtime_.open(manifest_.libandroid_runtime_path, /*global_symbols=*/false, &dl_err)) {
+            if (error) *error = "failed to load libandroid_runtime: " + dl_err;
+            return false;
+        }
+        runtime_preloaded = true;
+        hwui_bridge_.bind(libandroid_runtime_, nullptr);
+        if (renderer_mode_ != RendererMode::Cpu && hwui_bridge_.bound() &&
+            manifest_.graphics.supports_backend("ganesh-gles")) {
+            pending_probe = std::async(std::launch::async | std::launch::deferred, probe_gl);
+        }
+    }
+#else
     // This bridge has no JNI dependency. Keep the smoke readback and the
     // normal auto/forced policy, but overlap the probe with VM initialization.
     const auto hwui_path = manifest_.root_dir / "lib64/libhwui_artlet.so";
@@ -637,15 +658,21 @@ bool ArtRuntimeBackend::init_vm_and_host_runtime(const std::filesystem::path& fr
     start_apk_preparation(env, target_path_, data_dir_, abi64);
     // Load the Runtime Pack framework library and invoke JNI_OnLoad.
     bool abilist_seeded_via_libbase = false;
-    if ((!manifest_.core_native_classes.empty() || !manifest_.graphics_native_classes.empty()) &&
-        !manifest_.libandroid_runtime_path.empty() &&
-        std::filesystem::exists(manifest_.libandroid_runtime_path)) {
+    if (has_android_runtime) {
         // Keep libandroid_runtime in RTLD_LOCAL scope so AOSP libc++.so and framework
         // symbols never leak into host Mesa/EGL/LLVM drivers loaded later.
+#if defined(__APPLE__)
+        if (!runtime_preloaded &&
+            !libandroid_runtime_.open(manifest_.libandroid_runtime_path, /*global_symbols=*/false, &dl_err)) {
+            if (error) *error = "failed to load libandroid_runtime: " + dl_err;
+            return false;
+        }
+#else
         if (!libandroid_runtime_.open(manifest_.libandroid_runtime_path, /*global_symbols=*/false, &dl_err)) {
             if (error) *error = "failed to load libandroid_runtime: " + dl_err;
             return false;
         }
+#endif
 
         artlet::startup::mark("runtime_loaded");
         // Negotiate Artlet HWUI graphics renderer policy BEFORE HostRuntime JNI_OnLoad
@@ -657,7 +684,7 @@ bool ArtRuntimeBackend::init_vm_and_host_runtime(const std::filesystem::path& fr
 #if defined(__APPLE__)
         // Darwin links the host HWUI objects into the JNI runtime. Older
         // software-only packs have no bridge and still work in cpu/auto.
-        hwui_bridge_.bind(libandroid_runtime_, nullptr);
+        if (!hwui_bridge_.bound()) hwui_bridge_.bind(libandroid_runtime_, nullptr);
 #else
         if (!hwui_bridge_.bound()) bind_hwui();
 #endif

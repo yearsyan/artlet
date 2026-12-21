@@ -1,16 +1,22 @@
 package dev.artlet.services;
 
 import android.content.ComponentName;
+import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ComponentInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.PermissionGroupInfo;
 import android.content.pm.PermissionInfo;
+import android.content.pm.ProviderInfo;
+import android.content.pm.ServiceInfo;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
 import android.content.pm.PackageManager.NameNotFoundException;
 import android.content.res.AssetManager;
 import android.content.res.Resources;
 import android.os.Parcel;
+import android.os.Parcelable;
 
 import com.android.internal.pm.parsing.PackageInfoCommonUtils;
 import com.android.internal.pm.parsing.PackageParser2;
@@ -230,6 +236,33 @@ final class HostPackageCatalog {
         return entry.read(flags);
     }
 
+    ActivityInfo getActivityInfo(ComponentName component, int flags) throws NameNotFoundException {
+        return getComponent(component, PackageManager.GET_ACTIVITIES, ActivityInfo.CREATOR, flags);
+    }
+
+    ActivityInfo getReceiverInfo(ComponentName component, int flags) throws NameNotFoundException {
+        return getComponent(component, PackageManager.GET_RECEIVERS, ActivityInfo.CREATOR, flags);
+    }
+
+    ServiceInfo getServiceInfo(ComponentName component, int flags) throws NameNotFoundException {
+        return getComponent(component, PackageManager.GET_SERVICES, ServiceInfo.CREATOR, flags);
+    }
+
+    ProviderInfo getProviderInfo(ComponentName component, int flags) throws NameNotFoundException {
+        return getComponent(component, PackageManager.GET_PROVIDERS, ProviderInfo.CREATOR, flags);
+    }
+
+    private <T extends ComponentInfo> T getComponent(ComponentName component,
+                                                     long kindFlag,
+                                                     Parcelable.Creator<T> creator,
+                                                     int flags) throws NameNotFoundException {
+        Entry entry = packages.get(component.getPackageName());
+        if (entry == null || (flags & PackageManager.MATCH_SYSTEM_ONLY) != 0) {
+            throw new NameNotFoundException(component.toString());
+        }
+        return entry.readComponent(component, kindFlag, creator, flags);
+    }
+
     List<PackageInfo> all(long flags) {
         List<PackageInfo> result = new ArrayList<>(packages.size());
         if ((flags & PackageManager.MATCH_SYSTEM_ONLY) != 0) return result;
@@ -266,6 +299,12 @@ final class HostPackageCatalog {
         private final Object signingLock = new Object();
         private boolean checkedSigning;
         private boolean hasSigning;
+        private SigningInfo cachedSigningInfo;
+        private Signature[] cachedLegacySignatures;
+        private Map<String, ActivityInfo> activityIndex;
+        private Map<String, ActivityInfo> receiverIndex;
+        private Map<String, ServiceInfo> serviceIndex;
+        private Map<String, ProviderInfo> providerIndex;
 
         Entry(AndroidPackage parsed, String path, int uid, long timestamp) {
             this.parsed = parsed;
@@ -275,11 +314,73 @@ final class HostPackageCatalog {
             this.timestamp = timestamp;
         }
 
+        private boolean collectSigningFast() {
+            try {
+                Class<?> verifierCls = Class.forName("android.util.apk.ApkSignatureVerifier");
+                Class<?> parseInputCls = Class.forName("android.content.pm.parsing.result.ParseInput");
+                Class<?> parseTypeCls = Class.forName("android.content.pm.parsing.result.ParseTypeImpl");
+                Class<?> parseResultCls = Class.forName("android.content.pm.parsing.result.ParseResult");
+                Class<?> signingDetailsCls = Class.forName("android.content.pm.SigningDetails");
+
+                int targetSdk = 1;
+                try {
+                    Object sdk = parsed.getClass().getMethod("getTargetSdkVersion").invoke(parsed);
+                    if (sdk instanceof Integer) targetSdk = (Integer) sdk;
+                } catch (ReflectiveOperationException ignored) {
+                }
+                int minScheme = (Integer) verifierCls
+                        .getMethod("getMinimumSignatureSchemeVersionForTargetSdk", int.class)
+                        .invoke(null, targetSdk);
+                Object input = parseTypeCls.getMethod("forParsingWithoutPlatformCompat").invoke(null);
+                Object result = verifierCls
+                        .getMethod("unsafeGetCertsWithoutVerification", parseInputCls, String.class, int.class)
+                        .invoke(null, input, path, minScheme);
+                boolean ok = Boolean.TRUE.equals(parseResultCls.getMethod("isSuccess").invoke(result));
+                if (!ok) {
+                    // Unsigned or malformed archive: matches PackageParserException path.
+                    hasSigning = false;
+                    return true;
+                }
+                Object details = parseResultCls.getMethod("getResult").invoke(result);
+                if (details == null) {
+                    hasSigning = false;
+                    return true;
+                }
+                boolean hasSigs = Boolean.TRUE.equals(signingDetailsCls.getMethod("hasSignatures").invoke(details));
+                if (!hasSigs) {
+                    hasSigning = false;
+                    return true;
+                }
+                Signature[] sigs = (Signature[]) signingDetailsCls.getMethod("getSignatures").invoke(details);
+                boolean hasPast = Boolean.TRUE.equals(
+                        signingDetailsCls.getMethod("hasPastSigningCertificates").invoke(details));
+                if (hasPast) {
+                    Signature[] past = (Signature[]) signingDetailsCls
+                            .getMethod("getPastSigningCertificates").invoke(details);
+                    if (past != null && past.length > 0) {
+                        cachedLegacySignatures = new Signature[]{past[0]};
+                    }
+                }
+                if (cachedLegacySignatures == null && sigs != null && sigs.length > 0) {
+                    cachedLegacySignatures = sigs.clone();
+                }
+                cachedSigningInfo = SigningInfo.class.getConstructor(signingDetailsCls).newInstance(details);
+                hasSigning = true;
+                return true;
+            } catch (ReflectiveOperationException | LinkageError e) {
+                return false;
+            }
+        }
+
         private boolean ensureSigning() throws NameNotFoundException {
             // Only signing callers need to wait for certificate collection. Ordinary
-            // queries can use the original manifest until the signed one is published.
+            // queries can use the original manifest until signing metadata is cached.
             synchronized (signingLock) {
                 if (checkedSigning) return hasSigning;
+                if (collectSigningFast()) {
+                    checkedSigning = true;
+                    return hasSigning;
+                }
                 try {
                     AndroidPackage signed = parse(new File(path), COLLECT_CERTIFICATES);
                     if (!name.equals(signed.getPackageName())) throw new NameNotFoundException(name);
@@ -298,9 +399,111 @@ final class HostPackageCatalog {
             return project(flags);
         }
 
+        private void configureAppInfo(ApplicationInfo app, long flags) {
+            app.sourceDir = app.publicSourceDir = path;
+            app.uid = uid;
+            int enabled = appState(name);
+            if (enabled != PackageManager.COMPONENT_ENABLED_STATE_DEFAULT) {
+                app.enabled = enabled == PackageManager.COMPONENT_ENABLED_STATE_ENABLED;
+            }
+            if ((flags & PackageManager.GET_META_DATA) == 0) app.metaData = null;
+            app.flags |= ApplicationInfo.FLAG_INSTALLED;
+            app.dataDir = name.equals(state.packageName) ? state.dataDir.getAbsolutePath() : null;
+            app.deviceProtectedDataDir = name.equals(state.packageName)
+                    ? state.deviceProtectedDataDir().getAbsolutePath() : null;
+            String abi = android.os.Build.SUPPORTED_64_BIT_ABIS.length > 0
+                    ? android.os.Build.SUPPORTED_64_BIT_ABIS[0]
+                    : "x86_64";
+            if (app.nativeLibraryDir == null || app.nativeLibraryDir.isEmpty()) {
+                app.nativeLibraryDir = name.equals(state.packageName)
+                        ? new File(new File(state.hostCodeDir(), "lib"), abi).getAbsolutePath()
+                        : (path + "!/lib/" + abi);
+            }
+            try {
+                java.lang.reflect.Field abiField = ApplicationInfo.class.getField("primaryCpuAbi");
+                if (abiField.get(app) == null) {
+                    abiField.set(app, abi);
+                }
+            } catch (Throwable ignored) {
+                // Hidden framework field on some API levels.
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private synchronized <T extends ComponentInfo> Map<String, T> componentIndex(long kindFlag) {
+            if (kindFlag == PackageManager.GET_ACTIVITIES && activityIndex != null) {
+                return (Map<String, T>) activityIndex;
+            }
+            if (kindFlag == PackageManager.GET_RECEIVERS && receiverIndex != null) {
+                return (Map<String, T>) receiverIndex;
+            }
+            if (kindFlag == PackageManager.GET_SERVICES && serviceIndex != null) {
+                return (Map<String, T>) serviceIndex;
+            }
+            if (kindFlag == PackageManager.GET_PROVIDERS && providerIndex != null) {
+                return (Map<String, T>) providerIndex;
+            }
+            long queryFlags = kindFlag | PackageManager.GET_META_DATA
+                    | PackageManager.MATCH_DISABLED_COMPONENTS | DIRECT_BOOT;
+            PackageInfo full = PackageInfoCommonUtils.generate(parsed, queryFlags, 0);
+            Map<String, ComponentInfo> map = new LinkedHashMap<>();
+            ComponentInfo[] arr = null;
+            if (full != null) {
+                if (kindFlag == PackageManager.GET_ACTIVITIES) arr = full.activities;
+                else if (kindFlag == PackageManager.GET_RECEIVERS) arr = full.receivers;
+                else if (kindFlag == PackageManager.GET_SERVICES) arr = full.services;
+                else if (kindFlag == PackageManager.GET_PROVIDERS) arr = full.providers;
+            }
+            if (arr != null) {
+                for (ComponentInfo c : arr) {
+                    if (c != null && c.name != null) {
+                        if (c.applicationInfo == null) c.applicationInfo = full.applicationInfo;
+                        map.put(c.name, c);
+                    }
+                }
+            }
+            if (kindFlag == PackageManager.GET_ACTIVITIES) activityIndex = (Map<String, ActivityInfo>) (Map<?, ?>) map;
+            else if (kindFlag == PackageManager.GET_RECEIVERS) receiverIndex = (Map<String, ActivityInfo>) (Map<?, ?>) map;
+            else if (kindFlag == PackageManager.GET_SERVICES) serviceIndex = (Map<String, ServiceInfo>) (Map<?, ?>) map;
+            else if (kindFlag == PackageManager.GET_PROVIDERS) providerIndex = (Map<String, ProviderInfo>) (Map<?, ?>) map;
+            return (Map<String, T>) map;
+        }
+
+        private synchronized <T extends ComponentInfo> T readComponent(ComponentName component,
+                                                                       long kindFlag,
+                                                                       Parcelable.Creator<T> creator,
+                                                                       int flags) throws NameNotFoundException {
+            Map<String, T> index = componentIndex(kindFlag);
+            T source = index.get(component.getClassName());
+            if (source == null) throw new NameNotFoundException(component.toString());
+            Parcel parcel = Parcel.obtain();
+            try {
+                source.writeToParcel(parcel, 0);
+                parcel.setDataPosition(0);
+                T clone = creator.createFromParcel(parcel);
+                if (clone.applicationInfo != null) {
+                    configureAppInfo(clone.applicationInfo, flags);
+                }
+                if ((flags & PackageManager.GET_META_DATA) == 0) {
+                    clone.metaData = null;
+                }
+                int override = componentState(component);
+                if (override != PackageManager.COMPONENT_ENABLED_STATE_DEFAULT) {
+                    clone.enabled = override == PackageManager.COMPONENT_ENABLED_STATE_ENABLED;
+                }
+                if (!HostIntentResolver.enabled(clone, flags)) {
+                    throw new NameNotFoundException(component.toString());
+                }
+                return clone;
+            } finally {
+                parcel.recycle();
+            }
+        }
+
         private synchronized PackageInfo project(long flags) throws NameNotFoundException {
             if ((flags & DIRECT_BOOT) == 0) flags |= DIRECT_BOOT;
-            PackageInfo source = PackageInfoCommonUtils.generate(parsed, flags, 0);
+            long genFlags = (cachedSigningInfo != null) ? (flags & ~SIGNING) : flags;
+            PackageInfo source = PackageInfoCommonUtils.generate(parsed, genFlags, 0);
             if (source == null) throw new NameNotFoundException(name);
             // Some generated fields alias the parsed package. Preserve Binder's
             // isolation for nested Bundles, arrays and component information.
@@ -310,8 +513,6 @@ final class HostPackageCatalog {
                 parcel.setDataPosition(0);
                 PackageInfo info = PackageInfo.CREATOR.createFromParcel(parcel);
                 ApplicationInfo app = info.applicationInfo;
-                app.sourceDir = app.publicSourceDir = path;
-                app.uid = uid;
                 if (name.equals(state.packageName) && info.requestedPermissionsFlags != null) {
                     // Match the primary app's existing host permission policy. Catalog
                     // apps only supply metadata and have no runtime grants.
@@ -319,30 +520,18 @@ final class HostPackageCatalog {
                         info.requestedPermissionsFlags[i] |= PackageInfo.REQUESTED_PERMISSION_GRANTED;
                     }
                 }
-                int enabled = appState(name);
-                if (enabled != PackageManager.COMPONENT_ENABLED_STATE_DEFAULT) {
-                    app.enabled = enabled == PackageManager.COMPONENT_ENABLED_STATE_ENABLED;
-                }
-                if ((flags & PackageManager.GET_META_DATA) == 0) app.metaData = null;
-                app.flags |= ApplicationInfo.FLAG_INSTALLED;
-                app.dataDir = name.equals(state.packageName) ? state.dataDir.getAbsolutePath() : null;
-                app.deviceProtectedDataDir = name.equals(state.packageName)
-                        ? state.deviceProtectedDataDir().getAbsolutePath() : null;
-                String abi = android.os.Build.SUPPORTED_64_BIT_ABIS.length > 0
-                        ? android.os.Build.SUPPORTED_64_BIT_ABIS[0]
-                        : "x86_64";
-                if (app.nativeLibraryDir == null || app.nativeLibraryDir.isEmpty()) {
-                    app.nativeLibraryDir = name.equals(state.packageName)
-                            ? new File(new File(state.hostCodeDir(), "lib"), abi).getAbsolutePath()
-                            : (path + "!/lib/" + abi);
-                }
-                try {
-                    java.lang.reflect.Field abiField = ApplicationInfo.class.getField("primaryCpuAbi");
-                    if (abiField.get(app) == null) {
-                        abiField.set(app, abi);
+                configureAppInfo(app, flags);
+                if (cachedSigningInfo != null) {
+                    if ((flags & PackageManager.GET_SIGNING_CERTIFICATES) != 0) {
+                        info.signingInfo = new SigningInfo(cachedSigningInfo);
                     }
-                } catch (Throwable ignored) {
-                    // Hidden framework field on some API levels.
+                    if ((flags & PackageManager.GET_SIGNATURES) != 0 && cachedLegacySignatures != null) {
+                        Signature[] copy = new Signature[cachedLegacySignatures.length];
+                        for (int i = 0; i < copy.length; i++) {
+                            copy[i] = new Signature(cachedLegacySignatures[i].toByteArray());
+                        }
+                        info.signatures = copy;
+                    }
                 }
                 info.firstInstallTime = info.lastUpdateTime = timestamp;
                 link(info.activities, app);

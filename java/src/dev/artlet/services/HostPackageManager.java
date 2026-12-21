@@ -159,20 +159,9 @@ public final class HostPackageManager extends PackageManager {
         return info.loadLabel(this);
     }
 
-    private static <T extends ComponentInfo> T find(T[] components, ComponentName name, int flags)
-            throws NameNotFoundException {
-        if (components != null) {
-            for (T component : components) {
-                if (name.getClassName().equals(component.name)
-                        && HostIntentResolver.enabled(component, flags)) return component;
-            }
-        }
-        throw new NameNotFoundException(name.toString());
-    }
-
     @Override
     public ActivityInfo getActivityInfo(ComponentName component, int flags) throws NameNotFoundException {
-        return find(getPackageInfo(component.getPackageName(), flags | GET_ACTIVITIES).activities, component, flags);
+        return mCatalog.getActivityInfo(component, flags);
     }
 
     @Override
@@ -300,21 +289,21 @@ public final class HostPackageManager extends PackageManager {
         return result;
     }
     @Override public ActivityInfo getReceiverInfo(ComponentName component, int flags) throws NameNotFoundException {
-        return find(getPackageInfo(component.getPackageName(), flags | GET_RECEIVERS).receivers, component, flags);
+        return mCatalog.getReceiverInfo(component, flags);
     }
     @Override public ActivityInfo getReceiverInfo(ComponentName component, ComponentInfoFlags flags)
             throws NameNotFoundException {
         return getReceiverInfo(component, (int) flags.getValue());
     }
     @Override public ServiceInfo getServiceInfo(ComponentName component, int flags) throws NameNotFoundException {
-        return find(getPackageInfo(component.getPackageName(), flags | GET_SERVICES).services, component, flags);
+        return mCatalog.getServiceInfo(component, flags);
     }
     @Override public ServiceInfo getServiceInfo(ComponentName component, ComponentInfoFlags flags)
             throws NameNotFoundException {
         return getServiceInfo(component, (int) flags.getValue());
     }
     @Override public ProviderInfo getProviderInfo(ComponentName component, int flags) throws NameNotFoundException {
-        return find(getPackageInfo(component.getPackageName(), flags | GET_PROVIDERS).providers, component, flags);
+        return mCatalog.getProviderInfo(component, flags);
     }
     @Override public ProviderInfo getProviderInfo(ComponentName component, ComponentInfoFlags flags)
             throws NameNotFoundException {

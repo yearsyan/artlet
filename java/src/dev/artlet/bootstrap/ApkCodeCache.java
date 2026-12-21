@@ -86,7 +86,7 @@ final class ApkCodeCache {
         }
         try {
             return extractLibraries();
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | ExecutionException | RuntimeException e) {
             // Never fall through to stale or partially updated native code.
             System.err.println("[Artlet][Bootstrap] Warning extracting APK native libs: " + e);
             return apkLibraryPath();
@@ -129,7 +129,11 @@ final class ApkCodeCache {
             if (entries.isEmpty() || data.getAbsolutePath().indexOf(File.pathSeparatorChar) >= 0) {
                 return null;
             }
-            File dir = directory("host", "code", "dex");
+            File legacyDir = directory("host", "code", "dex");
+            // Keep extracted DEX files strictly under the read-only host/code/dex mount while
+            // preserving the /code_cache/artlet-dex/ suffix expected by Host ART parallel DEX open.
+            File dir = directory("host", "code", "dex", "code_cache", "artlet-dex");
+            cleanupLegacyFlatDex(legacyDir);
             int workers = Math.min(Math.min(MAX_DEX_WORKERS, Runtime.getRuntime().availableProcessors()),
                     Math.min(entries.size(), (int) (total / BYTES_PER_WORKER)));
             DexFiles result = new DexFiles(workers);
@@ -137,8 +141,13 @@ final class ApkCodeCache {
             for (ZipEntry entry : entries) {
                 result.files.add(new File(dir, entry.getName()).getAbsoluteFile());
             }
+            if (verifyStamp(dir, entries, result.files, false)) {
+                result.reused = true;
+                return result;
+            }
             if (workers < 2) {
                 result.reused = prepareDexSlice(zip, entries, result.files, 0, 1);
+                writeStamp(dir, entries, result.files);
                 return result;
             }
 
@@ -161,6 +170,7 @@ final class ApkCodeCache {
             } finally {
                 pool.shutdown();
             }
+            writeStamp(dir, entries, result.files);
             return result;
         }
     }
@@ -175,16 +185,18 @@ final class ApkCodeCache {
         return reused;
     }
 
-    private String extractLibraries() throws IOException {
+    private String extractLibraries() throws IOException, InterruptedException, ExecutionException {
         String prefix = "lib/" + abi + "/";
         Set<String> expected = new HashSet<>();
+        List<ZipEntry> entries = new ArrayList<>();
+        List<File> files = new ArrayList<>();
+        long totalBytes = 0;
         boolean deflated = false;
         File dir = new File(new File(new File(new File(data, "host"), "code"), "lib"), abi);
         try (ZipFile zip = new ZipFile(apk)) {
-            byte[] buffer = new byte[65536];
-            Enumeration<? extends ZipEntry> entries = zip.entries();
-            while (entries.hasMoreElements()) {
-                ZipEntry entry = entries.nextElement();
+            Enumeration<? extends ZipEntry> all = zip.entries();
+            while (all.hasMoreElements()) {
+                ZipEntry entry = all.nextElement();
                 String name = entry.getName();
                 if (!name.startsWith(prefix) || !name.endsWith(".so")) continue;
                 String base = name.substring(prefix.length());
@@ -192,24 +204,139 @@ final class ApkCodeCache {
                 if (expected.isEmpty()) dir = directory("host", "code", "lib", abi);
                 if (!expected.add(base)) throw new IOException("Duplicate library entry");
                 deflated |= entry.getMethod() != ZipEntry.STORED;
-                materialize(zip, entry, new File(dir, base), true, buffer);
+                entries.add(entry);
+                files.add(new File(dir, base));
+                if (entry.getSize() > 0) totalBytes += entry.getSize();
+            }
+            if (!entries.isEmpty() && !verifyStamp(dir, entries, files, true)) {
+                int workers = Math.min(Math.min(MAX_DEX_WORKERS, Runtime.getRuntime().availableProcessors()),
+                        Math.min(entries.size(), Math.max(1, (int) ((totalBytes + (8L << 20) - 1) / (8L << 20)))));
+                if (workers < 2) {
+                    prepareLibSlice(zip, entries, files, 0, 1);
+                } else {
+                    ExecutorService pool = Executors.newFixedThreadPool(workers, r -> {
+                        Thread worker = new Thread(r, "ArtletLibIO");
+                        worker.setDaemon(true);
+                        return worker;
+                    });
+                    try {
+                        List<Callable<Boolean>> jobs = new ArrayList<>(workers);
+                        for (int i = 0; i < workers; i++) {
+                            int first = i;
+                            jobs.add(() -> prepareLibSlice(zip, entries, files, first, workers));
+                        }
+                        for (Future<Boolean> job : pool.invokeAll(jobs)) {
+                            job.get();
+                        }
+                    } finally {
+                        pool.shutdown();
+                    }
+                }
+                writeStamp(dir, entries, files);
             }
         }
         // A package update can remove all native code for this ABI.
         if (Files.exists(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             if (expected.isEmpty()) directory("host", "code", "lib", abi);
-            File[] files = dir.listFiles();
-            if (files == null) throw new IOException("Cannot list APK library directory");
-            for (File file : files) {
+            File[] existing = dir.listFiles();
+            if (existing == null) throw new IOException("Cannot list APK library directory");
+            for (File file : existing) {
                 String name = file.getName();
                 if ((name.endsWith(".so") && !expected.contains(name)) || name.endsWith(".so.tmp")
-                        || name.equals(".artlet_abi_stamp")) Files.deleteIfExists(file.toPath());
+                        || name.equals(".artlet_abi_stamp")
+                        || (expected.isEmpty() && name.equals(STAMP_FILE))) {
+                    Files.deleteIfExists(file.toPath());
+                }
             }
         }
         if (expected.isEmpty()) return apkLibraryPath();
         String path = dir.getAbsolutePath();
         return deflated ? path + File.pathSeparator + apkLibraryPath()
                         : apkLibraryPath() + File.pathSeparator + path;
+    }
+
+    private static final String STAMP_FILE = ".artlet-cache-stamp-v1";
+
+    private static boolean prepareLibSlice(ZipFile zip, List<ZipEntry> entries, List<File> files,
+                                           int first, int stride) throws IOException {
+        boolean reused = true;
+        byte[] buffer = new byte[65536];
+        for (int i = first; i < entries.size(); i += stride) {
+            reused &= materialize(zip, entries.get(i), files.get(i), true, buffer);
+        }
+        return reused;
+    }
+
+    private static void cleanupLegacyFlatDex(File legacyDir) {
+        File[] children = legacyDir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            String name = child.getName();
+            if (name.endsWith(".dex") && Files.isRegularFile(child.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                child.delete();
+            }
+        }
+    }
+
+    // Fast warm-launch cache validation: verify the APK metadata and every ZIP entry's
+    // size+CRC against our host-private stamp, plus stat each materialized file on disk.
+    // Avoids re-reading hundreds of megabytes on every launch when the APK is unchanged.
+    private boolean verifyStamp(File dir, List<ZipEntry> entries, List<File> files, boolean executable) {
+        File stamp = new File(dir, STAMP_FILE);
+        if (!Files.isRegularFile(stamp.toPath(), LinkOption.NOFOLLOW_LINKS)) return false;
+        File apkFile = new File(apk);
+        String expectedHeader = apkFile.getAbsolutePath() + "\t" + apkFile.length() + "\t"
+                + apkFile.lastModified() + "\t" + entries.size();
+        try {
+            List<String> lines = Files.readAllLines(stamp.toPath(), java.nio.charset.StandardCharsets.UTF_8);
+            if (lines.size() != entries.size() + 1 || !expectedHeader.equals(lines.get(0))) {
+                return false;
+            }
+            for (int i = 0; i < entries.size(); i++) {
+                ZipEntry entry = entries.get(i);
+                File file = files.get(i);
+                if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+                        || file.length() != entry.getSize()
+                        || (executable ? !file.canExecute() : file.canWrite())) {
+                    return false;
+                }
+                String expectedRow = file.getName() + "\t" + entry.getSize() + "\t"
+                        + entry.getCrc() + "\t" + file.lastModified();
+                if (!expectedRow.equals(lines.get(i + 1))) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    private void writeStamp(File dir, List<ZipEntry> entries, List<File> files) {
+        File apkFile = new File(apk);
+        StringBuilder sb = new StringBuilder(entries.size() * 64 + 128);
+        sb.append(apkFile.getAbsolutePath()).append('\t')
+                .append(apkFile.length()).append('\t')
+                .append(apkFile.lastModified()).append('\t')
+                .append(entries.size()).append('\n');
+        for (int i = 0; i < entries.size(); i++) {
+            ZipEntry entry = entries.get(i);
+            File file = files.get(i);
+            sb.append(file.getName()).append('\t')
+                    .append(entry.getSize()).append('\t')
+                    .append(entry.getCrc()).append('\t')
+                    .append(file.lastModified()).append('\n');
+        }
+        File tmp = null;
+        try {
+            tmp = File.createTempFile(".artlet-stamp-", ".tmp", dir);
+            Files.write(tmp.toPath(), sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            tmp.setReadOnly();
+            Files.move(tmp.toPath(), new File(dir, STAMP_FILE).toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException ignored) {
+            if (tmp != null) tmp.delete();
+        }
     }
 
     private File directory(String... parts) throws IOException {
