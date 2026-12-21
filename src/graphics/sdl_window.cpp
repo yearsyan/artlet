@@ -1621,12 +1621,11 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                             }
                             const int32_t mx = clamp_coord(x, fb_w);
                             const int32_t my = clamp_coord(y, fb_h);
-                            float wx = ev.wheel.x;
-                            float wy = ev.wheel.y;
-                            if (ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
-                                wx = -wx;
-                                wy = -wy;
-                            }
+                            // SDL3's wheel x/y already incorporate the host OS's natural scrolling
+                            // preference on macOS/Wayland (matching Android AXIS_HSCROLL/AXIS_VSCROLL
+                            // and desktop browsers). Do not undo SDL_MOUSEWHEEL_FLIPPED here.
+                            const float wx = ev.wheel.x;
+                            const float wy = ev.wheel.y;
                             if (std::abs(wx) <= 0.001f && std::abs(wy) <= 0.001f) break;
                             const SDL_Keymod mods = SDL_GetModState();
                             const int32_t meta = map_sdl_mod_to_android(mods);
