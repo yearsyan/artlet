@@ -335,7 +335,22 @@ extern "C" long bionic_syscall(long number, ...) {
 #ifdef SYS_process_madvise
         case SYS_process_madvise: result = system_call(440, 5); break;
 #endif
-        case SYS_ioctl: result = system_call(29, 3); break;
+        case SYS_ioctl: {
+            uint64_t args[3]{va_arg(ap, uint64_t), va_arg(ap, uint64_t), va_arg(ap, uint64_t)};
+            if (auto dispatched = bionic_system::dispatch(29, args, false)) {
+                if (*dispatched < 0) {
+                    errno = static_cast<int>(-*dispatched);
+                    result = -1;
+                } else {
+                    result = *dispatched;
+                }
+            } else {
+                result = ::ioctl(session::descriptor(static_cast<int>(args[0])),
+                                 static_cast<unsigned long>(args[1]),
+                                 reinterpret_cast<void*>(args[2]));
+            }
+            break;
+        }
         case SYS_gettid:
         case SYS_getpid:
             result = ::syscall(number);

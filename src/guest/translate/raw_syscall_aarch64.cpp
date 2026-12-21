@@ -17,9 +17,11 @@
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -140,14 +142,25 @@ int64_t linux_ret(long rc) {
 }
 
 // AArch64 Linux asm-generic syscall numbers
+constexpr uint64_t kNrGetcwd = 17;
 constexpr uint64_t kNrEventfd2 = 19;
 constexpr uint64_t kNrEpollCreate1 = 20;
 constexpr uint64_t kNrEpollCtl = 21;
 constexpr uint64_t kNrEpollPwait = 22;
 constexpr uint64_t kNrFcntl = 25;
+constexpr uint64_t kNrIoctl = 29;
+constexpr uint64_t kNrLinkat = 37;
+constexpr uint64_t kNrRenameat = 38;
 constexpr uint64_t kNrStatfs = 43;
 constexpr uint64_t kNrFstatfs = 44;
+constexpr uint64_t kNrFallocate = 47;
 constexpr uint64_t kNrFaccessat = 48;
+constexpr uint64_t kNrChdir = 49;
+constexpr uint64_t kNrFchdir = 50;
+constexpr uint64_t kNrFchmod = 52;
+constexpr uint64_t kNrFchmodat = 53;
+constexpr uint64_t kNrFchownat = 54;
+constexpr uint64_t kNrFchown = 55;
 constexpr uint64_t kNrOpenat = 56;
 constexpr uint64_t kNrClose = 57;
 constexpr uint64_t kNrGetdents64 = 61;
@@ -161,18 +174,28 @@ constexpr uint64_t kNrPpoll = 73;
 constexpr uint64_t kNrReadlinkat = 78;
 constexpr uint64_t kNrNewfstatat = 79;
 constexpr uint64_t kNrFstat = 80;
+constexpr uint64_t kNrFsync = 82;
+constexpr uint64_t kNrFdatasync = 83;
 constexpr uint64_t kNrTimerfdCreate = 85;
 constexpr uint64_t kNrTimerfdSettime = 86;
 constexpr uint64_t kNrTimerfdGettime = 87;
+constexpr uint64_t kNrUtimensat = 88;
 constexpr uint64_t kNrExit = 93;
 constexpr uint64_t kNrExitGroup = 94;
+constexpr uint64_t kNrSetTidAddress = 96;
 constexpr uint64_t kNrFutex = 98;
+constexpr uint64_t kNrSetRobustList = 99;
 constexpr uint64_t kNrNanosleep = 101;
 constexpr uint64_t kNrClockGettime = 113;
 constexpr uint64_t kNrClockGetres = 114;
+constexpr uint64_t kNrClockNanosleep = 115;
 constexpr uint64_t kNrTkill = 130;
 constexpr uint64_t kNrTgkill = 131;
+constexpr uint64_t kNrSigaltstack = 132;
+constexpr uint64_t kNrRtSigaction = 134;
 constexpr uint64_t kNrRtSigprocmask = 135;
+constexpr uint64_t kNrRtSigpending = 136;
+constexpr uint64_t kNrUmask = 166;
 constexpr uint64_t kNrGettimeofday = 169;
 constexpr uint64_t kNrGetpid = 172;
 constexpr uint64_t kNrGetuid = 174;
@@ -203,9 +226,14 @@ constexpr uint64_t kNrMprotect = 226;
 constexpr uint64_t kNrMincore = 232;
 constexpr uint64_t kNrMadvise = 233;
 constexpr uint64_t kNrAccept4 = 242;
+constexpr uint64_t kNrRecvmmsg = 243;
+constexpr uint64_t kNrSendmmsg = 269;
 constexpr uint64_t kNrProcessVmReadv = 270;
+constexpr uint64_t kNrRenameat2 = 276;
 constexpr uint64_t kNrGetrandom = 278;
+constexpr uint64_t kNrMemfdCreate = 279;
 constexpr uint64_t kNrFaccessat2 = 439;
+constexpr uint64_t kNrEpollPwait2 = 441;
 
 }  // namespace
 
@@ -643,6 +671,213 @@ void handle_aarch64_raw_syscall(GuestThreadContext& ctx) {
                 reinterpret_cast<struct msghdr*>(strip_a64_tbi(a1)),
                 static_cast<int>(a2)));
             break;
+        case kNrGetcwd: {
+            auto* buf = reinterpret_cast<char*>(strip_a64_tbi(a0));
+            if (!buf) {
+                ret = -EFAULT;
+            } else if (!vfs::paths::getcwd(buf, static_cast<size_t>(a1))) {
+                ret = -static_cast<int64_t>(errno);
+            } else {
+                ret = static_cast<int64_t>(std::strlen(buf) + 1);
+            }
+            break;
+        }
+        case kNrIoctl:
+            ret = linux_ret(::ioctl(session::descriptor(static_cast<int>(a0)),
+                                    static_cast<unsigned long>(a1),
+                                    reinterpret_cast<void*>(strip_a64_tbi(a2))));
+            break;
+        case kNrLinkat:
+            ret = linux_ret(vfs::paths::linkat(
+                static_cast<int>(a0), reinterpret_cast<const char*>(strip_a64_tbi(a1)),
+                static_cast<int>(a2), reinterpret_cast<const char*>(strip_a64_tbi(a3)),
+                static_cast<int>(a4)));
+            break;
+        case kNrRenameat:
+            ret = linux_ret(vfs::paths::renameat(
+                static_cast<int>(a0), reinterpret_cast<const char*>(strip_a64_tbi(a1)),
+                static_cast<int>(a2), reinterpret_cast<const char*>(strip_a64_tbi(a3))));
+            break;
+        case kNrRenameat2: {
+            const unsigned flags = static_cast<unsigned>(a4);
+            if (flags == 0) {
+                ret = linux_ret(vfs::paths::renameat(
+                    static_cast<int>(a0), reinterpret_cast<const char*>(strip_a64_tbi(a1)),
+                    static_cast<int>(a2), reinterpret_cast<const char*>(strip_a64_tbi(a3))));
+            } else if (flags == 1u) {  // RENAME_NOREPLACE
+                struct stat st{};
+                if (vfs::stat_at(static_cast<int>(a2),
+                                 reinterpret_cast<const char*>(strip_a64_tbi(a3)),
+                                 &st, AT_SYMLINK_NOFOLLOW, vfs::Source::Syscall) == 0) {
+                    ret = -EEXIST;
+                } else {
+                    ret = linux_ret(vfs::paths::renameat(
+                        static_cast<int>(a0), reinterpret_cast<const char*>(strip_a64_tbi(a1)),
+                        static_cast<int>(a2), reinterpret_cast<const char*>(strip_a64_tbi(a3))));
+                }
+            } else {
+                ret = -EINVAL;
+            }
+            break;
+        }
+        case kNrFallocate:
+            ret = linux_ret(::fallocate(static_cast<int>(a0), static_cast<int>(a1),
+                                        static_cast<off_t>(a2), static_cast<off_t>(a3)));
+            break;
+        case kNrChdir:
+            ret = a0 ? linux_ret(vfs::paths::chdir(reinterpret_cast<const char*>(strip_a64_tbi(a0))))
+                     : -EFAULT;
+            break;
+        case kNrFchdir:
+            ret = linux_ret(vfs::paths::fchdir(static_cast<int>(a0)));
+            break;
+        case kNrFchmod:
+            ret = linux_ret(::fchmod(static_cast<int>(a0), static_cast<mode_t>(a1)));
+            break;
+        case kNrFchmodat: {
+            auto resolved = vfs::paths::resolve(static_cast<int>(a0),
+                                                reinterpret_cast<const char*>(strip_a64_tbi(a1)),
+                                                vfs::paths::Intent::Mutate);
+            ret = resolved.empty()
+                      ? -static_cast<int64_t>(errno)
+                      : linux_ret(::fchmodat(AT_FDCWD, resolved.c_str(), static_cast<mode_t>(a2), 0));
+            break;
+        }
+        case kNrFchownat: {
+            auto resolved = vfs::paths::resolve(static_cast<int>(a0),
+                                                reinterpret_cast<const char*>(strip_a64_tbi(a1)),
+                                                vfs::paths::Intent::Mutate);
+            ret = resolved.empty()
+                      ? -static_cast<int64_t>(errno)
+                      : linux_ret(::fchownat(AT_FDCWD, resolved.c_str(), static_cast<uid_t>(a2),
+                                             static_cast<gid_t>(a3), static_cast<int>(a4)));
+            break;
+        }
+        case kNrFchown:
+            ret = linux_ret(::fchown(static_cast<int>(a0), static_cast<uid_t>(a1),
+                                     static_cast<gid_t>(a2)));
+            break;
+        case kNrFsync:
+            ret = linux_ret(::fsync(static_cast<int>(a0)));
+            break;
+        case kNrFdatasync:
+            ret = linux_ret(::fdatasync(static_cast<int>(a0)));
+            break;
+        case kNrUtimensat: {
+            const auto* p = reinterpret_cast<const char*>(strip_a64_tbi(a1));
+            const auto* ts = reinterpret_cast<const struct timespec*>(strip_a64_tbi(a2));
+            if (!p) {
+                ret = linux_ret(::futimens(static_cast<int>(a0), ts));
+            } else {
+                auto resolved = vfs::paths::resolve(static_cast<int>(a0), p, vfs::paths::Intent::Mutate);
+                ret = resolved.empty()
+                          ? -static_cast<int64_t>(errno)
+                          : linux_ret(::utimensat(AT_FDCWD, resolved.c_str(), ts, static_cast<int>(a3)));
+            }
+            break;
+        }
+        case kNrSetTidAddress:
+            ret = static_cast<int64_t>(::syscall(SYS_gettid));
+            break;
+        case kNrSetRobustList:
+            ret = a1 == 24 ? 0 : -EINVAL;
+            break;
+        case kNrClockNanosleep: {
+            const int rc = ::clock_nanosleep(
+                static_cast<clockid_t>(a0), static_cast<int>(a1),
+                reinterpret_cast<const struct timespec*>(strip_a64_tbi(a2)),
+                reinterpret_cast<struct timespec*>(strip_a64_tbi(a3)));
+            ret = rc == 0 ? 0 : -static_cast<int64_t>(rc);
+            break;
+        }
+        case kNrSigaltstack: {
+            const int rc = arm64_sigaltstack(
+                reinterpret_cast<const Arm64AltStack*>(strip_a64_tbi(a0)),
+                reinterpret_cast<Arm64AltStack*>(strip_a64_tbi(a1)));
+            ret = rc == 0 ? 0 : -static_cast<int64_t>(rc);
+            break;
+        }
+        case kNrRtSigaction: {
+            if (static_cast<size_t>(a3) != sizeof(uint64_t)) {
+                ret = -EINVAL;
+                break;
+            }
+            struct KernelSigaction {
+                uint64_t handler, flags, restorer, mask;
+            };
+            Arm64Action in{}, out{};
+            const Arm64Action* in_ptr = nullptr;
+            if (auto* k_in = reinterpret_cast<const KernelSigaction*>(strip_a64_tbi(a1))) {
+                in = {k_in->flags, k_in->handler, k_in->mask, k_in->restorer};
+                in_ptr = &in;
+            }
+            auto* k_out = reinterpret_cast<KernelSigaction*>(strip_a64_tbi(a2));
+            const int rc = arm64_sigaction(static_cast<unsigned>(a0), in_ptr, k_out ? &out : nullptr);
+            if (rc != 0) {
+                ret = -static_cast<int64_t>(rc);
+            } else {
+                if (k_out) *k_out = {out.handler, out.flags, out.restorer, out.mask};
+                ret = 0;
+            }
+            break;
+        }
+        case kNrRtSigpending: {
+            if (static_cast<size_t>(a1) != sizeof(uint64_t)) {
+                ret = -EINVAL;
+                break;
+            }
+            auto* out = reinterpret_cast<uint64_t*>(strip_a64_tbi(a0));
+            if (!out) {
+                ret = -EFAULT;
+                break;
+            }
+            *out = Arm64Signals::current().pending_signals();
+            ret = 0;
+            break;
+        }
+        case kNrUmask:
+            ret = static_cast<int64_t>(::umask(static_cast<mode_t>(a0)));
+            break;
+        case kNrRecvmmsg:
+            ret = linux_ret(::recvmmsg(
+                static_cast<int>(a0),
+                reinterpret_cast<struct mmsghdr*>(strip_a64_tbi(a1)),
+                static_cast<unsigned int>(a2), static_cast<int>(a3),
+                reinterpret_cast<struct timespec*>(strip_a64_tbi(a4))));
+            break;
+        case kNrSendmmsg:
+            ret = linux_ret(::sendmmsg(
+                static_cast<int>(a0),
+                reinterpret_cast<struct mmsghdr*>(strip_a64_tbi(a1)),
+                static_cast<unsigned int>(a2), static_cast<int>(a3)));
+            break;
+        case kNrMemfdCreate:
+            ret = linux_ret(::syscall(SYS_memfd_create,
+                                      reinterpret_cast<const char*>(strip_a64_tbi(a0)),
+                                      static_cast<unsigned int>(a1)));
+            break;
+        case kNrEpollPwait2: {
+            const auto* tmo = reinterpret_cast<const struct timespec*>(strip_a64_tbi(a3));
+            const auto* sm = reinterpret_cast<const uint64_t*>(strip_a64_tbi(a4));
+            if (sm && static_cast<size_t>(a5) != sizeof(uint64_t)) {
+                ret = -EINVAL;
+                break;
+            }
+            int timeout_ms = -1;
+            if (tmo) {
+                if (tmo->tv_sec < 0 || tmo->tv_nsec < 0 || tmo->tv_nsec >= 1000000000L) {
+                    ret = -EINVAL;
+                    break;
+                }
+                const int64_t ms = static_cast<int64_t>(tmo->tv_sec) * 1000 + (tmo->tv_nsec + 999999) / 1000000;
+                timeout_ms = ms > INT32_MAX ? INT32_MAX : static_cast<int>(ms);
+            }
+            ret = linux_ret(aarch64_epoll_wait(
+                static_cast<int>(a0),
+                reinterpret_cast<AArch64EpollEvent*>(strip_a64_tbi(a1)),
+                static_cast<int>(a2), timeout_ms, sm));
+            break;
+        }
         case kNrRtSigprocmask: {
             if (static_cast<size_t>(a3) != sizeof(uint64_t)) {
                 ret = -EINVAL;

@@ -282,10 +282,11 @@ def decode_jni_java_export(sym: str) -> tuple[str, str] | None:
     if not sym.startswith("Java_"):
         return None
     body = sym[5:]
+    # Replace escaped sequences before stripping the `__<sig>` overload suffix so
+    # leading-underscore methods (`Class__1method` -> `Class_\x01method`) survive.
+    body = body.replace("_00024", "$").replace("_1", "\x01")
     if "__" in body:
         body = body.split("__", 1)[0]
-    # Replace escaped sequences temporarily so plain '_' separates class/method segments.
-    body = body.replace("_00024", "$").replace("_1", "\x01")
     parts = body.split("_")
     if len(parts) < 2:
         return None

@@ -233,9 +233,181 @@ int translate_sockopt(int g_level, int g_opt, int* h_level, int* h_opt,
     return -1;
 }
 
+struct BionicMmsghdr {
+    BionicMsghdr msg_hdr;
+    uint32_t msg_len;
+    uint32_t _pad;
+};
+static_assert(sizeof(BionicMmsghdr) == 64);
+
+int do_setsockopt(int fd, int g_level, int g_opt, const void* val, socklen_t len) {
+    int h_level = 0, h_opt = 0;
+    bool is_tv = false, is_err = false;
+    if (translate_sockopt(g_level, g_opt, &h_level, &h_opt, &is_tv, &is_err) != 0) {
+        errno = ENOPROTOOPT;
+        return -1;
+    }
+    if (is_tv) {
+        if (!val || len < 16) { errno = EINVAL; return -1; }
+        const auto* gtv = static_cast<const int64_t*>(val);
+        timeval htv{static_cast<time_t>(gtv[0]), static_cast<suseconds_t>(gtv[1])};
+        return ::setsockopt(fd, h_level, h_opt, &htv, sizeof(htv));
+    }
+    return ::setsockopt(fd, h_level, h_opt, val, len);
+}
+
+int do_getsockopt(int fd, int g_level, int g_opt, void* val, socklen_t* g_len) {
+    int h_level = 0, h_opt = 0;
+    bool is_tv = false, is_err = false;
+    if (translate_sockopt(g_level, g_opt, &h_level, &h_opt, &is_tv, &is_err) != 0) {
+        errno = ENOPROTOOPT;
+        return -1;
+    }
+    if (!val || !g_len) { errno = EFAULT; return -1; }
+    if (is_tv) {
+        timeval htv{};
+        socklen_t hlen = sizeof(htv);
+        const int rc = ::getsockopt(fd, h_level, h_opt, &htv, &hlen);
+        if (rc == 0) {
+            int64_t gtv[2] = {static_cast<int64_t>(htv.tv_sec), static_cast<int64_t>(htv.tv_usec)};
+            const socklen_t to_copy = std::min<socklen_t>(sizeof(gtv), *g_len);
+            std::memcpy(val, gtv, to_copy);
+            *g_len = sizeof(gtv);
+        }
+        return rc;
+    }
+    const int rc = ::getsockopt(fd, h_level, h_opt, val, g_len);
+    if (rc == 0 && is_err && *g_len >= sizeof(int)) {
+        int err_val = 0;
+        std::memcpy(&err_val, val, sizeof(err_val));
+        err_val = darwin_to_linux_errno(err_val);
+        std::memcpy(val, &err_val, sizeof(err_val));
+    }
+    return rc;
+}
+
+ssize_t do_sendmsg(int fd, const BionicMsghdr* g_msg, uint64_t gflags) {
+    if (!g_msg) { errno = EFAULT; return -1; }
+    msghdr h_msg{};
+    sockaddr_storage ss{};
+    socklen_t slen = 0;
+    if (g_msg->msg_name && g_msg->msg_namelen > 0) {
+        if (!guest_to_host_sockaddr(g_msg->msg_name, g_msg->msg_namelen, &ss, &slen)) return -1;
+        h_msg.msg_name = &ss;
+        h_msg.msg_namelen = slen;
+    }
+    h_msg.msg_iov = reinterpret_cast<iovec*>(g_msg->msg_iov);
+    h_msg.msg_iovlen = static_cast<int>(g_msg->msg_iovlen);
+    std::vector<uint8_t> h_ctrl;
+    if (g_msg->msg_control && g_msg->msg_controllen >= sizeof(BionicCmsghdr)) {
+        const auto* base = static_cast<const uint8_t*>(g_msg->msg_control);
+        size_t off = 0;
+        while (off + sizeof(BionicCmsghdr) <= g_msg->msg_controllen) {
+            const auto* gc = reinterpret_cast<const BionicCmsghdr*>(base + off);
+            if (gc->cmsg_len < sizeof(BionicCmsghdr) || gc->cmsg_len > g_msg->msg_controllen - off) break;
+            const size_t data_len = gc->cmsg_len - sizeof(BionicCmsghdr);
+            const size_t space = CMSG_SPACE(static_cast<unsigned>(data_len));
+            const size_t pos = h_ctrl.size();
+            h_ctrl.resize(pos + space, 0);
+            auto* hc = reinterpret_cast<cmsghdr*>(h_ctrl.data() + pos);
+            hc->cmsg_len = static_cast<socklen_t>(CMSG_LEN(static_cast<unsigned>(data_len)));
+            hc->cmsg_level = (gc->cmsg_level == 1) ? SOL_SOCKET : gc->cmsg_level;
+            hc->cmsg_type = (gc->cmsg_level == 1 && gc->cmsg_type == 1) ? SCM_RIGHTS : gc->cmsg_type;
+            if (data_len > 0) {
+                std::memcpy(CMSG_DATA(hc), base + off + sizeof(BionicCmsghdr), data_len);
+            }
+            const size_t aligned = (gc->cmsg_len + sizeof(long) - 1) & ~(sizeof(long) - 1);
+            if (aligned == 0 || aligned > g_msg->msg_controllen - off) break;
+            off += aligned;
+        }
+        if (!h_ctrl.empty()) {
+            h_msg.msg_control = h_ctrl.data();
+            h_msg.msg_controllen = static_cast<socklen_t>(h_ctrl.size());
+        }
+    }
+    return ::sendmsg(fd, &h_msg, translate_msg_flags(gflags));
+}
+
+ssize_t do_recvmsg(int fd, BionicMsghdr* g_msg, uint64_t gflags) {
+    if (!g_msg) { errno = EFAULT; return -1; }
+    msghdr h_msg{};
+    sockaddr_storage ss{};
+    if (g_msg->msg_name && g_msg->msg_namelen > 0) {
+        h_msg.msg_name = &ss;
+        h_msg.msg_namelen = sizeof(ss);
+    }
+    h_msg.msg_iov = reinterpret_cast<iovec*>(g_msg->msg_iov);
+    h_msg.msg_iovlen = static_cast<int>(g_msg->msg_iovlen);
+    std::vector<uint8_t> h_ctrl;
+    if (g_msg->msg_control && g_msg->msg_controllen > 0) {
+        h_ctrl.resize(std::max<size_t>(g_msg->msg_controllen, 256), 0);
+        h_msg.msg_control = h_ctrl.data();
+        h_msg.msg_controllen = static_cast<socklen_t>(h_ctrl.size());
+    }
+    const ssize_t rc = ::recvmsg(fd, &h_msg, translate_msg_flags(gflags));
+    if (rc < 0) return rc;
+    if (g_msg->msg_name && g_msg->msg_namelen > 0) {
+        socklen_t gl = g_msg->msg_namelen;
+        write_guest_sockaddr(ss, h_msg.msg_namelen, g_msg->msg_name, &gl);
+        g_msg->msg_namelen = gl;
+    }
+    int g_out_flags = 0;
+    if (h_msg.msg_flags & MSG_OOB) g_out_flags |= 0x0001;
+    if (h_msg.msg_flags & MSG_CTRUNC) g_out_flags |= 0x0008;
+    if (h_msg.msg_flags & MSG_TRUNC) g_out_flags |= 0x0020;
+    if (h_msg.msg_flags & MSG_EOR) g_out_flags |= 0x0080;
+    g_msg->msg_flags = g_out_flags;
+    if (g_msg->msg_control && g_msg->msg_controllen > 0) {
+        auto* dst = static_cast<uint8_t*>(g_msg->msg_control);
+        size_t out_off = 0;
+        for (cmsghdr* hc = CMSG_FIRSTHDR(&h_msg); hc; hc = CMSG_NXTHDR(&h_msg, hc)) {
+            const size_t hdr_sz = static_cast<size_t>(CMSG_DATA(hc) - reinterpret_cast<unsigned char*>(hc));
+            const size_t data_len = hc->cmsg_len > hdr_sz ? (hc->cmsg_len - hdr_sz) : 0;
+            const size_t g_len = sizeof(BionicCmsghdr) + data_len;
+            const size_t g_space = (g_len + sizeof(long) - 1) & ~(sizeof(long) - 1);
+            if (out_off + g_space > g_msg->msg_controllen) {
+                g_msg->msg_flags |= 0x0008;  // MSG_CTRUNC
+                break;
+            }
+            auto* gc = reinterpret_cast<BionicCmsghdr*>(dst + out_off);
+            std::memset(gc, 0, g_space);
+            gc->cmsg_len = g_len;
+            gc->cmsg_level = (hc->cmsg_level == SOL_SOCKET) ? 1 : hc->cmsg_level;
+            gc->cmsg_type = (hc->cmsg_level == SOL_SOCKET && hc->cmsg_type == SCM_RIGHTS) ? 1 : hc->cmsg_type;
+            if (data_len > 0) std::memcpy(dst + out_off + sizeof(BionicCmsghdr), CMSG_DATA(hc), data_len);
+            out_off += g_space;
+        }
+        g_msg->msg_controllen = out_off;
+    }
+    return rc;
+}
+
+int do_sendmmsg(int fd, BionicMmsghdr* vec, unsigned vlen, uint64_t gflags) {
+    if (!vec && vlen > 0) { errno = EFAULT; return -1; }
+    unsigned sent = 0;
+    for (; sent < vlen; ++sent) {
+        const ssize_t n = do_sendmsg(fd, &vec[sent].msg_hdr, gflags);
+        if (n < 0) return sent > 0 ? static_cast<int>(sent) : -1;
+        vec[sent].msg_len = static_cast<uint32_t>(n);
+    }
+    return static_cast<int>(sent);
+}
+
+int do_recvmmsg(int fd, BionicMmsghdr* vec, unsigned vlen, uint64_t gflags) {
+    if (!vec && vlen > 0) { errno = EFAULT; return -1; }
+    unsigned recvd = 0;
+    for (; recvd < vlen; ++recvd) {
+        const uint64_t f = (recvd > 0) ? (gflags | 0x0040) : gflags;  // MSG_DONTWAIT after first
+        const ssize_t n = do_recvmsg(fd, &vec[recvd].msg_hdr, f);
+        if (n < 0) return recvd > 0 ? static_cast<int>(recvd) : -1;
+        vec[recvd].msg_len = static_cast<uint32_t>(n);
+    }
+    return static_cast<int>(recvd);
+}
+
 }  // namespace
 
-int64_t net_syscall(uint64_t number, const uint64_t* args) {
+std::optional<int64_t> net_syscall(uint64_t number, const uint64_t* args) {
     auto sys_rc = [](int64_t rc) -> int64_t {
         return rc < 0 ? -static_cast<int64_t>(darwin_to_linux_errno(errno)) : rc;
     };
@@ -342,10 +514,34 @@ int64_t net_syscall(uint64_t number, const uint64_t* args) {
             }
             return sys_rc(rc);
         }
+        case 208:  // __NR_setsockopt
+            return sys_rc(do_setsockopt(static_cast<int>(args[0]), static_cast<int>(args[1]),
+                                        static_cast<int>(args[2]),
+                                        reinterpret_cast<const void*>(args[3]),
+                                        static_cast<socklen_t>(args[4])));
+        case 209:  // __NR_getsockopt
+            return sys_rc(do_getsockopt(static_cast<int>(args[0]), static_cast<int>(args[1]),
+                                        static_cast<int>(args[2]),
+                                        reinterpret_cast<void*>(args[3]),
+                                        reinterpret_cast<socklen_t*>(args[4])));
         case 210:  // __NR_shutdown
             return sys_rc(shutdown(static_cast<int>(args[0]), static_cast<int>(args[1])));
+        case 211:  // __NR_sendmsg
+            return sys_rc(do_sendmsg(static_cast<int>(args[0]),
+                                     reinterpret_cast<const BionicMsghdr*>(args[1]), args[2]));
+        case 212:  // __NR_recvmsg
+            return sys_rc(do_recvmsg(static_cast<int>(args[0]),
+                                     reinterpret_cast<BionicMsghdr*>(args[1]), args[2]));
+        case 243:  // __NR_recvmmsg
+            return sys_rc(do_recvmmsg(static_cast<int>(args[0]),
+                                      reinterpret_cast<BionicMmsghdr*>(args[1]),
+                                      static_cast<unsigned>(args[2]), args[3]));
+        case 269:  // __NR_sendmmsg
+            return sys_rc(do_sendmmsg(static_cast<int>(args[0]),
+                                      reinterpret_cast<BionicMmsghdr*>(args[1]),
+                                      static_cast<unsigned>(args[2]), args[3]));
         default:
-            return -38;  // -ENOSYS
+            return std::nullopt;
     }
 }
 
@@ -519,55 +715,17 @@ void install_net(Rewriter& engine, Imports& imports) {
     });
 
     bind_fn("setsockopt", [](Registers& r, std::string&) {
-        int h_level = 0, h_opt = 0;
-        bool is_tv = false, is_err = false;
-        if (translate_sockopt(static_cast<int>(r.x[1]), static_cast<int>(r.x[2]),
-                              &h_level, &h_opt, &is_tv, &is_err) != 0) {
-            errno = ENOPROTOOPT;
-            return net_result(r, -1);
-        }
-        if (is_tv) {
-            if (!r.x[3] || r.x[4] < 16) { errno = EINVAL; return net_result(r, -1); }
-            const auto* gtv = reinterpret_cast<const int64_t*>(r.x[3]);
-            timeval htv{static_cast<time_t>(gtv[0]), static_cast<suseconds_t>(gtv[1])};
-            return net_result(r, setsockopt(static_cast<int>(r.x[0]), h_level, h_opt, &htv, sizeof(htv)));
-        }
-        return net_result(r, setsockopt(static_cast<int>(r.x[0]), h_level, h_opt,
-                                        reinterpret_cast<const void*>(r.x[3]),
-                                        static_cast<socklen_t>(r.x[4])));
+        return net_result(r, do_setsockopt(static_cast<int>(r.x[0]), static_cast<int>(r.x[1]),
+                                           static_cast<int>(r.x[2]),
+                                           reinterpret_cast<const void*>(r.x[3]),
+                                           static_cast<socklen_t>(r.x[4])));
     });
 
     bind_fn("getsockopt", [](Registers& r, std::string&) {
-        int h_level = 0, h_opt = 0;
-        bool is_tv = false, is_err = false;
-        if (translate_sockopt(static_cast<int>(r.x[1]), static_cast<int>(r.x[2]),
-                              &h_level, &h_opt, &is_tv, &is_err) != 0) {
-            errno = ENOPROTOOPT;
-            return net_result(r, -1);
-        }
-        auto* g_len = reinterpret_cast<socklen_t*>(r.x[4]);
-        if (!r.x[3] || !g_len) { errno = EFAULT; return net_result(r, -1); }
-        if (is_tv) {
-            timeval htv{};
-            socklen_t hlen = sizeof(htv);
-            const int rc = getsockopt(static_cast<int>(r.x[0]), h_level, h_opt, &htv, &hlen);
-            if (rc == 0) {
-                int64_t gtv[2] = {static_cast<int64_t>(htv.tv_sec), static_cast<int64_t>(htv.tv_usec)};
-                const socklen_t to_copy = std::min<socklen_t>(sizeof(gtv), *g_len);
-                std::memcpy(reinterpret_cast<void*>(r.x[3]), gtv, to_copy);
-                *g_len = sizeof(gtv);
-            }
-            return net_result(r, rc);
-        }
-        const int rc = getsockopt(static_cast<int>(r.x[0]), h_level, h_opt,
-                                  reinterpret_cast<void*>(r.x[3]), g_len);
-        if (rc == 0 && is_err && *g_len >= sizeof(int)) {
-            int val = 0;
-            std::memcpy(&val, reinterpret_cast<const void*>(r.x[3]), sizeof(val));
-            val = darwin_to_linux_errno(val);
-            std::memcpy(reinterpret_cast<void*>(r.x[3]), &val, sizeof(val));
-        }
-        return net_result(r, rc);
+        return net_result(r, do_getsockopt(static_cast<int>(r.x[0]), static_cast<int>(r.x[1]),
+                                           static_cast<int>(r.x[2]),
+                                           reinterpret_cast<void*>(r.x[3]),
+                                           reinterpret_cast<socklen_t*>(r.x[4])));
     });
 
     bind_fn("select", [](Registers& r, std::string&) {
@@ -651,148 +809,26 @@ void install_net(Rewriter& engine, Imports& imports) {
         return true;
     });
 
-    auto do_sendmsg = [](int fd, const BionicMsghdr* g_msg, uint64_t gflags) -> ssize_t {
-        if (!g_msg) { errno = EFAULT; return -1; }
-        msghdr h_msg{};
-        sockaddr_storage ss{};
-        socklen_t slen = 0;
-        if (g_msg->msg_name && g_msg->msg_namelen > 0) {
-            if (!guest_to_host_sockaddr(g_msg->msg_name, g_msg->msg_namelen, &ss, &slen)) return -1;
-            h_msg.msg_name = &ss;
-            h_msg.msg_namelen = slen;
-        }
-        h_msg.msg_iov = reinterpret_cast<iovec*>(g_msg->msg_iov);
-        h_msg.msg_iovlen = static_cast<int>(g_msg->msg_iovlen);
-        std::vector<uint8_t> h_ctrl;
-        if (g_msg->msg_control && g_msg->msg_controllen >= sizeof(BionicCmsghdr)) {
-            const auto* base = static_cast<const uint8_t*>(g_msg->msg_control);
-            size_t off = 0;
-            while (off + sizeof(BionicCmsghdr) <= g_msg->msg_controllen) {
-                const auto* gc = reinterpret_cast<const BionicCmsghdr*>(base + off);
-                if (gc->cmsg_len < sizeof(BionicCmsghdr) || gc->cmsg_len > g_msg->msg_controllen - off) break;
-                const size_t data_len = gc->cmsg_len - sizeof(BionicCmsghdr);
-                const size_t space = CMSG_SPACE(static_cast<unsigned>(data_len));
-                const size_t pos = h_ctrl.size();
-                h_ctrl.resize(pos + space, 0);
-                auto* hc = reinterpret_cast<cmsghdr*>(h_ctrl.data() + pos);
-                hc->cmsg_len = static_cast<socklen_t>(CMSG_LEN(static_cast<unsigned>(data_len)));
-                hc->cmsg_level = (gc->cmsg_level == 1) ? SOL_SOCKET : gc->cmsg_level;
-                hc->cmsg_type = (gc->cmsg_level == 1 && gc->cmsg_type == 1) ? SCM_RIGHTS : gc->cmsg_type;
-                if (data_len > 0) {
-                    std::memcpy(CMSG_DATA(hc), base + off + sizeof(BionicCmsghdr), data_len);
-                }
-                const size_t aligned = (gc->cmsg_len + sizeof(long) - 1) & ~(sizeof(long) - 1);
-                if (aligned == 0 || aligned > g_msg->msg_controllen - off) break;
-                off += aligned;
-            }
-            if (!h_ctrl.empty()) {
-                h_msg.msg_control = h_ctrl.data();
-                h_msg.msg_controllen = static_cast<socklen_t>(h_ctrl.size());
-            }
-        }
-        return ::sendmsg(fd, &h_msg, translate_msg_flags(gflags));
-    };
-
-    auto do_recvmsg = [](int fd, BionicMsghdr* g_msg, uint64_t gflags) -> ssize_t {
-        if (!g_msg) { errno = EFAULT; return -1; }
-        msghdr h_msg{};
-        sockaddr_storage ss{};
-        if (g_msg->msg_name && g_msg->msg_namelen > 0) {
-            h_msg.msg_name = &ss;
-            h_msg.msg_namelen = sizeof(ss);
-        }
-        h_msg.msg_iov = reinterpret_cast<iovec*>(g_msg->msg_iov);
-        h_msg.msg_iovlen = static_cast<int>(g_msg->msg_iovlen);
-        std::vector<uint8_t> h_ctrl;
-        if (g_msg->msg_control && g_msg->msg_controllen > 0) {
-            h_ctrl.resize(std::max<size_t>(g_msg->msg_controllen, 256), 0);
-            h_msg.msg_control = h_ctrl.data();
-            h_msg.msg_controllen = static_cast<socklen_t>(h_ctrl.size());
-        }
-        const ssize_t rc = ::recvmsg(fd, &h_msg, translate_msg_flags(gflags));
-        if (rc < 0) return rc;
-        if (g_msg->msg_name && g_msg->msg_namelen > 0) {
-            socklen_t gl = g_msg->msg_namelen;
-            write_guest_sockaddr(ss, h_msg.msg_namelen, g_msg->msg_name, &gl);
-            g_msg->msg_namelen = gl;
-        }
-        int g_out_flags = 0;
-        if (h_msg.msg_flags & MSG_OOB) g_out_flags |= 0x0001;
-        if (h_msg.msg_flags & MSG_CTRUNC) g_out_flags |= 0x0008;
-        if (h_msg.msg_flags & MSG_TRUNC) g_out_flags |= 0x0020;
-        if (h_msg.msg_flags & MSG_EOR) g_out_flags |= 0x0080;
-        g_msg->msg_flags = g_out_flags;
-        if (g_msg->msg_control && g_msg->msg_controllen > 0) {
-            auto* dst = static_cast<uint8_t*>(g_msg->msg_control);
-            size_t out_off = 0;
-            for (cmsghdr* hc = CMSG_FIRSTHDR(&h_msg); hc; hc = CMSG_NXTHDR(&h_msg, hc)) {
-                const size_t hdr_sz = static_cast<size_t>(CMSG_DATA(hc) - reinterpret_cast<unsigned char*>(hc));
-                const size_t data_len = hc->cmsg_len > hdr_sz ? (hc->cmsg_len - hdr_sz) : 0;
-                const size_t g_len = sizeof(BionicCmsghdr) + data_len;
-                const size_t g_space = (g_len + sizeof(long) - 1) & ~(sizeof(long) - 1);
-                if (out_off + g_space > g_msg->msg_controllen) {
-                    g_msg->msg_flags |= 0x0008;  // MSG_CTRUNC
-                    break;
-                }
-                auto* gc = reinterpret_cast<BionicCmsghdr*>(dst + out_off);
-                std::memset(gc, 0, g_space);
-                gc->cmsg_len = g_len;
-                gc->cmsg_level = (hc->cmsg_level == SOL_SOCKET) ? 1 : hc->cmsg_level;
-                gc->cmsg_type = (hc->cmsg_level == SOL_SOCKET && hc->cmsg_type == SCM_RIGHTS) ? 1 : hc->cmsg_type;
-                if (data_len > 0) std::memcpy(dst + out_off + sizeof(BionicCmsghdr), CMSG_DATA(hc), data_len);
-                out_off += g_space;
-            }
-            g_msg->msg_controllen = out_off;
-        }
-        return rc;
-    };
-
-    bind_fn("sendmsg", [do_sendmsg](Registers& r, std::string&) {
+    bind_fn("sendmsg", [](Registers& r, std::string&) {
         return net_result(r, do_sendmsg(static_cast<int>(r.x[0]),
                                         reinterpret_cast<const BionicMsghdr*>(r.x[1]), r.x[2]));
     });
 
-    bind_fn("recvmsg", [do_recvmsg](Registers& r, std::string&) {
+    bind_fn("recvmsg", [](Registers& r, std::string&) {
         return net_result(r, do_recvmsg(static_cast<int>(r.x[0]),
                                         reinterpret_cast<BionicMsghdr*>(r.x[1]), r.x[2]));
     });
 
-    struct BionicMmsghdr {
-        BionicMsghdr msg_hdr;
-        uint32_t msg_len;
-        uint32_t _pad;
-    };
-    static_assert(sizeof(BionicMmsghdr) == 64);
-
-    bind_fn("sendmmsg", [do_sendmsg](Registers& r, std::string&) {
-        const int fd = static_cast<int>(r.x[0]);
-        auto* vec = reinterpret_cast<BionicMmsghdr*>(r.x[1]);
-        const unsigned vlen = static_cast<unsigned>(r.x[2]);
-        const uint64_t gflags = r.x[3];
-        if (!vec && vlen > 0) { errno = EFAULT; return net_result(r, -1); }
-        unsigned sent = 0;
-        for (; sent < vlen; ++sent) {
-            const ssize_t n = do_sendmsg(fd, &vec[sent].msg_hdr, gflags);
-            if (n < 0) return sent > 0 ? net_result(r, sent) : net_result(r, -1);
-            vec[sent].msg_len = static_cast<uint32_t>(n);
-        }
-        return net_result(r, sent);
+    bind_fn("sendmmsg", [](Registers& r, std::string&) {
+        return net_result(r, do_sendmmsg(static_cast<int>(r.x[0]),
+                                         reinterpret_cast<BionicMmsghdr*>(r.x[1]),
+                                         static_cast<unsigned>(r.x[2]), r.x[3]));
     });
 
-    bind_fn("recvmmsg", [do_recvmsg](Registers& r, std::string&) {
-        const int fd = static_cast<int>(r.x[0]);
-        auto* vec = reinterpret_cast<BionicMmsghdr*>(r.x[1]);
-        const unsigned vlen = static_cast<unsigned>(r.x[2]);
-        const uint64_t gflags = r.x[3];
-        if (!vec && vlen > 0) { errno = EFAULT; return net_result(r, -1); }
-        unsigned recvd = 0;
-        for (; recvd < vlen; ++recvd) {
-            const uint64_t f = (recvd > 0) ? (gflags | 0x0040) : gflags;  // MSG_DONTWAIT after first
-            const ssize_t n = do_recvmsg(fd, &vec[recvd].msg_hdr, f);
-            if (n < 0) return recvd > 0 ? net_result(r, recvd) : net_result(r, -1);
-            vec[recvd].msg_len = static_cast<uint32_t>(n);
-        }
-        return net_result(r, recvd);
+    bind_fn("recvmmsg", [](Registers& r, std::string&) {
+        return net_result(r, do_recvmmsg(static_cast<int>(r.x[0]),
+                                         reinterpret_cast<BionicMmsghdr*>(r.x[1]),
+                                         static_cast<unsigned>(r.x[2]), r.x[3]));
     });
 
     bind_fn("sendfile", [](Registers& r, std::string&) {

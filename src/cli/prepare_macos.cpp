@@ -68,6 +68,7 @@ int prepare_macos(int argc, char** argv) {
         }
     }
     for (const auto* name : {"libmedia_jni.dylib", "libsoundpool.dylib", "libstats_jni.dylib",
+                            "librs_jni.dylib",
                             "libframework-connectivity-jni.dylib",
                             "libframework-connectivity-tiramisu-jni.dylib", "libartlet_nb.dylib"}) {
         images.push_back(dir / name);

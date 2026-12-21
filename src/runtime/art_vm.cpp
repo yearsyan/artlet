@@ -356,6 +356,7 @@ bool ArtRuntimeBackend::init_vm_and_host_runtime(const std::filesystem::path& fr
     preload(libmedia_jni_, "libmedia_jni", false);
     preload(libsoundpool_, "libsoundpool", false);
     preload(libstats_jni_, "libstats_jni", false);
+    preload(librs_jni_, "librs_jni", false);
     preload(libconnectivity_jni_, "libframework-connectivity-jni", true);
     preload(libconnectivity_t_jni_, "libframework-connectivity-tiramisu-jni", true);
     std::string abi64 = android_abi64_from_host(manifest_.host_abi);

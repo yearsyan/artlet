@@ -193,7 +193,7 @@ std::optional<long> dispatch_session(uint64_t nr, const uint64_t* a, bool arm64)
                 errno = saved;
                 return rc < 0 ? -error : rc;
             } else
-                return -ENOTTY;
+                return std::nullopt;
             break;
         }
         default: return std::nullopt;

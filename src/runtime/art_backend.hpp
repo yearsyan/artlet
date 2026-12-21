@@ -334,6 +334,7 @@ private:
     pal::DynamicLibrary libhwui_artlet_;
     pal::DynamicLibrary libandroid_runtime_;
     pal::DynamicLibrary libstats_jni_;
+    pal::DynamicLibrary librs_jni_;
     pal::DynamicLibrary libmedia_jni_;
     pal::DynamicLibrary libsoundpool_;
     pal::DynamicLibrary libconnectivity_jni_;

@@ -100,6 +100,8 @@ struct Timer {
     dispatch_source_t source;
     int fd, writer;
     clockid_t clock;
+    int64_t deadline_ns = 0;  // 0 = disarmed
+    int64_t interval_ns = 0;
     static void fire(void* ctx) {
         auto* t = static_cast<Timer*>(ctx);
         uint64_t one = 1;
@@ -114,16 +116,61 @@ struct Timer {
 std::mutex timers_mu;
 std::unordered_map<int, Timer*> timers;
 
+bool valid_timespec(const timespec& ts) {
+    return ts.tv_sec >= 0 && ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000L;
+}
+
+int64_t saturating_ns(const timespec& ts) {
+    constexpr int64_t kMaxSec = (INT64_MAX - 999999999LL) / 1000000000LL;
+    if (ts.tv_sec >= kMaxSec) return INT64_MAX;
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
+}
+
+void write_timer_remaining(const Timer* t, timespec out[2]) {
+    out[0] = {0, 0};
+    out[1] = {0, 0};
+    if (t->deadline_ns <= 0) return;
+    timespec now{};
+    clock_gettime(t->clock, &now);
+    const int64_t now_ns = saturating_ns(now);
+    int64_t rem = 0;
+    if (t->deadline_ns > now_ns) {
+        rem = t->deadline_ns - now_ns;
+    } else if (t->interval_ns > 0) {
+        const int64_t elapsed = now_ns - t->deadline_ns;
+        rem = t->interval_ns - (elapsed % t->interval_ns);
+    } else {
+        return;
+    }
+    out[0] = {static_cast<time_t>(t->interval_ns / 1000000000LL),
+              static_cast<long>(t->interval_ns % 1000000000LL)};
+    out[1] = {static_cast<time_t>(rem / 1000000000LL),
+              static_cast<long>(rem % 1000000000LL)};
+}
+
 bool timer_create(Registers& r, std::string&) {
+    constexpr uint64_t kTfdNonblock = 0x800;
+    constexpr uint64_t kTfdCloexec = 0x80000;
+    clockid_t clock = CLOCK_MONOTONIC;
+    switch (static_cast<int>(r.x[0])) {
+        case 0: case 8: clock = CLOCK_REALTIME; break;   // CLOCK_REALTIME / CLOCK_REALTIME_ALARM
+        case 1: case 7: case 9: clock = CLOCK_MONOTONIC; break;  // MONOTONIC / BOOTTIME / BOOTTIME_ALARM
+        default: errno = EINVAL; return result(r, -1);
+    }
+    if (r.x[1] & ~(kTfdNonblock | kTfdCloexec)) {
+        errno = EINVAL;
+        return result(r, -1);
+    }
     int fds[2];
     if (::pipe(fds)) return result(r, -1);
-    for (int fd : fds) fcntl(fd, F_SETFD, FD_CLOEXEC);
-    if (r.x[1] & 2048) fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    if (r.x[1] & kTfdCloexec) fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    if (r.x[1] & kTfdNonblock) fcntl(fds[0], F_SETFL, O_NONBLOCK);
     fcntl(fds[1], F_SETFL, O_NONBLOCK);
     fcntl(fds[1], F_SETNOSIGPIPE, 1);
     auto source = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT,
                                           dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
-    auto* t = new Timer{source, fds[0], fds[1], r.x[0] == 0 ? CLOCK_REALTIME : CLOCK_MONOTONIC};
+    auto* t = new Timer{source, fds[0], fds[1], clock, 0, 0};
     dispatch_set_context(source, t);
     dispatch_source_set_event_handler_f(source, Timer::fire);
     dispatch_source_set_cancel_handler_f(source, Timer::release);
@@ -135,25 +182,150 @@ bool timer_create(Registers& r, std::string&) {
 }
 
 bool timer_set(Registers& r, std::string&) {
+    if (r.x[1] & ~3ULL) { errno = EINVAL; return result(r, -1); }
+    auto* spec = reinterpret_cast<const timespec*>(r.x[2]);
+    if (!spec) { errno = EFAULT; return result(r, -1); }
+    if (!valid_timespec(spec[0]) || !valid_timespec(spec[1])) {
+        errno = EINVAL;
+        return result(r, -1);
+    }
     std::lock_guard lock(timers_mu);
     auto it = timers.find(int(r.x[0]));
-    if (it == timers.end()) { errno = EBADF; return result(r,-1); }
+    if (it == timers.end()) { errno = EINVAL; return result(r, -1); }
     auto* t = it->second;
-    auto* spec = reinterpret_cast<const timespec*>(r.x[2]);
-    auto ns = [](timespec ts) -> int64_t { return ts.tv_sec * 1000000000ll + ts.tv_nsec; };
-    auto interval = ns(spec[0]), delay = ns(spec[1]);
-    dispatch_time_t next = DISPATCH_TIME_FOREVER;
-    if (delay) {
-        if (r.x[1] & 1) {
-            timespec now;
-            clock_gettime(t->clock, &now);
-            delay -= ns(now);
-        }
-        next = dispatch_time(DISPATCH_TIME_NOW, std::max<int64_t>(delay, 1));
+    if (auto* old_out = reinterpret_cast<timespec*>(r.x[3])) {
+        write_timer_remaining(t, old_out);
     }
-    if (r.x[3]) std::memset(reinterpret_cast<void*>(r.x[3]), 0, 2*sizeof(timespec));
-    dispatch_source_set_timer(t->source, next, interval ? uint64_t(interval) : DISPATCH_TIME_FOREVER, 0);
-    return result(r,0);
+    // Disarm first and drain any stale expiration bytes before re-arming (Linux semantics).
+    dispatch_source_set_timer(t->source, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+    const int prev_fl = fcntl(t->fd, F_GETFL);
+    if (prev_fl >= 0) {
+        if (!(prev_fl & O_NONBLOCK)) fcntl(t->fd, F_SETFL, prev_fl | O_NONBLOCK);
+        uint64_t sink[8];
+        while (::read(t->fd, sink, sizeof(sink)) > 0) {}
+        if (!(prev_fl & O_NONBLOCK)) fcntl(t->fd, F_SETFL, prev_fl);
+    }
+    const int64_t interval = saturating_ns(spec[0]);
+    const int64_t val = saturating_ns(spec[1]);
+    dispatch_time_t next = DISPATCH_TIME_FOREVER;
+    if (val > 0) {
+        timespec now{};
+        clock_gettime(t->clock, &now);
+        const int64_t now_ns = saturating_ns(now);
+        int64_t delay = val;
+        if (r.x[1] & 1) {  // TFD_TIMER_ABSTIME
+            delay = val > now_ns ? (val - now_ns) : 0;
+            t->deadline_ns = val;
+        } else {
+            t->deadline_ns = (val >= INT64_MAX - now_ns) ? INT64_MAX : (now_ns + val);
+        }
+        t->interval_ns = interval;
+        next = dispatch_time(DISPATCH_TIME_NOW, delay);
+    } else {
+        t->deadline_ns = 0;
+        t->interval_ns = 0;
+    }
+    dispatch_source_set_timer(t->source, next, interval > 0 ? uint64_t(interval) : DISPATCH_TIME_FOREVER, 0);
+    return result(r, 0);
+}
+
+bool timer_get(Registers& r, std::string&) {
+    auto* out = reinterpret_cast<timespec*>(r.x[1]);
+    if (!out) { errno = EFAULT; return result(r, -1); }
+    std::lock_guard lock(timers_mu);
+    auto it = timers.find(int(r.x[0]));
+    if (it == timers.end()) { errno = EINVAL; return result(r, -1); }
+    write_timer_remaining(it->second, out);
+    return result(r, 0);
+}
+
+struct DirStream {
+    DIR* dir = nullptr;
+    bool has_pending = false;
+    uint64_t ino = 0;
+    int64_t off = 0;
+    uint8_t type = 0;
+    std::string name;
+};
+std::mutex dir_streams_mu;
+std::unordered_map<int, DirStream> dir_streams;
+
+void forget_dir_stream(int fd) {
+    std::lock_guard lock(dir_streams_mu);
+    if (auto it = dir_streams.find(fd); it != dir_streams.end()) {
+        if (it->second.dir) ::closedir(it->second.dir);
+        dir_streams.erase(it);
+    }
+}
+
+int64_t do_getdents64(int fd, void* buf, size_t count) {
+    if (!buf) { errno = EFAULT; return -1; }
+    if (count < 24) { errno = EINVAL; return -1; }
+    struct stat st{};
+    if (::fstat(fd, &st) < 0) return -1;
+    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }
+
+    std::lock_guard lock(dir_streams_mu);
+    auto it = dir_streams.find(fd);
+    if (it == dir_streams.end()) {
+        const int dup_fd = ::dup(fd);
+        if (dup_fd < 0) return -1;
+        ::fcntl(dup_fd, F_SETFD, FD_CLOEXEC);
+        DIR* dir = ::fdopendir(dup_fd);
+        if (!dir) {
+            const int saved = errno;
+            ::close(dup_fd);
+            errno = saved;
+            return -1;
+        }
+        it = dir_streams.emplace(fd, DirStream{dir, false, 0, 0, 0, {}}).first;
+    }
+    DirStream& stream = it->second;
+    auto* out = static_cast<uint8_t*>(buf);
+    size_t written = 0;
+    auto emit_entry = [&](uint64_t ino, int64_t off, uint8_t type, const char* name, size_t name_len) -> bool {
+        const size_t reclen = (19 + name_len + 1 + 7) & ~size_t{7};
+        if (written + reclen > count) return false;
+        uint8_t* p = out + written;
+        std::memset(p, 0, reclen);
+        std::memcpy(p, &ino, 8);
+        std::memcpy(p + 8, &off, 8);
+        const uint16_t rec16 = static_cast<uint16_t>(reclen);
+        std::memcpy(p + 16, &rec16, 2);
+        p[18] = type;
+        std::memcpy(p + 19, name, name_len + 1);
+        written += reclen;
+        return true;
+    };
+    if (stream.has_pending) {
+        if (!emit_entry(stream.ino, stream.off, stream.type, stream.name.c_str(), stream.name.size())) {
+            errno = EINVAL;
+            return -1;
+        }
+        stream.has_pending = false;
+    }
+    for (;;) {
+        errno = 0;
+        struct dirent* ent = ::readdir(stream.dir);
+        if (!ent) {
+            if (errno && written == 0) return -1;
+            break;
+        }
+        const size_t nlen = std::strlen(ent->d_name);
+        if (!emit_entry(ent->d_ino, static_cast<int64_t>(ent->d_seekoff), ent->d_type, ent->d_name, nlen)) {
+            if (written == 0) {
+                errno = EINVAL;
+                return -1;
+            }
+            stream.has_pending = true;
+            stream.ino = ent->d_ino;
+            stream.off = static_cast<int64_t>(ent->d_seekoff);
+            stream.type = ent->d_type;
+            stream.name.assign(ent->d_name, nlen);
+            break;
+        }
+    }
+    return static_cast<int64_t>(written);
 }
 
 // Keep the 64-bit counter in userspace and a single readiness token in a
@@ -270,6 +442,7 @@ bool close_fd(Registers& r, std::string&) {
         dispatch_source_cancel(source);
         dispatch_release(source);
     }
+    forget_dir_stream(fd);
     pipes::forget(fd);
     return result(r, close(fd));
 }
@@ -424,14 +597,158 @@ int darwin_to_linux_errno(int e) {
     }
 }
 
+bool do_epoll_pwait2(Registers& r) {
+    const auto* tmo = reinterpret_cast<const timespec*>(r.x[3]);
+    int timeout_ms = -1;
+    if (tmo) {
+        if (!valid_timespec(*tmo)) { errno = EINVAL; return result(r, -1); }
+        const int64_t ms = static_cast<int64_t>(tmo->tv_sec) * 1000 + (tmo->tv_nsec + 999999) / 1000000;
+        timeout_ms = ms > INT32_MAX ? INT32_MAX : static_cast<int>(ms);
+    }
+    Registers tmp = r;
+    tmp.x[3] = static_cast<uint64_t>(static_cast<int64_t>(timeout_ms));
+    const bool ok = do_epoll_wait(tmp);
+    r.x[0] = tmp.x[0];
+    return ok;
+}
+
+bool do_ioctl(Registers& r) {
+    const int fd = int(r.x[0]);
+    const unsigned long req = r.x[1];
+    void* arg = reinterpret_cast<void*>(r.x[2]);
+    if (req == 0x5421) return result(r, ioctl(fd, FIONBIO, arg));
+    if (req == 0x541b) return result(r, ioctl(fd, FIONREAD, arg));
+    if (req == 0x5451) return result(r, fcntl(fd, F_SETFD, FD_CLOEXEC));
+    if (req == 0x5450) return result(r, fcntl(fd, F_SETFD, 0));
+    if ((req >= 0x5401 && req <= 0x5404) || session::control_request(unsigned(req))) {
+        r.x[0] = diagnostics::terminal_ioctl(fd, unsigned(req), arg);
+        return true;
+    }
+    if (req == 0x5413) return result(r, ioctl(session::descriptor(fd), TIOCGWINSZ, arg));
+    if (req == 0x5414) return result(r, ioctl(session::descriptor(fd), TIOCSWINSZ, arg));
+    errno = ENOTTY;
+    return result(r, -1);
+}
+
+bool do_memfd_create(Registers& r) {
+    if (!r.x[0]) { errno = EFAULT; return result(r, -1); }
+    if (r.x[1] & ~(1u | 2u | 8u | 16u)) { errno = EINVAL; return result(r, -1); }
+    char tmpl[] = "/tmp/artlet-memfd-XXXXXX";
+    const int fd = ::mkstemp(tmpl);
+    if (fd >= 0) {
+        ::unlink(tmpl);
+        if (r.x[1] & 1u) ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    return result(r, fd);
+}
+
+bool do_fcntl(Registers& r) {
+    int fd = session::descriptor(int(r.x[0])), arg = int(r.x[2]);
+    switch (int(r.x[1])) {
+        case 0: return result(r, pipes::alias(fd, resource_limits::control(fd, F_DUPFD, arg)));
+        case 1: return result(r, fcntl(fd, F_GETFD));
+        case 2: return result(r, fcntl(fd, F_SETFD, arg));
+        case 3: {
+            int flags = fcntl(fd, F_GETFL);
+            int mode = pipes::access_mode(fd);
+            if (flags >= 0 && mode >= 0) flags = (flags & ~O_ACCMODE) | mode;
+            return result(r, flags < 0 ? -1 : (flags & 3) | ((flags & O_NONBLOCK) ? 2048 : 0));
+        }
+        case 4: return result(r, fcntl(fd, F_SETFL, open_flags(arg)));
+        case 5: case 6: case 7: { // F_GETLK / F_SETLK / F_SETLKW
+            // Android arm64 uses the Linux LP64 struct flock. Both the
+            // field order and the lock type numbers differ on Darwin.
+            struct GuestLock {
+                int16_t type, whence;
+                int64_t start, length;
+                int32_t pid;
+            };
+            static_assert(sizeof(GuestLock) == 32);
+            auto* lock = reinterpret_cast<GuestLock*>(r.x[2]);
+            if (!lock) { errno = EFAULT; return result(r, -1); }
+            struct flock native{};
+            switch (lock->type) {
+                case 0: native.l_type = F_RDLCK; break;
+                case 1: native.l_type = F_WRLCK; break;
+                case 2: native.l_type = F_UNLCK; break;
+                default: errno = EINVAL; return result(r, -1);
+            }
+            native.l_whence = lock->whence;
+            native.l_start = lock->start;
+            native.l_len = lock->length;
+            const int cmd = r.x[1] == 5 ? F_GETLK : r.x[1] == 6 ? F_SETLK : F_SETLKW;
+            int rc = fcntl(fd, cmd, &native);
+            if (rc == 0 && cmd == F_GETLK) {
+                lock->type = native.l_type == F_UNLCK ? 2 : native.l_type == F_WRLCK ? 1 : 0;
+                if (native.l_type != F_UNLCK) {
+                    lock->whence = native.l_whence;
+                    lock->start = native.l_start;
+                    lock->length = native.l_len;
+                    lock->pid = native.l_pid;
+                }
+            }
+            return result(r, rc);
+        }
+        case 1030: return result(r, pipes::alias(fd, resource_limits::control(fd, F_DUPFD_CLOEXEC, arg)));
+        case 1033: return result(r, 0);  // F_ADD_SEALS (memfd sealing no-op)
+        case 1034: return result(r, 0);  // F_GET_SEALS
+        default: errno = EINVAL; return result(r, -1);
+    }
+}
+
+bool do_utimensat(Registers& r) {
+    const auto* in = reinterpret_cast<const timespec*>(r.x[2]);
+    timespec ts[2]{};
+    if (in) {
+        for (int i = 0; i < 2; ++i) {
+            ts[i] = in[i];
+            if (in[i].tv_nsec == 0x3fffffffL) ts[i].tv_nsec = UTIME_NOW;
+            else if (in[i].tv_nsec == 0x3ffffffeL) ts[i].tv_nsec = UTIME_OMIT;
+        }
+    }
+    if (!r.x[1]) {
+        return result(r, ::futimens(int(r.x[0]), in ? ts : nullptr));
+    }
+    const int flags = (r.x[3] & 256) ? AT_SYMLINK_NOFOLLOW : 0;
+    auto resolved = vfs::paths::resolve(dirfd_host(r.x[0]), path(r.x[1]).c_str(),
+                                        vfs::paths::Intent::Mutate);
+    if (resolved.empty()) return result(r, -1);
+    return result(r, ::utimensat(AT_FDCWD, resolved.c_str(), in ? ts : nullptr, flags));
+}
+
+bool do_ppoll(Registers& r) {
+    int timeout_ms = -1;
+    if (const auto* tmo = reinterpret_cast<const timespec*>(r.x[2])) {
+        if (!valid_timespec(*tmo)) { errno = EINVAL; return result(r, -1); }
+        const int64_t ms = static_cast<int64_t>(tmo->tv_sec) * 1000 + (tmo->tv_nsec + 999999) / 1000000;
+        timeout_ms = ms > INT32_MAX ? INT32_MAX : static_cast<int>(ms);
+    }
+    return result(r, session::poll(reinterpret_cast<pollfd*>(r.x[0]),
+                                   static_cast<nfds_t>(r.x[1]), timeout_ms));
+}
+
 // Share path translation, descriptor state and errno mapping with libc.
 // Linux raw syscalls return negative errno without changing bionic TLS.
-int64_t io_syscall(uint64_t number, const uint64_t* args) {
+std::optional<int64_t> io_syscall(uint64_t number, const uint64_t* args) {
     if (number >= pipes::Vmsplice && number <= pipes::Tee) return pipes::dispatch(number, args, true);
     Registers r{};
     const int saved = guest_errno;
     std::string error;
     switch (number) {
+        case 17: { // getcwd (Linux syscall returns length including NUL, not pointer)
+            auto* buf = reinterpret_cast<char*>(args[0]);
+            if (!buf) { errno = EFAULT; result(r, -1); break; }
+            if (!vfs::paths::getcwd(buf, static_cast<size_t>(args[1]))) {
+                result(r, -1);
+            } else {
+                result(r, static_cast<int64_t>(std::strlen(buf) + 1));
+            }
+            break;
+        }
+        case 19: // eventfd2
+            std::copy_n(args, 2, r.x);
+            event_create(r, error);
+            break;
         case 20: { // epoll_create1
             int fd = kqueue();
             if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -456,6 +773,14 @@ int64_t io_syscall(uint64_t number, const uint64_t* args) {
             result(r, fd);
             break;
         }
+        case 25: // fcntl
+            std::copy_n(args, 3, r.x);
+            do_fcntl(r);
+            break;
+        case 29: // ioctl
+            std::copy_n(args, 3, r.x);
+            do_ioctl(r);
+            break;
         case 34: // mkdirat
             result(r, vfs::paths::mkdirat(dirfd_host(args[0]), path(args[1]).c_str(),
                                           mode_t(args[2])));
@@ -463,6 +788,15 @@ int64_t io_syscall(uint64_t number, const uint64_t* args) {
         case 35: // unlinkat
             result(r, vfs::paths::unlinkat(dirfd_host(args[0]), path(args[1]).c_str(),
                                            args[2] & 0x200 ? AT_REMOVEDIR : 0));
+            break;
+        case 37: // linkat
+            result(r, vfs::paths::linkat(dirfd_host(args[0]), path(args[1]).c_str(),
+                                         dirfd_host(args[2]), path(args[3]).c_str(),
+                                         (args[4] & 0x400) ? AT_SYMLINK_FOLLOW : 0));
+            break;
+        case 38: // renameat
+            result(r, vfs::paths::renameat(dirfd_host(args[0]), path(args[1]).c_str(),
+                                           dirfd_host(args[2]), path(args[3]).c_str()));
             break;
         case 43: // statfs
             std::copy_n(args, 2, r.x);
@@ -490,6 +824,34 @@ int64_t io_syscall(uint64_t number, const uint64_t* args) {
             std::copy_n(args, 3, r.x);
             do_faccessat(r, true, false, vfs::Source::Syscall);
             break;
+        case 49: // chdir
+            if (!args[0]) { errno = EFAULT; result(r, -1); }
+            else result(r, vfs::paths::chdir(path(args[0]).c_str()));
+            break;
+        case 50: // fchdir
+            result(r, vfs::paths::fchdir(int(args[0])));
+            break;
+        case 52: // fchmod
+            result(r, fchmod(int(args[0]), mode_t(args[1])));
+            break;
+        case 53: { // fchmodat
+            auto resolved = vfs::paths::resolve(dirfd_host(args[0]), path(args[1]).c_str(),
+                                                vfs::paths::Intent::Mutate);
+            result(r, resolved.empty() ? -1 : ::fchmodat(AT_FDCWD, resolved.c_str(), mode_t(args[2]), 0));
+            break;
+        }
+        case 54: { // fchownat
+            const int flags = (args[4] & 0x100) ? AT_SYMLINK_NOFOLLOW : 0;
+            auto resolved = vfs::paths::resolve(dirfd_host(args[0]), path(args[1]).c_str(),
+                                                vfs::paths::Intent::Mutate);
+            result(r, resolved.empty()
+                          ? -1
+                          : ::fchownat(AT_FDCWD, resolved.c_str(), uid_t(args[2]), gid_t(args[3]), flags));
+            break;
+        }
+        case 55: // fchown
+            result(r, fchown(int(args[0]), uid_t(args[1]), gid_t(args[2])));
+            break;
         case 56: // openat
             std::copy_n(args, 4, r.x);
             open_fd(r, true, vfs::Source::Syscall);
@@ -502,7 +864,12 @@ int64_t io_syscall(uint64_t number, const uint64_t* args) {
             std::copy_n(args, 2, r.x);
             do_pipe2(r);
             break;
+        case 61: // getdents64
+            result(r, do_getdents64(int(args[0]), reinterpret_cast<void*>(args[1]),
+                                    static_cast<size_t>(args[2])));
+            break;
         case 62: // lseek
+            if (args[1] == 0 && int(args[2]) == SEEK_SET) forget_dir_stream(int(args[0]));
             result(r, lseek(int(args[0]), off_t(args[1]), int(args[2])));
             break;
         case 63: case 64: // read, write
@@ -520,6 +887,10 @@ int64_t io_syscall(uint64_t number, const uint64_t* args) {
         case 68: // pwrite64
             result(r, resource_limits::pwrite(int(args[0]), reinterpret_cast<const void*>(args[1]), args[2], off_t(args[3])));
             break;
+        case 73: // ppoll
+            std::copy_n(args, 4, r.x);
+            do_ppoll(r);
+            break;
         case 78: // readlinkat
             result(r, vfs::readlink_at(dirfd_host(args[0]), path(args[1]).c_str(),
                                        reinterpret_cast<char*>(args[2]), args[3],
@@ -536,11 +907,53 @@ int64_t io_syscall(uint64_t number, const uint64_t* args) {
         case 82: case 83: // fsync, fdatasync
             result(r, fsync(int(args[0])));
             break;
+        case 85: // timerfd_create
+            std::copy_n(args, 2, r.x);
+            timer_create(r, error);
+            break;
+        case 86: // timerfd_settime
+            std::copy_n(args, 4, r.x);
+            timer_set(r, error);
+            break;
+        case 87: // timerfd_gettime
+            std::copy_n(args, 2, r.x);
+            timer_get(r, error);
+            break;
+        case 88: // utimensat
+            std::copy_n(args, 4, r.x);
+            do_utimensat(r);
+            break;
+        case 276: { // renameat2
+            const unsigned flags = static_cast<unsigned>(args[4]);
+            if (flags & ~1u) { errno = EINVAL; result(r, -1); break; }
+            if (flags & 1u) {  // RENAME_NOREPLACE
+                struct stat st{};
+                if (vfs::stat_at(dirfd_host(args[2]), path(args[3]).c_str(), &st,
+                                 AT_SYMLINK_NOFOLLOW, vfs::Source::Syscall) == 0) {
+                    errno = EEXIST;
+                    result(r, -1);
+                    break;
+                }
+            }
+            result(r, vfs::paths::renameat(dirfd_host(args[0]), path(args[1]).c_str(),
+                                           dirfd_host(args[2]), path(args[3]).c_str()));
+            break;
+        }
+        case 279: // memfd_create
+            std::copy_n(args, 2, r.x);
+            do_memfd_create(r);
+            break;
         case 439: // faccessat2
             std::copy_n(args, 4, r.x);
             do_faccessat(r, true, true, vfs::Source::Syscall);
             break;
-        default: return -38;
+        case 441: // epoll_pwait2
+            std::copy_n(args, 4, r.x);
+            do_epoll_pwait2(r);
+            break;
+        default:
+            guest_errno = saved;
+            return std::nullopt;
     }
     const int64_t rc = int64_t(r.x[0]) < 0 ? -guest_errno : int64_t(r.x[0]);
     guest_errno = saved;
@@ -563,19 +976,7 @@ void install_io(Rewriter& engine, Imports& imports) {
     bind("epoll_wait", [](Registers& r, std::string&) { return do_epoll_wait(r); });
     imports["epoll_pwait"] = imports.at("epoll_wait");
     imports["epoll_pwait64"] = imports.at("epoll_wait");
-    auto epoll_pwait2_fn = [](Registers& r, std::string&) {
-        const auto* tmo = reinterpret_cast<const timespec*>(r.x[3]);
-        int timeout_ms = -1;
-        if (tmo) {
-            const int64_t ms = static_cast<int64_t>(tmo->tv_sec) * 1000 + (tmo->tv_nsec + 999999) / 1000000;
-            timeout_ms = ms > INT32_MAX ? INT32_MAX : (ms < 0 ? 0 : static_cast<int>(ms));
-        }
-        Registers tmp = r;
-        tmp.x[3] = static_cast<uint64_t>(static_cast<int64_t>(timeout_ms));
-        const bool ok = do_epoll_wait(tmp);
-        r.x[0] = tmp.x[0];
-        return ok;
-    };
+    auto epoll_pwait2_fn = [](Registers& r, std::string&) { return do_epoll_pwait2(r); };
     bind("epoll_pwait2", epoll_pwait2_fn);
     bind("epoll_pwait2_64", epoll_pwait2_fn);
     // Route guest popen/pclose/system into Artlet's sandboxed VirtualShellHost (never host shell).
@@ -603,40 +1004,14 @@ void install_io(Rewriter& engine, Imports& imports) {
     bind("poll", [](Registers& r, std::string&) {
         return result(r,session::poll(reinterpret_cast<pollfd*>(r.x[0]),r.x[1],int(r.x[2])));
     });
-    bind("ioctl", [](Registers& r, std::string&) {
-        const int fd = int(r.x[0]);
-        const unsigned long req = r.x[1];
-        void* arg = reinterpret_cast<void*>(r.x[2]);
-        if (req == 0x5421) return result(r, ioctl(fd, FIONBIO, arg));
-        if (req == 0x541b) return result(r, ioctl(fd, FIONREAD, arg));
-        if ((req >= 0x5401 && req <= 0x5404) || session::control_request(unsigned(req))) {
-            r.x[0] = diagnostics::terminal_ioctl(fd, unsigned(req), arg);
-            return true;
-        }
-        if (req == 0x5413) return result(r, ioctl(session::descriptor(fd), TIOCGWINSZ, arg));
-        if (req == 0x5414) return result(r, ioctl(session::descriptor(fd), TIOCSWINSZ, arg));
-        errno = ENOTTY;
-        return result(r, -1);
-    });
+    bind("ioctl", [](Registers& r, std::string&) { return do_ioctl(r); });
     bind("eventfd", event_create);
     bind("eventfd_read", [](Registers& r, std::string&) { return event_transfer(r, false); });
     bind("eventfd_write", [](Registers& r, std::string&) { return event_transfer(r, true); });
     bind("timerfd_create", timer_create);
     bind("timerfd_settime", timer_set);
-    bind("timerfd_gettime", [](Registers& r, std::string&) {
-        if (auto* out = reinterpret_cast<void*>(r.x[1])) std::memset(out, 0, 32);
-        r.x[0] = 0;
-        return true;
-    });
-    bind("memfd_create", [](Registers& r, std::string&) {
-        char tmpl[] = "/tmp/artlet-memfd-XXXXXX";
-        const int fd = ::mkstemp(tmpl);
-        if (fd >= 0) {
-            ::unlink(tmpl);
-            if (r.x[1] & 1u) ::fcntl(fd, F_SETFD, FD_CLOEXEC);
-        }
-        return result(r, fd);
-    });
+    bind("timerfd_gettime", timer_get);
+    bind("memfd_create", [](Registers& r, std::string&) { return do_memfd_create(r); });
     bind("close", close_fd);
     bind("read", [](Registers& r, std::string&) {
         return transfer(r, false);
@@ -671,57 +1046,7 @@ void install_io(Rewriter& engine, Imports& imports) {
     bind("isatty", [](Registers& r, std::string&) { return result(r,isatty(session::descriptor(int(r.x[0])))); });
     bind("pipe", [](Registers& r, std::string&) { return result(r,pipes::create(reinterpret_cast<int*>(r.x[0]), 0)); });
     bind("pipe2", [](Registers& r, std::string&) { return do_pipe2(r); });
-    bind("fcntl", [](Registers& r, std::string&) {
-        int fd = session::descriptor(int(r.x[0])), arg = int(r.x[2]);
-        switch (int(r.x[1])) {
-            case 0: return result(r,pipes::alias(fd, resource_limits::control(fd, F_DUPFD, arg)));
-            case 1: return result(r,fcntl(fd, F_GETFD));
-            case 2: return result(r,fcntl(fd, F_SETFD, arg));
-            case 3: {
-                int flags = fcntl(fd, F_GETFL);
-                int mode = pipes::access_mode(fd);
-                if (flags >= 0 && mode >= 0) flags = (flags & ~O_ACCMODE) | mode;
-                return result(r, flags < 0 ? -1 : (flags & 3) | ((flags & O_NONBLOCK) ? 2048 : 0));
-            }
-            case 4: return result(r,fcntl(fd, F_SETFL, open_flags(arg)));
-            case 5: case 6: case 7: { // F_GETLK / F_SETLK / F_SETLKW
-                // Android arm64 uses the Linux LP64 struct flock. Both the
-                // field order and the lock type numbers differ on Darwin.
-                struct GuestLock {
-                    int16_t type, whence;
-                    int64_t start, length;
-                    int32_t pid;
-                };
-                static_assert(sizeof(GuestLock) == 32);
-                auto* lock = reinterpret_cast<GuestLock*>(r.x[2]);
-                if (!lock) { errno = EFAULT; return result(r, -1); }
-                struct flock native{};
-                switch (lock->type) {
-                    case 0: native.l_type = F_RDLCK; break;
-                    case 1: native.l_type = F_WRLCK; break;
-                    case 2: native.l_type = F_UNLCK; break;
-                    default: errno = EINVAL; return result(r, -1);
-                }
-                native.l_whence = lock->whence;
-                native.l_start = lock->start;
-                native.l_len = lock->length;
-                const int cmd = r.x[1] == 5 ? F_GETLK : r.x[1] == 6 ? F_SETLK : F_SETLKW;
-                int rc = fcntl(fd, cmd, &native);
-                if (rc == 0 && cmd == F_GETLK) {
-                    lock->type = native.l_type == F_UNLCK ? 2 : native.l_type == F_WRLCK ? 1 : 0;
-                    if (native.l_type != F_UNLCK) {
-                        lock->whence = native.l_whence;
-                        lock->start = native.l_start;
-                        lock->length = native.l_len;
-                        lock->pid = native.l_pid;
-                    }
-                }
-                return result(r, rc);
-            }
-            case 1030: return result(r,pipes::alias(fd, resource_limits::control(fd, F_DUPFD_CLOEXEC, arg)));
-            default: errno = EINVAL; return result(r,-1);
-        }
-    });
+    bind("fcntl", [](Registers& r, std::string&) { return do_fcntl(r); });
     bind("rename", [](Registers& r, std::string&) {
         return result(r, vfs::paths::rename(path(r.x[0]).c_str(), path(r.x[1]).c_str()));
     });
@@ -820,19 +1145,7 @@ void install_io(Rewriter& engine, Imports& imports) {
     bind("mkstemp", [](Registers& r, std::string&) {
         return result(r, mkstemp(reinterpret_cast<char*>(r.x[0])));
     });
-    bind("utimensat", [](Registers& r, std::string&) {
-        const auto* in = reinterpret_cast<const timespec*>(r.x[2]);
-        timespec ts[2]{};
-        if (in) {
-            for (int i = 0; i < 2; ++i) {
-                ts[i] = in[i];
-                if (in[i].tv_nsec == 0x3fffffffL) ts[i].tv_nsec = UTIME_NOW;
-                else if (in[i].tv_nsec == 0x3ffffffeL) ts[i].tv_nsec = UTIME_OMIT;
-            }
-        }
-        const int flags = (r.x[3] & 256) ? AT_SYMLINK_NOFOLLOW : 0;
-        return result(r, utimensat(dirfd_host(r.x[0]), path(r.x[1]).c_str(), in ? ts : nullptr, flags));
-    });
+    bind("utimensat", [](Registers& r, std::string&) { return do_utimensat(r); });
     bind("futimens", [](Registers& r, std::string&) {
         const auto* in = reinterpret_cast<const timespec*>(r.x[1]);
         timespec ts[2]{};
