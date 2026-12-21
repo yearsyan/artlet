@@ -2,15 +2,19 @@
 #include "platform/virtual_files.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #ifdef __linux__
 #include <sched.h>
@@ -29,10 +33,21 @@ bool live_thread(int tid) {
 
 int resolve(int& tid, bool& self) {
     if (tid < 0) return ESRCH;
-    int current = static_cast<int>(::syscall(SYS_gettid));
-    if (!tid) tid = current;
-    self = tid == current;
-    if (self || live_thread(tid)) return 0;
+    thread_local int cached_self_tid = -1;
+    if (cached_self_tid < 0) {
+        cached_self_tid = static_cast<int>(::syscall(SYS_gettid));
+    }
+    if (!tid) {
+        tid = cached_self_tid;
+        self = true;
+        return 0;
+    }
+    if (tid == cached_self_tid) {
+        self = true;
+        return 0;
+    }
+    self = false;
+    if (live_thread(tid)) return 0;
     char path[64];
     std::snprintf(path, sizeof(path), "/proc/%d", tid);
     return ::access(path, F_OK) == 0 || errno == EACCES ? EPERM : ESRCH;
@@ -43,56 +58,180 @@ int resolve(int& tid, bool& self) {
 namespace {
 // Logical settings never pin a host worker or irreversibly lower its priority.
 // This table lives in the shared platform library, not in each loader.
-struct State {
-    int nice = 0;
+struct ThreadState {
+    std::atomic<int> nice{0};
+    std::atomic<bool> has_affinity{false};
+    std::atomic<bool> owner_registered{false};
+    uint64_t generation = 0;
+    // Protected by the owning shard mutex:
+    uint64_t peer_revision = 0;
     CpuMask affinity;  // Empty means all online CPUs.
     std::optional<std::string> name;
 
-    bool empty() const { return !nice && affinity.empty() && !name; }
+    bool peer_empty() const {
+        return nice.load(std::memory_order_relaxed) == 0 && affinity.empty() && !name;
+    }
 };
-std::mutex mutex;
-std::unordered_map<int, State> states;
-unsigned insertions = 0;
 
-void track_thread(int tid) {
-    struct Registration {
-        int tid;
-        ~Registration() {
-            std::lock_guard lock(mutex);
-            states.erase(tid);
+constexpr size_t kShardCount = 32;
+struct alignas(64) Shard {
+    std::mutex mutex;
+    std::unordered_map<int, std::shared_ptr<ThreadState>> states;
+    unsigned peer_insertions = 0;
+};
+
+std::array<Shard, kShardCount> shards;
+std::atomic<uint64_t> next_generation{1};
+
+Shard& shard_for(int tid) {
+    uint32_t h = static_cast<uint32_t>(tid);
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    return shards[h & (kShardCount - 1)];
+}
+
+struct SelfRegistration {
+    int tid = 0;
+    std::shared_ptr<ThreadState> state;
+
+    explicit SelfRegistration(int id) : tid(id) {
+        Shard& s = shard_for(id);
+        std::lock_guard lock(s.mutex);
+        auto it = s.states.find(id);
+        if (it != s.states.end()) {
+            // Adopt any peer-created state so priorities/names set before this thread
+            // entered Artlet are preserved.
+            state = it->second;
+            state->owner_registered.store(true, std::memory_order_release);
+        } else {
+            state = std::make_shared<ThreadState>();
+            state->generation = next_generation.fetch_add(1, std::memory_order_relaxed);
+            state->owner_registered.store(true, std::memory_order_release);
+            s.states.emplace(id, state);
         }
+    }
+
+    ~SelfRegistration() {
+        Shard& s = shard_for(tid);
+        std::lock_guard lock(s.mutex);
+        auto it = s.states.find(tid);
+        if (it != s.states.end() && it->second.get() == state.get() &&
+            it->second->generation == state->generation) {
+            s.states.erase(it);
+        }
+    }
+};
+
+// Trivially destructible TLS handle so late re-entry from pthread destructors
+// after C++ thread_local teardown never touches a destroyed SelfRegistration.
+thread_local SelfRegistration* tl_self_reg = nullptr;
+thread_local bool tl_self_torn_down = false;
+
+struct SelfRegistrationGuard {
+    ~SelfRegistrationGuard() {
+        tl_self_torn_down = true;
+        delete tl_self_reg;
+        tl_self_reg = nullptr;
+    }
+};
+
+SelfRegistration* try_self_registration(int tid) {
+    if (tl_self_torn_down) return nullptr;
+    if (!tl_self_reg) {
+        tl_self_reg = new SelfRegistration(tid);
+        thread_local SelfRegistrationGuard guard;
+        (void)guard;
+    }
+    return tl_self_reg;
+}
+
+void sweep_dead_peers(Shard& s, int skip_tid) {
+    struct Candidate {
+        int tid;
+        const ThreadState* ptr;
+        uint64_t generation;
+        uint64_t peer_revision;
     };
-    thread_local Registration registration{tid};
+    std::vector<Candidate> candidates;
+    {
+        std::lock_guard lock(s.mutex);
+        for (const auto& [entry_tid, st] : s.states) {
+            if (entry_tid == skip_tid) continue;
+            if (st->owner_registered.load(std::memory_order_acquire)) continue;
+            candidates.push_back({entry_tid, st.get(), st->generation, st->peer_revision});
+        }
+    }
+    if (candidates.empty()) return;
+    std::vector<Candidate> dead;
+    for (const auto& c : candidates) {
+        if (!detail::live_thread(c.tid)) dead.push_back(c);
+    }
+    if (dead.empty()) return;
+    std::lock_guard lock(s.mutex);
+    for (const auto& c : dead) {
+        auto it = s.states.find(c.tid);
+        if (it != s.states.end() && it->second.get() == c.ptr &&
+            it->second->generation == c.generation &&
+            it->second->peer_revision == c.peer_revision &&
+            !it->second->owner_registered.load(std::memory_order_acquire)) {
+            s.states.erase(it);
+        }
+    }
 }
 
 template<class F>
-int with_thread(int tid, F operation) {
+int with_thread_locked(int tid, bool create_if_missing, F operation) {
     bool self = false;
     int error = detail::resolve(tid, self);
-    if (!error && self) track_thread(tid);
-    std::lock_guard lock(mutex);
     if (error) {
-        states.erase(tid);
+        Shard& s = shard_for(tid);
+        std::lock_guard lock(s.mutex);
+        auto it = s.states.find(tid);
+        if (it != s.states.end() && !it->second->owner_registered.load(std::memory_order_acquire)) {
+            s.states.erase(it);
+        }
         return error;
     }
-    auto it = states.find(tid);
-    if (it != states.end()) {
-        operation(it->second, self);
-        if (it->second.empty()) states.erase(it);
-        return 0;
+    if (self) {
+        if (auto* reg = try_self_registration(tid)) {
+            Shard& s = shard_for(tid);
+            std::lock_guard lock(s.mutex);
+            operation(*reg->state, true);
+            return 0;
+        }
     }
-    // Queries of a default thread don't need an entry or a liveness sweep.
-    State state;
-    operation(state, self);
-    if (state.empty()) return 0;
-    states.emplace(tid, std::move(state));
-    if (++insertions == 64) {
-        // Peers can exit without ever entering the native bridge themselves.
-        std::erase_if(states, [tid](const auto& entry) {
-            return entry.first != tid && !detail::live_thread(entry.first);
-        });
-        insertions = 0;
+    bool should_sweep = false;
+    Shard& s = shard_for(tid);
+    {
+        std::lock_guard lock(s.mutex);
+        auto it = s.states.find(tid);
+        if (it != s.states.end()) {
+            operation(*it->second, self);
+            ++it->second->peer_revision;
+            if (!it->second->owner_registered.load(std::memory_order_acquire) &&
+                it->second->peer_empty()) {
+                s.states.erase(it);
+            }
+            return 0;
+        }
+        if (!create_if_missing) {
+            ThreadState empty_state;
+            operation(empty_state, self);
+            return 0;
+        }
+        auto st = std::make_shared<ThreadState>();
+        st->generation = next_generation.fetch_add(1, std::memory_order_relaxed);
+        st->peer_revision = 1;
+        operation(*st, self);
+        if (st->peer_empty()) return 0;
+        s.states.emplace(tid, std::move(st));
+        if (++s.peer_insertions >= 32) {
+            s.peer_insertions = 0;
+            should_sweep = true;
+        }
     }
+    if (should_sweep) sweep_dead_peers(s, tid);
     return 0;
 }
 
@@ -112,19 +251,29 @@ unsigned cpu_count() {
 }
 
 int get_thread_nice(int tid, int& nice) {
-    return with_thread(tid, [&](const State& state, bool) { nice = state.nice; });
+    bool self = false;
+    int error = detail::resolve(tid, self);
+    if (!error && self) {
+        if (auto* reg = try_self_registration(tid)) {
+            nice = reg->state->nice.load(std::memory_order_relaxed);
+            return 0;
+        }
+    }
+    return with_thread_locked(tid, false, [&](const ThreadState& state, bool) {
+        nice = state.nice.load(std::memory_order_relaxed);
+    });
 }
 
 int set_thread_name(int tid, const char* name) {
     if (!name) return EFAULT;
-    return with_thread(tid, [&](State& state, bool) {
+    return with_thread_locked(tid, true, [&](ThreadState& state, bool) {
         state.name.emplace(name, strnlen(name, 15));
     });
 }
 
 int get_thread_name(int tid, std::string& name) {
     bool named = false;
-    int error = with_thread(tid, [&](const State& state, bool) {
+    int error = with_thread_locked(tid, false, [&](const ThreadState& state, bool) {
         named = state.name.has_value();
         if (named) name = *state.name;
     });
@@ -137,18 +286,28 @@ int set_thread_nice(int tid, int nice) {
     // Match Android app scheduling policy (allows THREAD_PRIORITY_VIDEO=-10,
     // THREAD_PRIORITY_AUDIO=-16, THREAD_PRIORITY_URGENT_AUDIO=-19; rejects -20).
     if (nice < -19) return EACCES;
-    return with_thread(tid, [&](State& state, bool self) {
-        state.nice = nice;
+    bool self = false;
+    int error = detail::resolve(tid, self);
+    if (!error && self) {
+        if (auto* reg = try_self_registration(tid)) {
+            reg->state->nice.store(nice, std::memory_order_relaxed);
 #ifdef __APPLE__
-        if (self) detail::update_self_qos(nice);
-#else
-        (void)self;
+            detail::update_self_qos(nice);
 #endif
+            return 0;
+        }
+    }
+    int rc = with_thread_locked(tid, true, [&](ThreadState& state, bool) {
+        state.nice.store(nice, std::memory_order_relaxed);
     });
+#ifdef __APPLE__
+    if (!rc && self) detail::update_self_qos(nice);
+#endif
+    return rc;
 }
 
 int get_affinity(int tid, CpuMask& mask) {
-    return with_thread(tid, [&](const State& state, bool) {
+    return with_thread_locked(tid, false, [&](const ThreadState& state, bool) {
         mask = state.affinity.empty() ? online() : state.affinity;
     });
 }
@@ -160,12 +319,27 @@ int set_affinity(int tid, const void* bytes, size_t size) {
     mask.back() &= online().back();
     if (std::none_of(mask.begin(), mask.end(), [](auto word) { return word != 0; })) return EINVAL;
     if (mask == online()) mask.clear();
-    return with_thread(tid, [&](State& state, bool) { state.affinity = std::move(mask); });
+    return with_thread_locked(tid, true, [&](ThreadState& state, bool) {
+        state.has_affinity.store(!mask.empty(), std::memory_order_relaxed);
+        state.affinity = std::move(mask);
+    });
 }
 
 int current_cpu() {
+    int tid = 0;
+    bool self = false;
+    if (detail::resolve(tid, self) == 0 && self) {
+        if (auto* reg = try_self_registration(tid);
+            reg && !reg->state->has_affinity.load(std::memory_order_relaxed)) {
+#ifdef __linux__
+            int host = ::sched_getcpu();
+            if (host >= 0 && static_cast<unsigned>(host) < cpu_count()) return host;
+#endif
+            return 0;
+        }
+    }
     int cpu = 0;
-    with_thread(0, [&](const State& state, bool) {
+    with_thread_locked(0, false, [&](const ThreadState& state, bool) {
         const auto& mask = state.affinity.empty() ? online() : state.affinity;
 #ifdef __linux__
         int host = ::sched_getcpu();

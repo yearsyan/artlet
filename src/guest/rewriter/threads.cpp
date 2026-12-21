@@ -8,6 +8,7 @@
 
 #include <pthread.h>
 #include <unistd.h>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -16,22 +17,45 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace artlet::guest::a64 {
 namespace {
 
 template<class T> struct Registry {
-    std::mutex mu;
-    std::unordered_map<uint64_t, std::shared_ptr<T>> entries;
+    static constexpr size_t kShards = 64;
+    struct alignas(64) Shard {
+        std::mutex mu;
+        std::unordered_map<uint64_t, std::shared_ptr<T>> entries;
+    };
+    std::array<Shard, kShards> shards;
+
+    Shard& shard_for(uint64_t key) {
+        uint64_t h = key >> 2;
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33;
+        return shards[h & (kShards - 1)];
+    }
+
     std::shared_ptr<T> operator()(uint64_t key) {
-        std::lock_guard lock(mu);
-        auto& item = entries[key];
+        Shard& s = shard_for(key);
+        std::lock_guard lock(s.mu);
+        auto& item = s.entries[key];
         if (!item) item = std::make_shared<T>();
         return item;
     }
     void remove(uint64_t key) {
-        std::lock_guard lock(mu);
-        entries.erase(key);
+        Shard& s = shard_for(key);
+        std::shared_ptr<T> removed;
+        {
+            std::lock_guard lock(s.mu);
+            auto it = s.entries.find(key);
+            if (it != s.entries.end()) {
+                removed = std::move(it->second);
+                s.entries.erase(it);
+            }
+        }
     }
 };
 
@@ -70,22 +94,133 @@ void* start(void* ptr) {
     return reinterpret_cast<void*>(result.x0);
 }
 
-struct TlsValue {
-    Rewriter* engine;
-    uintptr_t destructor;
-    uintptr_t value;
+// Guest-owned TLS key namespace backed by a single host pthread_key_t.
+// Isolates guest keys from host pthread_key_t reuse, makes getspecific/setspecific
+// lock-free with zero per-call heap allocations, and uses odd/even generations
+// so deleted or recycled keys never observe stale values or stale destructors.
+constexpr unsigned kMaxGuestTlsKeys = 1024;
+
+struct GuestKeyMeta {
+    std::atomic<uint64_t> gen{0};   // even = free, odd = active
+    std::atomic<uintptr_t> dtor{0};
 };
-std::mutex keys_mu;
-std::unordered_map<unsigned, uintptr_t> destructors;
-void destroy_value(void* arg) {
-    std::unique_ptr<TlsValue> value(static_cast<TlsValue*>(arg));
-    if (value && value->destructor && value->value) {
-        Arguments args;
-        args.x[0] = value->value;
-        std::string error;
-        if (!value->engine->invoke(value->destructor, args, nullptr, error))
-            std::fprintf(stderr, "[thread] TLS destructor: %s\n", error.c_str());
+
+struct GuestTlsTable {
+    Rewriter* engine = nullptr;
+    std::array<uint64_t, kMaxGuestTlsKeys> gens{};
+    std::array<uintptr_t, kMaxGuestTlsKeys> vals{};
+};
+
+std::array<GuestKeyMeta, kMaxGuestTlsKeys> g_guest_keys{};
+std::mutex g_guest_keys_mu;
+std::vector<unsigned> g_free_guest_keys;
+unsigned g_next_guest_key = 0;
+
+pthread_once_t g_guest_tls_once = PTHREAD_ONCE_INIT;
+pthread_key_t g_guest_tls_host_key{};
+thread_local GuestTlsTable* tl_guest_tls_table = nullptr;
+
+void destroy_guest_tls_table(void* arg) {
+    auto* table = static_cast<GuestTlsTable*>(arg);
+    if (!table) return;
+    tl_guest_tls_table = table;
+    for (int pass = 0; pass < PTHREAD_DESTRUCTOR_ITERATIONS; ++pass) {
+        bool ran = false;
+        for (unsigned k = 0; k < kMaxGuestTlsKeys; ++k) {
+            const uintptr_t val = table->vals[k];
+            if (!val) continue;
+            const uint64_t g = g_guest_keys[k].gen.load(std::memory_order_acquire);
+            if ((g & 1u) == 0 || table->gens[k] != g) {
+                table->vals[k] = 0;
+                continue;
+            }
+            const uintptr_t dtor = g_guest_keys[k].dtor.load(std::memory_order_relaxed);
+            if (!dtor || !table->engine) continue;
+            table->vals[k] = 0;
+            ran = true;
+            Arguments args;
+            args.x[0] = val;
+            std::string error;
+            if (!table->engine->invoke(dtor, args, nullptr, error)) {
+                std::fprintf(stderr, "[thread] TLS destructor: %s\n", error.c_str());
+            }
+        }
+        if (!ran) break;
     }
+    tl_guest_tls_table = nullptr;
+    delete table;
+}
+
+void init_guest_tls_host_key() {
+    pthread_key_create(&g_guest_tls_host_key, destroy_guest_tls_table);
+}
+
+GuestTlsTable* get_guest_tls_table(bool create) {
+    if (tl_guest_tls_table) return tl_guest_tls_table;
+    pthread_once(&g_guest_tls_once, init_guest_tls_host_key);
+    auto* table = static_cast<GuestTlsTable*>(pthread_getspecific(g_guest_tls_host_key));
+    if (!table && create) {
+        table = new GuestTlsTable();
+        if (pthread_setspecific(g_guest_tls_host_key, table) != 0) {
+            delete table;
+            return nullptr;
+        }
+    }
+    tl_guest_tls_table = table;
+    return table;
+}
+
+int create_guest_tls_key(uintptr_t dtor, unsigned* out_key) {
+    if (!out_key) return EINVAL;
+    pthread_once(&g_guest_tls_once, init_guest_tls_host_key);
+    std::lock_guard lock(g_guest_keys_mu);
+    unsigned k = 0;
+    if (!g_free_guest_keys.empty()) {
+        k = g_free_guest_keys.back();
+        g_free_guest_keys.pop_back();
+    } else if (g_next_guest_key < kMaxGuestTlsKeys) {
+        k = g_next_guest_key++;
+    } else {
+        return EAGAIN;
+    }
+    if (dtor) dl::pin_address(dtor);
+    g_guest_keys[k].dtor.store(dtor, std::memory_order_relaxed);
+    const uint64_t prev = g_guest_keys[k].gen.load(std::memory_order_relaxed);
+    g_guest_keys[k].gen.store(prev + 1, std::memory_order_release);  // even -> odd (active)
+    *out_key = k;
+    return 0;
+}
+
+int delete_guest_tls_key(unsigned k) {
+    if (k >= kMaxGuestTlsKeys) return EINVAL;
+    std::lock_guard lock(g_guest_keys_mu);
+    const uint64_t g = g_guest_keys[k].gen.load(std::memory_order_relaxed);
+    if ((g & 1u) == 0) return EINVAL;
+    g_guest_keys[k].gen.store(g + 1, std::memory_order_release);  // odd -> even (inactive)
+    g_guest_keys[k].dtor.store(0, std::memory_order_relaxed);
+    g_free_guest_keys.push_back(k);
+    return 0;
+}
+
+uintptr_t get_guest_tls_value(unsigned k) {
+    if (k >= kMaxGuestTlsKeys) return 0;
+    const uint64_t g = g_guest_keys[k].gen.load(std::memory_order_acquire);
+    if ((g & 1u) == 0) return 0;
+    auto* table = get_guest_tls_table(false);
+    if (!table || table->gens[k] != g) return 0;
+    return table->vals[k];
+}
+
+int set_guest_tls_value(Rewriter& engine, unsigned k, uintptr_t val) {
+    if (k >= kMaxGuestTlsKeys) return EINVAL;
+    const uint64_t g = g_guest_keys[k].gen.load(std::memory_order_acquire);
+    if ((g & 1u) == 0) return EINVAL;
+    auto* table = get_guest_tls_table(val != 0);
+    if (!table) return val ? ENOMEM : 0;
+    table->engine = &engine;
+    table->gens[k] = g;
+    table->vals[k] = val;
+    return 0;
 }
 
 struct Attr {
@@ -419,40 +554,19 @@ void install_threads(Rewriter& engine, Imports& imports) {
         return true;
     });
     bind("pthread_key_create", [](Registers& r, std::string&) {
-        pthread_key_t key;
-        int rc = pthread_key_create(&key, destroy_value);
-        if (!rc) {
-            std::lock_guard lock(keys_mu);
-            destructors[key] = r.x[1];
-            if (r.x[1]) dl::pin_address(r.x[1]);
-            *reinterpret_cast<unsigned*>(r.x[0]) = unsigned(key);
-        }
-        r.x[0] = rc; return true;
+        r.x[0] = create_guest_tls_key(r.x[1], reinterpret_cast<unsigned*>(r.x[0]));
+        return true;
     });
     bind("pthread_key_delete", [](Registers& r, std::string&) {
-        unsigned k = unsigned(r.x[0]);
-        std::lock_guard lock(keys_mu);
-        if (destructors.erase(k)) {
-            delete static_cast<TlsValue*>(pthread_getspecific(k));
-            r.x[0] = pthread_key_delete(k);
-        } else r.x[0] = EINVAL;
+        r.x[0] = delete_guest_tls_key(unsigned(r.x[0]));
         return true;
     });
     bind("pthread_getspecific", [](Registers& r, std::string&) {
-        std::lock_guard lock(keys_mu);
-        if (!destructors.contains(unsigned(r.x[0]))) { r.x[0] = 0; return true; }
-        auto* tls = static_cast<TlsValue*>(pthread_getspecific(unsigned(r.x[0])));
-        r.x[0] = tls ? tls->value : 0; return true;
+        r.x[0] = get_guest_tls_value(unsigned(r.x[0]));
+        return true;
     });
     bind("pthread_setspecific", [&engine](Registers& r, std::string&) {
-        unsigned k = unsigned(r.x[0]);
-        std::lock_guard lock(keys_mu);
-        auto it = destructors.find(k);
-        if (it == destructors.end()) { r.x[0] = EINVAL; return true; }
-        auto* prev = static_cast<TlsValue*>(pthread_getspecific(k));
-        auto* tls = r.x[1] ? new TlsValue{&engine, it->second, r.x[1]} : nullptr;
-        r.x[0] = pthread_setspecific(k, tls);
-        if (r.x[0]) delete tls; else delete prev;
+        r.x[0] = set_guest_tls_value(engine, unsigned(r.x[0]), r.x[1]);
         return true;
     });
     register_bionic_sem_symbols(host);
@@ -494,36 +608,17 @@ void install_threads(Rewriter& engine, Imports& imports) {
     });
     imports["call_once"] = imports.at("pthread_once");
     bind("tss_create", [](Registers& r, std::string&) {
-        pthread_key_t key;
-        int rc = pthread_key_create(&key, destroy_value);
-        if (!rc) {
-            std::lock_guard lock(keys_mu);
-            destructors[key] = r.x[1];
-            if (r.x[1]) dl::pin_address(r.x[1]);
-            *reinterpret_cast<unsigned*>(r.x[0]) = unsigned(key);
-        }
+        const int rc = create_guest_tls_key(r.x[1], reinterpret_cast<unsigned*>(r.x[0]));
         r.x[0] = rc == 0 ? c11_threads_detail::kThrdSuccess : c11_threads_detail::kThrdError;
         return true;
     });
     bind("tss_delete", [](Registers& r, std::string&) {
-        unsigned k = unsigned(r.x[0]);
-        std::lock_guard lock(keys_mu);
-        if (destructors.erase(k)) {
-            delete static_cast<TlsValue*>(pthread_getspecific(k));
-            pthread_key_delete(k);
-        }
+        (void)delete_guest_tls_key(unsigned(r.x[0]));
         return true;
     });
     imports["tss_get"] = imports.at("pthread_getspecific");
     bind("tss_set", [&engine](Registers& r, std::string&) {
-        unsigned k = unsigned(r.x[0]);
-        std::lock_guard lock(keys_mu);
-        auto it = destructors.find(k);
-        if (it == destructors.end()) { r.x[0] = c11_threads_detail::kThrdError; return true; }
-        auto* prev = static_cast<TlsValue*>(pthread_getspecific(k));
-        auto* tls = r.x[1] ? new TlsValue{&engine, it->second, r.x[1]} : nullptr;
-        const int rc = pthread_setspecific(k, tls);
-        if (rc) delete tls; else delete prev;
+        const int rc = set_guest_tls_value(engine, unsigned(r.x[0]), r.x[1]);
         r.x[0] = rc == 0 ? c11_threads_detail::kThrdSuccess : c11_threads_detail::kThrdError;
         return true;
     });

@@ -25,6 +25,8 @@
 #include <utime.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <condition_variable>
 #include <memory>
 #include <cerrno>
@@ -115,6 +117,7 @@ struct Timer {
 };
 std::mutex timers_mu;
 std::unordered_map<int, Timer*> timers;
+std::atomic<uint32_t> active_timers{0};
 
 bool valid_timespec(const timespec& ts) {
     return ts.tv_sec >= 0 && ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000L;
@@ -178,6 +181,7 @@ bool timer_create(Registers& r, std::string&) {
     dispatch_resume(source);
     std::lock_guard lock(timers_mu);
     timers[t->fd] = t;
+    active_timers.fetch_add(1, std::memory_order_release);
     return result(r, t->fd);
 }
 
@@ -249,13 +253,20 @@ struct DirStream {
 };
 std::mutex dir_streams_mu;
 std::unordered_map<int, DirStream> dir_streams;
+std::atomic<uint32_t> active_dir_streams{0};
 
 void forget_dir_stream(int fd) {
-    std::lock_guard lock(dir_streams_mu);
-    if (auto it = dir_streams.find(fd); it != dir_streams.end()) {
-        if (it->second.dir) ::closedir(it->second.dir);
-        dir_streams.erase(it);
+    if (active_dir_streams.load(std::memory_order_acquire) == 0) return;
+    DIR* dir_to_close = nullptr;
+    {
+        std::lock_guard lock(dir_streams_mu);
+        if (auto it = dir_streams.find(fd); it != dir_streams.end()) {
+            dir_to_close = it->second.dir;
+            dir_streams.erase(it);
+            active_dir_streams.fetch_sub(1, std::memory_order_release);
+        }
     }
+    if (dir_to_close) ::closedir(dir_to_close);
 }
 
 int64_t do_getdents64(int fd, void* buf, size_t count) {
@@ -265,21 +276,29 @@ int64_t do_getdents64(int fd, void* buf, size_t count) {
     if (::fstat(fd, &st) < 0) return -1;
     if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }
 
+    active_dir_streams.fetch_add(1, std::memory_order_acq_rel);
+    bool created_stream = false;
     std::lock_guard lock(dir_streams_mu);
     auto it = dir_streams.find(fd);
     if (it == dir_streams.end()) {
         const int dup_fd = ::dup(fd);
-        if (dup_fd < 0) return -1;
+        if (dup_fd < 0) {
+            active_dir_streams.fetch_sub(1, std::memory_order_release);
+            return -1;
+        }
         ::fcntl(dup_fd, F_SETFD, FD_CLOEXEC);
         DIR* dir = ::fdopendir(dup_fd);
         if (!dir) {
             const int saved = errno;
             ::close(dup_fd);
+            active_dir_streams.fetch_sub(1, std::memory_order_release);
             errno = saved;
             return -1;
         }
         it = dir_streams.emplace(fd, DirStream{dir, false, 0, 0, 0, {}}).first;
+        created_stream = true;
     }
+    if (!created_stream) active_dir_streams.fetch_sub(1, std::memory_order_release);
     DirStream& stream = it->second;
     auto* out = static_cast<uint8_t*>(buf);
     size_t written = 0;
@@ -331,6 +350,7 @@ int64_t do_getdents64(int fd, void* buf, size_t count) {
 // Keep the 64-bit counter in userspace and a single readiness token in a
 // socketpair. poll/kqueue can watch the public fd without draining the count.
 struct EventCounter {
+    std::mutex mu;
     uint64_t count = 0;
     int peer = -1;
     bool semaphore = false;
@@ -338,8 +358,36 @@ struct EventCounter {
     std::condition_variable wake;
     ~EventCounter() { if (peer >= 0) close(peer); }
 };
+constexpr int kCounterBitLimit = 8192;
+std::array<std::atomic<uint64_t>, kCounterBitLimit / 64> counter_fd_bits{};
+std::atomic<uint32_t> counter_high_count{0};
 std::mutex counters_mu;
 std::unordered_map<int, std::shared_ptr<EventCounter>> counters;
+
+bool maybe_event_fd(int fd) noexcept {
+    if (fd < 0) return false;
+    if (fd < kCounterBitLimit) {
+        return (counter_fd_bits[fd >> 6].load(std::memory_order_acquire) &
+                (uint64_t{1} << (fd & 63))) != 0;
+    }
+    return counter_high_count.load(std::memory_order_acquire) != 0;
+}
+
+void mark_event_fd(int fd, bool present) noexcept {
+    if (fd < 0) return;
+    if (fd < kCounterBitLimit) {
+        const uint64_t bit = uint64_t{1} << (fd & 63);
+        if (present) {
+            counter_fd_bits[fd >> 6].fetch_or(bit, std::memory_order_release);
+        } else {
+            counter_fd_bits[fd >> 6].fetch_and(~bit, std::memory_order_release);
+        }
+    } else if (present) {
+        counter_high_count.fetch_add(1, std::memory_order_release);
+    } else {
+        counter_high_count.fetch_sub(1, std::memory_order_release);
+    }
+}
 
 bool event_create(Registers& r, std::string&) {
     constexpr unsigned semaphore = 1, nonblock = 2048, cloexec = 0x80000;
@@ -360,30 +408,38 @@ bool event_create(Registers& r, std::string&) {
         errno = error;
         return result(r, -1);
     }
-    std::lock_guard lock(counters_mu);
-    counters.emplace(pair[0], counter);
+    {
+        std::lock_guard lock(counters_mu);
+        counters.emplace(pair[0], counter);
+        mark_event_fd(pair[0], true);
+    }
     return result(r, pair[0]);
 }
 
 bool transfer(Registers& r, bool writing) {
     const int fd = int(r.x[0]);
     void* data = reinterpret_cast<void*>(r.x[1]);
-    std::unique_lock lock(counters_mu);
-    auto it = counters.find(fd);
-    if (it == counters.end()) {
-        lock.unlock();
-        return result(r, writing ? pipes::write(session::descriptor(fd), data, r.x[2]) : pipes::read(session::descriptor(fd), data, r.x[2]));
+    std::shared_ptr<EventCounter> counter;
+    if (maybe_event_fd(fd)) {
+        std::lock_guard lock(counters_mu);
+        auto it = counters.find(fd);
+        if (it != counters.end()) counter = it->second;
     }
-    auto counter = it->second;
+    if (!counter) {
+        return result(r, writing ? pipes::write(session::descriptor(fd), data, r.x[2])
+                                 : pipes::read(session::descriptor(fd), data, r.x[2]));
+    }
     if (r.x[2] < 8 || !data) { errno = data ? EINVAL : EFAULT; return result(r, -1); }
     uint64_t value = 0;
     if (writing) std::memcpy(&value, data, sizeof(value));
     if (value == UINT64_MAX) { errno = EINVAL; return result(r, -1); }
-    while (writing ? counter->count > UINT64_MAX - 1 - value : !counter->count) {
+    std::unique_lock lock(counter->mu);
+    if (counter->closed) { errno = EBADF; return result(r, -1); }
+    while (!counter->closed && (writing ? counter->count > UINT64_MAX - 1 - value : !counter->count)) {
         if (fcntl(fd, F_GETFL) & O_NONBLOCK) { errno = EAGAIN; return result(r, -1); }
         counter->wake.wait(lock);
-        if (counter->closed) { errno = EBADF; return result(r, -1); }
     }
+    if (counter->closed) { errno = EBADF; return result(r, -1); }
     if (writing) {
         if (value && !counter->count && write(counter->peer, "!", 1) < 0) return result(r, -1);
         counter->count += value;
@@ -427,20 +483,36 @@ bool close_fd(Registers& r, std::string&) {
     if (fd >= 0 && fd <= STDERR_FILENO && session::descriptor(fd) != fd)
         return result(r, session::close_fd(fd));
     if (fd <= STDERR_FILENO) { errno = EBADF; return result(r,-1); }
-    {
+    if (maybe_event_fd(fd)) {
+        // Mark closed and notify waiters under counters_mu -> counter->mu before
+        // removing the registry entry and closing the fd so concurrent transfers
+        // never miss closure or fall through to raw readiness-socket I/O.
         std::lock_guard lock(counters_mu);
         if (auto it = counters.find(fd); it != counters.end()) {
-            it->second->closed = true;
-            it->second->wake.notify_all();
+            auto closing = std::move(it->second);
+            {
+                std::lock_guard clock(closing->mu);
+                closing->closed = true;
+                closing->wake.notify_all();
+            }
             counters.erase(it);
+            mark_event_fd(fd, false);
         }
     }
-    std::lock_guard lock(timers_mu);
-    if (auto it = timers.find(fd); it != timers.end()) {
-        auto source = it->second->source;
-        timers.erase(it);
-        dispatch_source_cancel(source);
-        dispatch_release(source);
+    if (active_timers.load(std::memory_order_acquire) != 0) {
+        dispatch_source_t source = nullptr;
+        {
+            std::lock_guard lock(timers_mu);
+            if (auto it = timers.find(fd); it != timers.end()) {
+                source = it->second->source;
+                timers.erase(it);
+                active_timers.fetch_sub(1, std::memory_order_release);
+            }
+        }
+        if (source) {
+            dispatch_source_cancel(source);
+            dispatch_release(source);
+        }
     }
     forget_dir_stream(fd);
     pipes::forget(fd);
