@@ -51,6 +51,7 @@ thread_local Invocation* current;
 // A distinct per-thread Android thread pointer for initial-exec loads. This
 // does not implement the dynamic ELF TLS module table.
 alignas(16) thread_local uintptr_t slots[32]{};
+thread_local bool slots_initialized = false;
 
 // Android's process-private WAIT / WAKE and their bitset variants. Test and enqueue under
 // the same lock. A timeout slice is also a safe point for guest signals.
@@ -215,6 +216,7 @@ struct Rewriter::Impl {
         uint32_t* entry;
         std::atomic<Block*> next;
         size_t bytes;
+        size_t guest_bytes;
     };
     static_assert(offsetof(Block, entry) == 8 && offsetof(Block, next) == 16);
     std::atomic<Block*> returns[65536]{};
@@ -282,14 +284,15 @@ struct Rewriter::Impl {
         scratch.clear();
         const bool trace_startup = startup::enabled();
         const auto begin = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
-        if (!decoder.translate(pc, bytes, scratch, error, uintptr_t(returns))) return nullptr;
+        size_t guest_bytes = 0;
+        if (!decoder.translate(pc, bytes, scratch, error, uintptr_t(returns), &guest_bytes)) return nullptr;
         const auto decoded = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
         uint32_t* entry = arena.publish(scratch, error);
         if (entry) {
             auto& head = bucket(pc);
             auto& node = blocks[pc];
             node.reset(new Block{pc, entry, head.load(std::memory_order_relaxed),
-                                 scratch.size() * sizeof(uint32_t)});
+                                 scratch.size() * sizeof(uint32_t), guest_bytes});
             head.store(node.get(), std::memory_order_release);
             if (trace_startup) {
                 startup::record_block(pc, decoded - begin, clock_gettime_nsec_np(CLOCK_MONOTONIC) - decoded);
@@ -489,10 +492,9 @@ struct Rewriter::Impl {
                 break;
             case Exit::ThreadPointer:
                 if ((op & 31) != 31) {
-                    if (!slots[8]) arc4random_buf(&slots[13], sizeof(slots[13]));
-                    slots[8] = reinterpret_cast<uintptr_t>(&slots[8]);
-                    if ((op & 31) == 18) inv.x18 = slots[8];
-                    else regs.x[op & 31] = slots[8];
+                    const uintptr_t tp = Rewriter::thread_pointer();
+                    if ((op & 31) == 18) inv.x18 = tp;
+                    else regs.x[op & 31] = tp;
                 }
                 break;
         }
@@ -530,9 +532,13 @@ Rewriter::Rewriter() : impl_(std::make_unique<Impl>(*this)) {}
 Rewriter::~Rewriter() = default;
 
 uintptr_t Rewriter::thread_pointer() {
-    if (!slots[8]) arc4random_buf(&slots[13], sizeof(slots[13]));
-    slots[8] = reinterpret_cast<uintptr_t>(&slots[8]);
-    return slots[8];
+    if (!slots_initialized) {
+        slots[8] = reinterpret_cast<uintptr_t>(&slots[8]);       // TLS_SLOT_SELF (TPIDR_EL0 + 0)
+        slots[9] = reinterpret_cast<uintptr_t>(pthread_self());  // TLS_SLOT_THREAD_ID (TPIDR_EL0 + 8)
+        arc4random_buf(&slots[13], sizeof(slots[13]));           // TLS_SLOT_STACK_GUARD (TPIDR_EL0 + 40)
+        slots_initialized = true;
+    }
+    return reinterpret_cast<uintptr_t>(&slots[8]);
 }
 
 bool Rewriter::add_code(std::span<const std::byte> code, std::string& error) {
@@ -560,19 +566,43 @@ bool Rewriter::add_code_batch(std::span<const std::span<const std::byte>> code, 
 }
 
 void Rewriter::remove_code(uintptr_t start, uintptr_t end) {
+    if (start >= end) return;
     std::lock_guard lock(impl_->mu);
     auto& ranges = impl_->ranges;
-    ranges.erase(ranges.lower_bound(start), ranges.lower_bound(end));
-    impl_->arena.unlink();
-    for (auto it = impl_->blocks.begin(); it != impl_->blocks.end();) {
-        const uintptr_t pc = it->first;
-        if (pc < start || pc >= end) { ++it; continue; }
+    auto it = ranges.lower_bound(start);
+    if (it != ranges.begin() && std::prev(it)->second > start) {
+        --it;
+    }
+    while (it != ranges.end() && it->first < end) {
+        const uintptr_t r_start = it->first;
+        const uintptr_t r_end = it->second;
+        it = ranges.erase(it);
+        if (r_start < start) {
+            ranges.emplace_hint(it, r_start, start);
+        }
+        if (r_end > end) {
+            it = ranges.emplace_hint(it, end, r_end);
+            break;
+        }
+    }
+    bool removed_blocks = false;
+    for (auto bit = impl_->blocks.begin(); bit != impl_->blocks.end();) {
+        const uintptr_t pc = bit->first;
+        const size_t len = bit->second->guest_bytes;
+        if (pc >= end || (pc < start && start - pc >= len)) {
+            ++bit;
+            continue;
+        }
         auto* link = &impl_->bucket(pc);
-        auto& node = it->second;
+        auto& node = bit->second;
         while (link->load() != node.get()) link = &link->load()->next;
         link->store(node->next.load(), std::memory_order_release);
         impl_->retired.push_back(std::move(node));
-        it = impl_->blocks.erase(it);
+        bit = impl_->blocks.erase(bit);
+        removed_blocks = true;
+    }
+    if (removed_blocks) {
+        impl_->arena.unlink();
     }
     impl_->pending.store(!impl_->retired.empty());
     impl_->collect();
