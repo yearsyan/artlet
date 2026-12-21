@@ -14,6 +14,7 @@
 #include <sched.h>
 #include <cstdlib>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -306,23 +307,21 @@ struct Rewriter::Impl {
     uint64_t syscall(uint64_t nr, const uint64_t* args, std::unique_lock<std::mutex>& lock) {
         ++counters.syscalls;
         if (auto result = bionic_system::dispatch(nr, args, true)) return uint64_t(*result);
-        switch (nr) {
-            case 20: case 21: case 23: case 24: case 34: case 35: case 43: case 44: case 45: case 46:
-            case 48: case 59: case 78: case 79: case 80: case 82: case 83:
-            case 439: {
-                if (!args) return uint64_t(-EFAULT);
-                return static_cast<uint64_t>(io_syscall(nr, args));
-            }
-            case 22: case 47: case 56: case 57: case 62: case 63: case 64: case 65: case 66: case 67: case 68:
-            case 75: case 76: case 77: // vmsplice, splice, tee
-            case 98: {
-                if (!args) return uint64_t(-EFAULT);
-                // A blocking read, epoll_pwait or futex wait must let other guest threads make progress.
-                lock.unlock();
-                auto value = nr == 98 ? futex(args) : io_syscall(nr, args);
+        if (args) {
+            // Unlock rewriter mu around I/O and network syscalls so blocking calls
+            // never stall JIT compilation or other guest threads.
+            lock.unlock();
+            if (auto io_res = io_syscall(nr, args)) {
                 lock.lock();
-                return static_cast<uint64_t>(value);
+                return static_cast<uint64_t>(*io_res);
             }
+            if (auto net_res = net_syscall(nr, args)) {
+                lock.lock();
+                return static_cast<uint64_t>(*net_res);
+            }
+            lock.lock();
+        }
+        switch (nr) {
             case 93: { // __NR_exit
                 const uint64_t code = args ? args[0] : 0;
                 lock.unlock();
@@ -330,6 +329,20 @@ struct Rewriter::Impl {
             }
             case 94: // __NR_exit_group
                 _exit(args ? static_cast<int>(args[0]) : 0);
+            case 96: { // __NR_set_tid_address
+                uint64_t tid = 0;
+                return pthread_threadid_np(nullptr, &tid) == 0 ? tid : uint64_t(-5);
+            }
+            case 98: { // __NR_futex
+                if (!args) return uint64_t(-EFAULT);
+                lock.unlock();
+                const int64_t value = futex(args);
+                lock.lock();
+                return static_cast<uint64_t>(value);
+            }
+            case 99: // __NR_set_robust_list
+                if (!args) return uint64_t(-EFAULT);
+                return args[1] == 24 ? 0 : uint64_t(-EINVAL);
             case 101: { // __NR_nanosleep
                 if (!args || !args[0]) return uint64_t(-EFAULT);
                 const auto* req = reinterpret_cast<const timespec*>(args[0]);
@@ -354,6 +367,42 @@ struct Rewriter::Impl {
                 const int rc = nr == 113 ? clock_gettime(id, ts) : clock_getres(id, ts);
                 return rc < 0 ? uint64_t(-darwin_to_linux_errno(errno)) : 0;
             }
+            case 115: { // __NR_clock_nanosleep
+                if (!args || !args[2]) return uint64_t(-EFAULT);
+                clockid_t id = CLOCK_REALTIME;
+                switch (static_cast<int>(args[0])) {
+                    case 0: break;
+                    case 1: case 7: id = CLOCK_MONOTONIC; break;
+                    default: return uint64_t(-EINVAL);
+                }
+                const int flags = static_cast<int>(args[1]);
+                if (flags & ~1) return uint64_t(-EINVAL);
+                const auto* req = reinterpret_cast<const timespec*>(args[2]);
+                auto* rem = reinterpret_cast<timespec*>(args[3]);
+                if (req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L) {
+                    return uint64_t(-EINVAL);
+                }
+                timespec rel = *req;
+                if (flags & 1) {  // TIMER_ABSTIME
+                    timespec now{};
+                    clock_gettime(id, &now);
+                    if (req->tv_sec < now.tv_sec ||
+                        (req->tv_sec == now.tv_sec && req->tv_nsec <= now.tv_nsec)) {
+                        return 0;
+                    }
+                    rel.tv_sec = req->tv_sec - now.tv_sec;
+                    rel.tv_nsec = req->tv_nsec - now.tv_nsec;
+                    if (rel.tv_nsec < 0) {
+                        --rel.tv_sec;
+                        rel.tv_nsec += 1000000000L;
+                    }
+                }
+                lock.unlock();
+                const int rc = nanosleep(&rel, (flags & 1) ? nullptr : rem);
+                const int err = rc < 0 ? darwin_to_linux_errno(errno) : 0;
+                lock.lock();
+                return rc < 0 ? uint64_t(-err) : 0;
+            }
             case 130: case 131: { // __NR_tkill / __NR_tgkill
                 if (!args) return uint64_t(-EFAULT);
                 const unsigned sig = static_cast<unsigned>(nr == 130 ? args[1] : args[2]);
@@ -367,6 +416,30 @@ struct Rewriter::Impl {
                 }
                 return uint64_t(-ESRCH);
             }
+            case 132: { // __NR_sigaltstack
+                if (!args) return uint64_t(-EFAULT);
+                const int rc = arm64_sigaltstack(
+                    reinterpret_cast<const Arm64AltStack*>(args[0]),
+                    reinterpret_cast<Arm64AltStack*>(args[1]));
+                return rc == 0 ? 0 : uint64_t(-darwin_to_linux_errno(rc));
+            }
+            case 134: { // __NR_rt_sigaction (Linux kernel sigaction layout differs from Bionic sigaction64)
+                if (!args || static_cast<size_t>(args[3]) != sizeof(uint64_t)) return uint64_t(-EINVAL);
+                struct KernelSigaction {
+                    uint64_t handler, flags, restorer, mask;
+                };
+                Arm64Action in{}, out{};
+                const Arm64Action* in_ptr = nullptr;
+                if (auto* k_in = reinterpret_cast<const KernelSigaction*>(args[1])) {
+                    in = {k_in->flags, k_in->handler, k_in->mask, k_in->restorer};
+                    in_ptr = &in;
+                }
+                auto* k_out = reinterpret_cast<KernelSigaction*>(args[2]);
+                const int rc = arm64_sigaction(static_cast<unsigned>(args[0]), in_ptr, k_out ? &out : nullptr);
+                if (rc != 0) return uint64_t(-darwin_to_linux_errno(rc));
+                if (k_out) *k_out = {out.handler, out.flags, out.restorer, out.mask};
+                return 0;
+            }
             case 135: { // __NR_rt_sigprocmask
                 if (!args || static_cast<size_t>(args[3]) != sizeof(uint64_t)) return uint64_t(-EINVAL);
                 const int rc = Arm64Signals::current().change_mask(
@@ -375,6 +448,15 @@ struct Rewriter::Impl {
                     reinterpret_cast<uint64_t*>(args[2]));
                 return rc == 0 ? 0 : uint64_t(-darwin_to_linux_errno(rc));
             }
+            case 136: { // __NR_rt_sigpending
+                if (!args || static_cast<size_t>(args[1]) != sizeof(uint64_t)) return uint64_t(-EINVAL);
+                if (!args[0]) return uint64_t(-EFAULT);
+                *reinterpret_cast<uint64_t*>(args[0]) = Arm64Signals::current().pending_signals();
+                return 0;
+            }
+            case 166: // __NR_umask
+                if (!args) return uint64_t(-EFAULT);
+                return static_cast<uint64_t>(::umask(static_cast<mode_t>(args[0])));
             case 169: { // __NR_gettimeofday (Linux AArch64 timeval uses 64-bit tv_usec)
                 if (!args) return uint64_t(-EFAULT);
                 timeval tv{};
@@ -397,17 +479,6 @@ struct Rewriter::Impl {
             case 178: {
                 uint64_t tid = 0;
                 return pthread_threadid_np(nullptr, &tid) == 0 ? tid : uint64_t(-5);
-            }
-            case 198: case 199: case 200: case 201: case 204: case 205: case 210: {
-                if (!args) return uint64_t(-EFAULT);
-                return static_cast<uint64_t>(net_syscall(nr, args));
-            }
-            case 202: case 203: case 206: case 207: case 242: {
-                if (!args) return uint64_t(-EFAULT);
-                lock.unlock();
-                const int64_t rc = net_syscall(nr, args);
-                lock.lock();
-                return static_cast<uint64_t>(rc);
             }
             case 214: // __NR_brk (never disturb host allocator break)
                 return uint64_t(-ENOMEM);

@@ -472,6 +472,7 @@ void ArtRuntimeBackend::stop() {
     libhwui_artlet_.close();
     libart_.close();
     libstats_jni_.close();
+    librs_jni_.close();
     libmedia_jni_.close();
     libsoundpool_.close();
     running_ = false;
@@ -554,6 +555,7 @@ bool ArtRuntimeBackend::stop_for_cli(std::chrono::milliseconds vm_destroy_grace,
         libhwui_artlet_.close();
         libart_.close();
         libstats_jni_.close();
+        librs_jni_.close();
         libmedia_jni_.close();
         libsoundpool_.close();
         running_ = false;
