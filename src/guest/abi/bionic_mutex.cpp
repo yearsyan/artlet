@@ -1,5 +1,6 @@
 #include "guest/abi/bionic_mutex.hpp"
 
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -15,15 +16,28 @@ constexpr uint32_t kBionicMutexTypeErrorCheck = 2;
 constexpr uint32_t kBionicStaticRecursiveMagic = 0x4000u;
 constexpr uint32_t kBionicStaticErrorCheckMagic = 0x8000u;
 
-std::mutex g_mutex_reg_mu;
-std::unordered_map<const void*, std::shared_ptr<HostMutex>> g_mutex_reg;
+constexpr size_t kMutexShards = 64;
+struct alignas(64) MutexShard {
+    std::mutex mu;
+    std::unordered_map<const void*, std::shared_ptr<HostMutex>> reg;
+};
+std::array<MutexShard, kMutexShards> g_mutex_shards;
+
+MutexShard& mutex_shard(const void* guest_mutex) {
+    uint64_t h = reinterpret_cast<uintptr_t>(guest_mutex) >> 2;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return g_mutex_shards[h & (kMutexShards - 1)];
+}
 
 }  // namespace
 
 std::shared_ptr<HostMutex> get_or_create_host_mutex(void* guest_mutex) {
-    std::lock_guard<std::mutex> lock(g_mutex_reg_mu);
-    auto it = g_mutex_reg.find(guest_mutex);
-    if (it != g_mutex_reg.end()) {
+    MutexShard& shard = mutex_shard(guest_mutex);
+    std::lock_guard<std::mutex> lock(shard.mu);
+    auto it = shard.reg.find(guest_mutex);
+    if (it != shard.reg.end()) {
         return it->second;
     }
 
@@ -45,7 +59,7 @@ std::shared_ptr<HostMutex> get_or_create_host_mutex(void* guest_mutex) {
         hm->initialized = true;
     }
     ::pthread_mutexattr_destroy(&attr);
-    g_mutex_reg.emplace(guest_mutex, hm);
+    shard.reg.emplace(guest_mutex, hm);
     return hm;
 }
 
@@ -88,7 +102,6 @@ extern "C" int bionic_pthread_mutexattr_getpshared(const long* attr, int* pshare
 
 extern "C" int bionic_pthread_mutex_init(void* guest_mutex, const long* attr) {
     if (!guest_mutex) return EINVAL;
-    std::lock_guard<std::mutex> lock(g_mutex_reg_mu);
     pthread_mutexattr_t hattr;
     ::pthread_mutexattr_init(&hattr);
     int btype = attr ? static_cast<int>(*attr & 0xFFL) : static_cast<int>(kBionicMutexTypeNormal);
@@ -104,7 +117,9 @@ extern "C" int bionic_pthread_mutex_init(void* guest_mutex, const long* attr) {
     ::pthread_mutexattr_destroy(&hattr);
     if (rc == 0) {
         hm->initialized = true;
-        g_mutex_reg[guest_mutex] = std::move(hm);
+        MutexShard& shard = mutex_shard(guest_mutex);
+        std::lock_guard<std::mutex> lock(shard.mu);
+        shard.reg[guest_mutex] = std::move(hm);
     }
     return rc;
 }
@@ -113,13 +128,14 @@ extern "C" int bionic_pthread_mutex_destroy(void* guest_mutex) {
     if (!guest_mutex) return EINVAL;
     std::shared_ptr<HostMutex> hm;
     {
-        std::lock_guard<std::mutex> lock(g_mutex_reg_mu);
-        auto it = g_mutex_reg.find(guest_mutex);
-        if (it == g_mutex_reg.end()) {
+        MutexShard& shard = mutex_shard(guest_mutex);
+        std::lock_guard<std::mutex> lock(shard.mu);
+        auto it = shard.reg.find(guest_mutex);
+        if (it == shard.reg.end()) {
             return 0;
         }
         hm = std::move(it->second);
-        g_mutex_reg.erase(it);
+        shard.reg.erase(it);
     }
     // HostMutex destructor destroys native mutex once all concurrent references drop.
     return 0;

@@ -20,12 +20,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
-#include <cstring>
-#include <map>
-#include <list>
 #include <chrono>
+#include <cstring>
+#include <list>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -55,24 +57,35 @@ alignas(16) thread_local uintptr_t slots[32]{};
 thread_local bool slots_initialized = false;
 
 // Android's process-private WAIT / WAKE and their bitset variants. Test and enqueue under
-// the same lock. A timeout slice is also a safe point for guest signals.
+// the same address-sharded lock. A timeout slice is also a safe point for guest signals.
 int64_t futex(const uint64_t* args) {
     struct Waiter {
-        uint64_t address;
         uint32_t mask;
         std::condition_variable cv;
         bool ready = false;
     };
-    static std::mutex mu;
-    static std::list<Waiter> waiters;
+    constexpr size_t kFutexShards = 128;
+    struct alignas(64) FutexShard {
+        std::mutex mu;
+        std::unordered_map<uint64_t, std::list<Waiter>> queues;
+    };
+    static std::array<FutexShard, kFutexShards> shards;
+
     const auto addr = args[0];
     if (!addr || (addr & 3)) return -EINVAL;
-    std::unique_lock lock(mu);
     const unsigned op = unsigned(args[1]) & ~(128u | 256u);
     const bool realtime = args[1] & 256u;
     if (realtime && op != 9) return -38;
     const uint32_t mask = op == 9 || op == 10 ? uint32_t(args[5]) : UINT32_MAX;
     if (!mask) return -EINVAL;
+
+    uint64_t h = addr >> 2;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    FutexShard& shard = shards[h & (kFutexShards - 1)];
+
+    std::unique_lock lock(shard.mu);
     switch (op) {
         case 0: case 9: {
             if (__atomic_load_n(reinterpret_cast<uint32_t*>(addr), __ATOMIC_SEQ_CST) != uint32_t(args[2]))
@@ -93,8 +106,8 @@ int64_t futex(const uint64_t* args) {
                 if (delta < duration_cast<nanoseconds>(deadline - now).count())
                     deadline = now + nanoseconds(int64_t(delta));
             }
-            auto it = waiters.emplace(waiters.end());
-            it->address = addr;
+            auto& queue = shard.queues[addr];
+            auto it = queue.emplace(queue.end());
             it->mask = mask;
             int status = 0;
             while (!it->ready) {
@@ -107,14 +120,21 @@ int64_t futex(const uint64_t* args) {
                 lock.lock();
                 if (interrupted && !it->ready) { status = -EINTR; break; }
             }
-            waiters.erase(it);
+            // Re-lookup map entry after unlock/relock in case rehashing occurred.
+            auto qit = shard.queues.find(addr);
+            if (qit != shard.queues.end()) {
+                qit->second.erase(it);
+                if (qit->second.empty()) shard.queues.erase(qit);
+            }
             return status;
         }
         case 1: case 10: {
+            auto qit = shard.queues.find(addr);
+            if (qit == shard.queues.end()) return 0;
             int count = 0;
-            for (auto& waiter : waiters) {
+            for (auto& waiter : qit->second) {
                 if (count >= int(args[2])) break;
-                if (waiter.address != addr || waiter.ready || !(waiter.mask & mask)) continue;
+                if (waiter.ready || !(waiter.mask & mask)) continue;
                 ++count;
                 waiter.ready = true;
                 waiter.cv.notify_one();
@@ -170,6 +190,7 @@ public:
         std::atomic_ref<uint32_t> word(*slot);
         if (word.load(std::memory_order_relaxed) != 0x14000001) return false;
         const auto displacement = (reinterpret_cast<intptr_t>(body) - reinterpret_cast<intptr_t>(slot)) / 4;
+        if (displacement < -(1LL << 25) || displacement >= (1LL << 25)) return false;
         const auto branch = 0x14000000u | (uint32_t(displacement) & 0x03ffffffu);
         if (write_protect_) pthread_jit_write_protect_np(0);
         word.store(branch, std::memory_order_release);
@@ -203,13 +224,86 @@ private:
     bool write_protect_ = false;
 };
 
+// Append-only segmented table of immutable import callables.
+// Tokens occupy [kReturn - 4 * kMaxImports, kReturn - 4], disjoint from guest mappings.
+struct ImportTable {
+    static constexpr size_t kPageSize = 256;
+    static constexpr size_t kMaxPages = 256;
+    static constexpr size_t kMaxImports = kPageSize * kMaxPages;
+    struct Page {
+        std::array<Import, kPageSize> slots;
+    };
+
+    std::mutex write_mu;
+    std::array<std::atomic<Page*>, kMaxPages> pages{};
+    std::atomic<size_t> count{0};
+
+    ~ImportTable() {
+        for (auto& p : pages) delete p.load(std::memory_order_relaxed);
+    }
+
+    uintptr_t add(Import fn) {
+        std::lock_guard lock(write_mu);
+        const size_t idx = count.load(std::memory_order_relaxed);
+        if (idx >= kMaxImports) std::abort();
+        const size_t page_idx = idx / kPageSize;
+        const size_t slot_idx = idx % kPageSize;
+        Page* page = pages[page_idx].load(std::memory_order_relaxed);
+        if (!page) {
+            page = new Page();
+            pages[page_idx].store(page, std::memory_order_release);
+        }
+        page->slots[slot_idx] = std::move(fn);
+        count.store(idx + 1, std::memory_order_release);
+        return Rewriter::kReturn - 4 * (idx + 1);
+    }
+
+    const Import* find(uintptr_t token) const noexcept {
+        if (token >= Rewriter::kReturn || (token & 3u) != 0) return nullptr;
+        const uint64_t diff = static_cast<uint64_t>(Rewriter::kReturn - token);
+        const uint64_t idx = (diff >> 2) - 1;
+        const size_t n = count.load(std::memory_order_acquire);
+        if (idx >= n) return nullptr;
+        const Page* page = pages[idx / kPageSize].load(std::memory_order_acquire);
+        return &page->slots[idx % kPageSize];
+    }
+};
+
+// Per-thread cache-line-isolated reader epoch and hot counters.
+struct alignas(128) ReaderSlot {
+    std::atomic<uint64_t> epoch{0};  // 0 = inactive, >0 = pinned epoch
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> syscalls{0};
+    std::atomic<uint64_t> unsupported_syscalls{0};
+    std::atomic<bool> alive{true};
+    uint64_t seen_code_gen = 0;  // Owned exclusively by this thread
+    uint32_t depth = 0;          // Owned exclusively by this thread
+};
+
+struct ThreadSlotCache {
+    uint64_t last_id = 0;
+    std::shared_ptr<ReaderSlot> last_slot;
+    std::unordered_map<uint64_t, std::shared_ptr<ReaderSlot>> slots;
+    ~ThreadSlotCache() {
+        for (auto& [_, s] : slots) {
+            s->epoch.store(0, std::memory_order_seq_cst);
+            s->alive.store(false, std::memory_order_release);
+        }
+    }
+};
+
+std::atomic<uint64_t> g_next_engine_id{1};
+
 } // namespace
 
 struct Rewriter::Impl {
     Rewriter& owner;
-    mutable std::mutex mu;
+    const uint64_t engine_id;
+    mutable std::mutex mu;  // Code-cache writer mutex (compilation, arena, ranges, retirement)
     std::map<uintptr_t, uintptr_t> ranges;
-    explicit Impl(Rewriter& self) : owner(self) {}
+    // Live host block intervals [start, end) inside arena, maintained under mu for stale-edge checks.
+    std::map<uintptr_t, uintptr_t> live_host_blocks;
+    explicit Impl(Rewriter& self) : owner(self), engine_id(g_next_engine_id.fetch_add(1, std::memory_order_relaxed)) {}
     // The return gateway reads this index without entering C++ and disturbing
     // a live LDXR reservation. Unlink nodes before retiring their storage.
     struct Block {
@@ -219,16 +313,30 @@ struct Rewriter::Impl {
         size_t bytes;
         size_t guest_bytes;
     };
-    static_assert(offsetof(Block, entry) == 8 && offsetof(Block, next) == 16);
+    static_assert(offsetof(Block, pc) == 0 && offsetof(Block, entry) == 8 && offsetof(Block, next) == 16);
+    static_assert(std::atomic<Block*>::is_always_lock_free);
     std::atomic<Block*> returns[65536]{};
     std::unordered_map<uintptr_t, std::unique_ptr<Block>> blocks;
-    std::vector<std::unique_ptr<Block>> retired;
-    std::atomic<size_t> active{0};
+    struct RetiredBatch {
+        uint64_t cutoff_epoch = 0;
+        std::vector<std::unique_ptr<Block>> blocks;
+    };
+    std::list<RetiredBatch> retired_batches;
+    alignas(128) std::atomic<uint64_t> global_epoch{1};
+    alignas(128) std::atomic<uint64_t> code_gen{1};
+    alignas(128) std::atomic<uint64_t> unlink_gen{0};
     std::atomic<bool> pending{false};
-    std::unordered_map<uintptr_t, Import> imports;
+
+    mutable std::mutex slot_mu;
+    std::list<std::shared_ptr<ReaderSlot>> reader_slots;
+    uint64_t folded_hits = 0;
+    uint64_t folded_syscalls = 0;
+    uint64_t folded_unsupported_syscalls = 0;
+
+    ImportTable imports;
     Arena arena;
     Decoder decoder;
-    Code scratch;  // Scratch storage. lookup() is serialized by mu.
+    Code scratch;  // Scratch storage. Serialized by mu.
     Statistics counters{};
     struct Callback {
         Rewriter* engine;
@@ -242,22 +350,89 @@ struct Rewriter::Impl {
         return returns[((pc ^ (pc >> 16)) >> 2) & 0xffff];
     }
 
-    // A return may already have read a node, or a CPU may be finishing
-    // a patched branch. Only reuse the arena slots after all callers leave.
-    void collect() {
-        if (active.load() != 0) return;
-        for (auto& node : retired) arena.recycle(node->entry, node->bytes);
-        retired.clear();
-        pending.store(false);
+    const std::atomic<Block*>& bucket(uintptr_t pc) const {
+        return returns[((pc ^ (pc >> 16)) >> 2) & 0xffff];
+    }
+
+    ReaderSlot& current_slot() {
+        thread_local ThreadSlotCache cache;
+        if (cache.last_id == engine_id && cache.last_slot) return *cache.last_slot;
+        auto it = cache.slots.find(engine_id);
+        if (it == cache.slots.end()) {
+            auto slot = std::make_shared<ReaderSlot>();
+            {
+                std::lock_guard lock(slot_mu);
+                reader_slots.push_back(slot);
+            }
+            it = cache.slots.emplace(engine_id, std::move(slot)).first;
+        }
+        cache.last_id = engine_id;
+        cache.last_slot = it->second;
+        return *it->second;
+    }
+
+    void ensure_icache_sync(ReaderSlot& slot) const noexcept {
+        const uint64_t cur = code_gen.load(std::memory_order_acquire);
+        if (slot.seen_code_gen != cur) {
+            asm volatile("isb" ::: "memory");
+            slot.seen_code_gen = cur;
+        }
+    }
+
+    // Reclaim any retired batches whose cutoff epoch is strictly older than every active reader.
+    // Must be called with mu held.
+    void collect_locked() {
+        uint64_t min_active = UINT64_MAX;
+        {
+            std::lock_guard slock(slot_mu);
+            for (auto it = reader_slots.begin(); it != reader_slots.end();) {
+                auto& s = *it;
+                const uint64_t ep = s->epoch.load(std::memory_order_seq_cst);
+                if (ep != 0) {
+                    if (ep < min_active) min_active = ep;
+                    ++it;
+                } else if (!s->alive.load(std::memory_order_acquire)) {
+                    folded_hits += s->hits.load(std::memory_order_relaxed);
+                    folded_syscalls += s->syscalls.load(std::memory_order_relaxed);
+                    folded_unsupported_syscalls += s->unsupported_syscalls.load(std::memory_order_relaxed);
+                    it = reader_slots.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto bit = retired_batches.begin(); bit != retired_batches.end();) {
+            if (bit->cutoff_epoch < min_active) {
+                for (auto& node : bit->blocks) arena.recycle(node->entry, node->bytes);
+                bit = retired_batches.erase(bit);
+            } else {
+                ++bit;
+            }
+        }
+        pending.store(!retired_batches.empty(), std::memory_order_release);
     }
 
     struct Running {
         Impl& impl;
-        explicit Running(Impl& owner) : impl(owner) { ++impl.active; }
+        ReaderSlot& slot;
+        explicit Running(Impl& owner) : impl(owner), slot(owner.current_slot()) {
+            if (slot.depth++ == 0) {
+                uint64_t e = 0;
+                do {
+                    e = impl.global_epoch.load(std::memory_order_seq_cst);
+                    slot.epoch.store(e, std::memory_order_seq_cst);
+                } while (impl.global_epoch.load(std::memory_order_seq_cst) != e);
+                impl.ensure_icache_sync(slot);
+            }
+        }
         ~Running() {
-            if (--impl.active == 0 && impl.pending.load()) {
-                std::lock_guard lock(impl.mu);
-                impl.collect();
+            if (--slot.depth == 0) {
+                slot.epoch.store(0, std::memory_order_seq_cst);
+                if (impl.pending.load(std::memory_order_acquire)) {
+                    if (std::unique_lock lock(impl.mu, std::try_to_lock); lock.owns_lock()) {
+                        impl.collect_locked();
+                    }
+                }
             }
         }
     };
@@ -269,77 +444,96 @@ struct Rewriter::Impl {
         return end > pc ? end - pc : 0;
     }
 
-    uint32_t* lookup(uintptr_t pc, std::string& error) {
-        auto it = blocks.find(pc);
-        if (it != blocks.end()) {
-            ++counters.hits;
-            return it->second->entry;
+    bool is_live_host_edge_locked(const Edge* edge) const {
+        const auto addr = reinterpret_cast<uintptr_t>(edge);
+        auto it = live_host_blocks.upper_bound(addr);
+        if (it == live_host_blocks.begin()) return false;
+        const auto prev = std::prev(it);
+        return addr >= prev->first + 5 * sizeof(uint32_t) && addr + sizeof(Edge) <= prev->second;
+    }
+
+    // Lock-free probe of the atomic return index. Caller must hold a Running guard.
+    Block* find_published(uintptr_t pc) const noexcept {
+        for (Block* b = bucket(pc).load(std::memory_order_acquire);
+             b;
+             b = b->next.load(std::memory_order_acquire)) {
+            if (b->pc == pc) return b;
         }
-        const auto bytes = available(pc);
-        if ((pc & 3) || bytes < 4) {
-            char addr[64];
-            std::snprintf(addr, sizeof(addr), "0x%llx", uint64_t(pc));
-            error = std::string("AArch64 branch target outside registered executable guest segments: ") + addr;
-            return nullptr;
+        return nullptr;
+    }
+
+    uint32_t* lookup(uintptr_t pc, ReaderSlot& slot, std::string& error) {
+        if (Block* hit = find_published(pc)) {
+            slot.hits.fetch_add(1, std::memory_order_relaxed);
+            ensure_icache_sync(slot);
+            return hit->entry;
         }
-        scratch.clear();
-        const bool trace_startup = startup::enabled();
-        const auto begin = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
-        size_t guest_bytes = 0;
-        if (!decoder.translate(pc, bytes, scratch, error, uintptr_t(returns), &guest_bytes)) return nullptr;
-        const auto decoded = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
-        uint32_t* entry = arena.publish(scratch, error);
-        if (entry) {
-            auto& head = bucket(pc);
-            auto& node = blocks[pc];
-            node.reset(new Block{pc, entry, head.load(std::memory_order_relaxed),
-                                 scratch.size() * sizeof(uint32_t), guest_bytes});
-            head.store(node.get(), std::memory_order_release);
-            if (trace_startup) {
-                startup::record_block(pc, decoded - begin, clock_gettime_nsec_np(CLOCK_MONOTONIC) - decoded);
+        uint32_t* entry = nullptr;
+        {
+            std::lock_guard lock(mu);
+            if (pending.load(std::memory_order_relaxed)) collect_locked();
+            auto it = blocks.find(pc);
+            if (it != blocks.end()) {
+                slot.hits.fetch_add(1, std::memory_order_relaxed);
+                entry = it->second->entry;
+            } else {
+                const auto bytes = available(pc);
+                if ((pc & 3) || bytes < 4) {
+                    char addr[64];
+                    std::snprintf(addr, sizeof(addr), "0x%llx", uint64_t(pc));
+                    error = std::string("AArch64 branch target outside registered executable guest segments: ") + addr;
+                    return nullptr;
+                }
+                scratch.clear();
+                const bool trace_startup = startup::enabled();
+                const auto begin = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+                size_t guest_bytes = 0;
+                if (!decoder.translate(pc, bytes, scratch, error, uintptr_t(returns), &guest_bytes)) return nullptr;
+                const auto decoded = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+                entry = arena.publish(scratch, error);
+                if (entry) {
+                    const size_t host_bytes = scratch.size() * sizeof(uint32_t);
+                    auto& head = bucket(pc);
+                    auto& node = blocks[pc];
+                    node.reset(new Block{pc, entry, head.load(std::memory_order_relaxed),
+                                         host_bytes, guest_bytes});
+                    const auto host_start = reinterpret_cast<uintptr_t>(entry);
+                    live_host_blocks[host_start] = host_start + host_bytes;
+                    // Publish new instruction generation before exposing the block to readers.
+                    code_gen.fetch_add(1, std::memory_order_release);
+                    head.store(node.get(), std::memory_order_release);
+                    if (trace_startup) {
+                        startup::record_block(pc, decoded - begin, clock_gettime_nsec_np(CLOCK_MONOTONIC) - decoded);
+                    }
+                    static const bool trace = std::getenv("ARTLET_TRACE_BLOCKS") != nullptr;
+                    if (trace) std::fprintf(stderr, "[block] %p %llx %zu\n", static_cast<void*>(entry), uint64_t(pc), scratch.size());
+                }
             }
-            static const bool trace = std::getenv("ARTLET_TRACE_BLOCKS") != nullptr;
-            if (trace) std::fprintf(stderr, "[block] %p %llx %zu\n", static_cast<void*>(entry), uint64_t(pc), scratch.size());
         }
+        if (entry) ensure_icache_sync(slot);
         return entry;
     }
 
-    uint64_t syscall(uint64_t nr, const uint64_t* args, std::unique_lock<std::mutex>& lock) {
-        ++counters.syscalls;
+    uint64_t syscall(uint64_t nr, const uint64_t* args) {
+        ReaderSlot& slot = current_slot();
+        slot.syscalls.fetch_add(1, std::memory_order_relaxed);
         if (auto result = bionic_system::dispatch(nr, args, true)) return uint64_t(*result);
         if (args) {
-            // Unlock rewriter mu around I/O and network syscalls so blocking calls
-            // never stall JIT compilation or other guest threads.
-            lock.unlock();
-            if (auto io_res = io_syscall(nr, args)) {
-                lock.lock();
-                return static_cast<uint64_t>(*io_res);
-            }
-            if (auto net_res = net_syscall(nr, args)) {
-                lock.lock();
-                return static_cast<uint64_t>(*net_res);
-            }
-            lock.lock();
+            if (auto io_res = io_syscall(nr, args)) return static_cast<uint64_t>(*io_res);
+            if (auto net_res = net_syscall(nr, args)) return static_cast<uint64_t>(*net_res);
         }
         switch (nr) {
-            case 93: { // __NR_exit
-                const uint64_t code = args ? args[0] : 0;
-                lock.unlock();
-                pthread_exit(reinterpret_cast<void*>(static_cast<uintptr_t>(code)));
-            }
+            case 93: // __NR_exit
+                pthread_exit(reinterpret_cast<void*>(static_cast<uintptr_t>(args ? args[0] : 0)));
             case 94: // __NR_exit_group
                 _exit(args ? static_cast<int>(args[0]) : 0);
             case 96: { // __NR_set_tid_address
                 uint64_t tid = 0;
                 return pthread_threadid_np(nullptr, &tid) == 0 ? tid : uint64_t(-5);
             }
-            case 98: { // __NR_futex
+            case 98: // __NR_futex
                 if (!args) return uint64_t(-EFAULT);
-                lock.unlock();
-                const int64_t value = futex(args);
-                lock.lock();
-                return static_cast<uint64_t>(value);
-            }
+                return static_cast<uint64_t>(futex(args));
             case 99: // __NR_set_robust_list
                 if (!args) return uint64_t(-EFAULT);
                 return args[1] == 24 ? 0 : uint64_t(-EINVAL);
@@ -347,11 +541,8 @@ struct Rewriter::Impl {
                 if (!args || !args[0]) return uint64_t(-EFAULT);
                 const auto* req = reinterpret_cast<const timespec*>(args[0]);
                 auto* rem = reinterpret_cast<timespec*>(args[1]);
-                lock.unlock();
                 const int rc = nanosleep(req, rem);
-                const int err = rc < 0 ? darwin_to_linux_errno(errno) : 0;
-                lock.lock();
-                return rc < 0 ? uint64_t(-err) : 0;
+                return rc < 0 ? uint64_t(-darwin_to_linux_errno(errno)) : 0;
             }
             case 113: case 114: { // __NR_clock_gettime / __NR_clock_getres
                 if (!args) return uint64_t(-EFAULT);
@@ -397,11 +588,8 @@ struct Rewriter::Impl {
                         rel.tv_nsec += 1000000000L;
                     }
                 }
-                lock.unlock();
                 const int rc = nanosleep(&rel, (flags & 1) ? nullptr : rem);
-                const int err = rc < 0 ? darwin_to_linux_errno(errno) : 0;
-                lock.lock();
-                return rc < 0 ? uint64_t(-err) : 0;
+                return rc < 0 ? uint64_t(-darwin_to_linux_errno(errno)) : 0;
             }
             case 130: case 131: { // __NR_tkill / __NR_tgkill
                 if (!args) return uint64_t(-EFAULT);
@@ -489,14 +677,9 @@ struct Rewriter::Impl {
                 return uint64_t(-EPERM);
             case 435:  // __NR_clone3
                 return uint64_t(-38);
-            case 215: case 222: case 226: case 233: { // munmap / mmap / mprotect / madvise
+            case 215: case 222: case 226: case 233: // munmap / mmap / mprotect / madvise
                 if (!args) return uint64_t(-EFAULT);
-                // protect_data(PROT_READ|PROT_EXEC) calls owner.add_code() which takes mu.
-                lock.unlock();
-                const int64_t rc = vm_syscall(owner, nr, args);
-                lock.lock();
-                return static_cast<uint64_t>(rc);
-            }
+                return static_cast<uint64_t>(vm_syscall(owner, nr, args));
             case 232: { // __NR_mincore
                 if (!args) return uint64_t(-EFAULT);
                 int rc = mincore(reinterpret_cast<const void*>(args[0]),
@@ -512,18 +695,20 @@ struct Rewriter::Impl {
                 return n;
             }
             default:
-                ++counters.unsupported_syscalls;
+                slot.unsupported_syscalls.fetch_add(1, std::memory_order_relaxed);
                 artlet::guest::compat::missing_syscall(nr);
                 return uint64_t(-38); // Linux -ENOSYS. Never issue a Darwin syscall by number.
         }
     }
 
     void* resolve(Registers& regs, const Edge* edge, std::string& error) {
-        // Copy all metadata before toggling JIT write protection.
+        // Capture unlink generation before reading the edge so optional direct-branch
+        // linking can reject stale edges after a concurrent remove_code().
+        const uint64_t unlink_before = unlink_gen.load(std::memory_order_acquire);
+        // Copy all metadata before any JIT write-protection toggle.
         Edge metadata;
         std::memcpy(&metadata, edge, sizeof(metadata));
         const auto [pc, kind, op] = metadata;
-        std::unique_lock lock(mu);
         uintptr_t target = pc + 4;
         auto& inv = *current;
         switch (kind) {
@@ -559,7 +744,7 @@ struct Rewriter::Impl {
                 if (kind == Exit::Call) regs.x[30] = pc + 4;
                 break;
             case Exit::Syscall:
-                regs.x[0] = syscall(regs.x[8], regs.x, lock);
+                regs.x[0] = syscall(regs.x[8], regs.x);
                 break;
             case Exit::ThreadPointer:
                 if ((op & 31) != 31) {
@@ -569,17 +754,14 @@ struct Rewriter::Impl {
                 }
                 break;
         }
-        const auto imp = imports.find(target);
-        if (imp != imports.end()) {
-            const Import& fn = imp->second;
-            lock.unlock();
+        if (const Import* fn = imports.find(target)) {
             Arm64Signals::current().poll();
-            if (!fn(regs, error)) return nullptr;
+            if (!(*fn)(regs, error)) return nullptr;
             target = regs.x[30];
-            lock.lock();
         }
         if (target == kReturn) return nullptr;
-        auto* entry = lookup(target, error);
+        ReaderSlot& slot = current_slot();
+        auto* entry = lookup(target, slot, error);
         if (!entry && !error.empty()) {
             char context[96];
             std::snprintf(context, sizeof(context), " (from %#llx, lr=%#llx, op=%#x)",
@@ -587,8 +769,21 @@ struct Rewriter::Impl {
                           static_cast<unsigned long long>(regs.x[30]), op);
             error += context;
         }
-        if (entry && kind == Exit::Direct && pc == target && arena.link(edge, entry + 1))
-            ++counters.linked;
+        if (entry && kind == Exit::Direct && pc == target) {
+            const auto* patch_slot = reinterpret_cast<const uint32_t*>(edge) - 5;
+            if (__atomic_load_n(patch_slot, __ATOMIC_RELAXED) == 0x14000001u) {
+                if (std::unique_lock link_lock(mu, std::try_to_lock); link_lock.owns_lock()) {
+                    if (unlink_gen.load(std::memory_order_relaxed) == unlink_before &&
+                        is_live_host_edge_locked(edge)) {
+                        auto bit = blocks.find(target);
+                        if (bit != blocks.end() && bit->second->entry == entry &&
+                            arena.link(edge, entry + 1)) {
+                            ++counters.linked;
+                        }
+                    }
+                }
+            }
+        }
         return entry;
     }
 };
@@ -656,7 +851,7 @@ void Rewriter::remove_code(uintptr_t start, uintptr_t end) {
             break;
         }
     }
-    bool removed_blocks = false;
+    std::vector<std::unique_ptr<Impl::Block>> removed;
     for (auto bit = impl_->blocks.begin(); bit != impl_->blocks.end();) {
         const uintptr_t pc = bit->first;
         const size_t len = bit->second->guest_bytes;
@@ -666,17 +861,23 @@ void Rewriter::remove_code(uintptr_t start, uintptr_t end) {
         }
         auto* link = &impl_->bucket(pc);
         auto& node = bit->second;
-        while (link->load() != node.get()) link = &link->load()->next;
-        link->store(node->next.load(), std::memory_order_release);
-        impl_->retired.push_back(std::move(node));
+        while (link->load(std::memory_order_relaxed) != node.get()) {
+            link = &link->load(std::memory_order_relaxed)->next;
+        }
+        link->store(node->next.load(std::memory_order_relaxed), std::memory_order_release);
+        impl_->live_host_blocks.erase(reinterpret_cast<uintptr_t>(node->entry));
+        removed.push_back(std::move(node));
         bit = impl_->blocks.erase(bit);
-        removed_blocks = true;
     }
-    if (removed_blocks) {
+    if (!removed.empty()) {
         impl_->arena.unlink();
+        impl_->unlink_gen.fetch_add(1, std::memory_order_release);
+        impl_->code_gen.fetch_add(1, std::memory_order_release);
+        const uint64_t cutoff = impl_->global_epoch.fetch_add(1, std::memory_order_seq_cst);
+        impl_->retired_batches.push_back(Impl::RetiredBatch{cutoff, std::move(removed)});
+        impl_->pending.store(true, std::memory_order_release);
     }
-    impl_->pending.store(!impl_->retired.empty());
-    impl_->collect();
+    impl_->collect_locked();
 }
 
 bool Rewriter::contains(uintptr_t pc) const {
@@ -685,15 +886,11 @@ bool Rewriter::contains(uintptr_t pc) const {
 }
 
 bool Rewriter::is_import(uintptr_t pc) const {
-    std::lock_guard lock(impl_->mu);
-    return impl_->imports.contains(pc);
+    return impl_->imports.find(pc) != nullptr;
 }
 
 uintptr_t Rewriter::add_import(Import fn) {
-    std::lock_guard lock(impl_->mu);
-    const auto token = kReturn - 4 * (impl_->imports.size() + 1);
-    impl_->imports.emplace(token, std::move(fn));
-    return token;
+    return impl_->imports.add(std::move(fn));
 }
 
 bool Rewriter::invoke(uintptr_t pc, const Arguments& args, Result* result, std::string& error) {
@@ -704,36 +901,30 @@ bool Rewriter::invoke(uintptr_t pc, const Arguments& args, Result* result, std::
         error = "invalid AArch64 argument frame";
         return false;
     }
-    Impl::Running running(*impl_);
-    uint32_t* entry;
-    {
-        std::unique_lock lock(impl_->mu);
-        // A TLS destructor or other callback can itself be an imported
-        // function pointer. Import tokens have no corresponding ELF code.
-        if (auto it = impl_->imports.find(pc); it != impl_->imports.end()) {
-            auto fn = it->second;
-            lock.unlock();
-            struct DirectFrame {
-                Registers regs{};
-                uint64_t spill[Registers::kExitFrameBytes / sizeof(uint64_t)]{};
-                uint64_t stack[255]{};
-            };
-            static_assert(offsetof(DirectFrame, stack) ==
-                          sizeof(Registers) + Registers::kExitFrameBytes);
-            DirectFrame frame;
-            std::memcpy(frame.regs.x, args.x, sizeof(args.x));
-            if (args.slots) std::memcpy(frame.stack, args.stack, args.slots * sizeof(uint64_t));
-            for (unsigned i = 0; i < 8; ++i)
-                std::memcpy(frame.regs.q[i], &args.d[i], sizeof(uint64_t));
-            if (!fn(frame.regs, error)) return false;
-            if (result) {
-                result->x0 = frame.regs.x[0];
-                std::memcpy(&result->d0,frame.regs.q[0],sizeof(uint64_t));
-            }
-            return true;
+    // A TLS destructor or other callback can itself be an imported
+    // function pointer. Import tokens have no corresponding ELF code.
+    if (const Import* fn = impl_->imports.find(pc)) {
+        struct DirectFrame {
+            Registers regs{};
+            uint64_t spill[Registers::kExitFrameBytes / sizeof(uint64_t)]{};
+            uint64_t stack[255]{};
+        };
+        static_assert(offsetof(DirectFrame, stack) ==
+                      sizeof(Registers) + Registers::kExitFrameBytes);
+        DirectFrame frame;
+        std::memcpy(frame.regs.x, args.x, sizeof(args.x));
+        if (args.slots) std::memcpy(frame.stack, args.stack, args.slots * sizeof(uint64_t));
+        for (unsigned i = 0; i < 8; ++i)
+            std::memcpy(frame.regs.q[i], &args.d[i], sizeof(uint64_t));
+        if (!(*fn)(frame.regs, error)) return false;
+        if (result) {
+            result->x0 = frame.regs.x[0];
+            std::memcpy(&result->d0, frame.regs.q[0], sizeof(uint64_t));
         }
-        entry = impl_->lookup(pc, error);
+        return true;
     }
+    Impl::Running running(*impl_);
+    uint32_t* entry = impl_->lookup(pc, running.slot, error);
     if (!entry) return false;
     Arm64Signals::current().attach(this, [](void* ctx, uintptr_t handler, unsigned sig, const void* info) {
         Arguments a;
@@ -760,12 +951,13 @@ void* Rewriter::make_entry(void* binding, NativeCall call, std::string& error) {
     constant(code, 15, reinterpret_cast<uintptr_t>(call));
     constant(code, 17, reinterpret_cast<uintptr_t>(&artlet_a64_native));
     code.push_back(0xd61f0220); // br x17
-    return impl_->arena.publish(code, error);
+    void* entry = impl_->arena.publish(code, error);
+    if (entry) impl_->code_gen.fetch_add(1, std::memory_order_release);
+    return entry;
 }
 
 int64_t Rewriter::linux_syscall(uint64_t nr, const uint64_t* args) {
-    std::unique_lock lock(impl_->mu);
-    return int64_t(impl_->syscall(nr, args, lock));
+    return int64_t(impl_->syscall(nr, args));
 }
 
 void* Rewriter::callback(uintptr_t pc, std::string& error, bool persistent) {
@@ -801,6 +993,15 @@ Statistics Rewriter::stats() const {
     auto ret = impl_->counters;
     ret.blocks = impl_->blocks.size();
     ret.used_bytes = impl_->arena.used;
+    ret.hits = impl_->folded_hits;
+    ret.syscalls = impl_->folded_syscalls;
+    ret.unsupported_syscalls = impl_->folded_unsupported_syscalls;
+    std::lock_guard slock(impl_->slot_mu);
+    for (const auto& s : impl_->reader_slots) {
+        ret.hits += s->hits.load(std::memory_order_relaxed);
+        ret.syscalls += s->syscalls.load(std::memory_order_relaxed);
+        ret.unsupported_syscalls += s->unsupported_syscalls.load(std::memory_order_relaxed);
+    }
     return ret;
 }
 } // namespace artlet::guest::a64

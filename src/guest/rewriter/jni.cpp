@@ -5,6 +5,7 @@
 #include "platform/startup_trace.hpp"
 
 #include <jni.h>
+#include <array>
 #include <atomic>
 #include <unordered_map>
 #include "guest/abi/jni_arguments.hpp"
@@ -24,8 +25,20 @@ JNINativeInterface_ functions{};
 JNIInvokeInterface_ vm_functions{};
 JavaVM guest_vm{&vm_functions};
 std::atomic<JavaVM*> host_vm{};
-std::mutex method_mu;
-std::unordered_map<uintptr_t, translate::JniShorty> methods;
+constexpr size_t kMethodShards = 64;
+struct alignas(64) MethodShard {
+    std::mutex mu;
+    std::unordered_map<uintptr_t, translate::JniShorty> methods;
+};
+std::array<MethodShard, kMethodShards> method_shards;
+
+MethodShard& method_shard(uintptr_t mid_key) {
+    uint64_t h = mid_key >> 3;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return method_shards[h & (kMethodShards - 1)];
+}
 thread_local JNIEnv guest_env{&functions};
 thread_local JNIEnv* host_env = nullptr;
 
@@ -110,10 +123,11 @@ std::string extract_shorty_from_executable(JNIEnv* env, jobject executable) {
 
 bool resolve_or_reflect_shorty(JNIEnv* env, jclass cls_hint, jobject obj_hint,
                                uintptr_t mid_key, bool prefer_static, translate::JniShorty* out) {
+    MethodShard& shard = method_shard(mid_key);
     {
-        std::lock_guard lock(method_mu);
-        auto it = methods.find(mid_key);
-        if (it != methods.end()) {
+        std::lock_guard lock(shard.mu);
+        auto it = shard.methods.find(mid_key);
+        if (it != shard.methods.end()) {
             *out = it->second;
             return true;
         }
@@ -146,8 +160,8 @@ bool resolve_or_reflect_shorty(JNIEnv* env, jclass cls_hint, jobject obj_hint,
                 if (!shorty_str.empty()) {
                     auto parsed = translate::parse_jni_descriptor_or_shorty(shorty_str.c_str());
                     if (parsed.valid()) {
-                        std::lock_guard lock(method_mu);
-                        methods[mid_key] = parsed;
+                        std::lock_guard lock(shard.mu);
+                        shard.methods.try_emplace(mid_key, parsed);
                         *out = std::move(parsed);
                         ok = true;
                         break;
@@ -378,15 +392,18 @@ Jni::Jni(Rewriter& rewriter) : engine_(rewriter) {
             r.x[0] = uintptr_t(host_env);
             artlet_a64_host(&r, fn, 0, 0);
             if (lookup && r.x[0] && sig) {
-                std::lock_guard lock(method_mu);
-                methods[r.x[0]] = translate::parse_jni_descriptor_or_shorty(sig);
+                auto parsed = translate::parse_jni_descriptor_or_shorty(sig);
+                MethodShard& shard = method_shard(r.x[0]);
+                std::lock_guard lock(shard.mu);
+                shard.methods[r.x[0]] = std::move(parsed);
             } else if (is_from_reflected && r.x[0] && reflected_exec) {
                 std::string shorty_str = extract_shorty_from_executable(host_env, reflected_exec);
                 if (!shorty_str.empty()) {
                     auto parsed = translate::parse_jni_descriptor_or_shorty(shorty_str.c_str());
                     if (parsed.valid()) {
-                        std::lock_guard lock(method_mu);
-                        methods[r.x[0]] = std::move(parsed);
+                        MethodShard& shard = method_shard(r.x[0]);
+                        std::lock_guard lock(shard.mu);
+                        shard.methods[r.x[0]] = std::move(parsed);
                     }
                 }
             }
