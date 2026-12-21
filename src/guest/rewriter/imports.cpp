@@ -71,13 +71,15 @@ auto owned(uintptr_t start, size_t length) {
     return it->first+it->second >= start+length ? it : mappings.end();
 }
 
-bool map_data(Registers& r, std::string&) {
+bool map_data(Rewriter& engine, Registers& r, std::string&) {
     constexpr unsigned kShared = 1, kPrivate = 2, kFixed = 16, kAnon = 0x20;
     constexpr unsigned kNoReserve = 0x4000, kPopulate = 0x8000;
     const size_t size = rounded(r.x[1]);
+    const unsigned prot = unsigned(r.x[2]);
     const unsigned flags = unsigned(r.x[3]) & ~(kPopulate | kNoReserve | kFixed);
     const bool fixed = r.x[3] & kFixed;
     const bool anonymous = flags == (kPrivate | kAnon);
+    const bool exec = (prot & PROT_EXEC) != 0;
     const int fd = anonymous ? -1 : int(r.x[4]);
     auto fail = [&](int code) {
         std::fprintf(stderr, "[io] mmap %llx %llx prot=%llx flags=%llx fd=%d error=%d\n",
@@ -86,15 +88,18 @@ bool map_data(Registers& r, std::string&) {
         r.x[0] = UINT64_MAX;
         return true;
     };
-    if (!size || (unsigned(r.x[2]) & ~3u) || (anonymous && r.x[5]) ||
+    if (!size || (prot & ~7u) || (anonymous && r.x[5]) ||
         (!anonymous && flags != kShared && flags != kPrivate)) return fail(EINVAL);
     if (!anonymous && !regular_file(fd)) return fail(EBADF);
     if (!anonymous) {
-        if (int error = shared::check(fd, int(r.x[2]), int64_t(r.x[5]), int64_t(r.x[1])))
+        if (int error = shared::check(fd, int(prot), int64_t(r.x[5]), int64_t(r.x[1])))
             return fail(error);
     }
     int mode = anonymous ? MAP_ANON | MAP_PRIVATE :
                flags == kShared ? MAP_SHARED : MAP_PRIVATE;
+    // Never put PROT_EXEC on a guest mapping. Keep executable guest pages readable
+    // (and writable when requested) on the host, and translate them via the rewriter.
+    const int host_prot = int(prot & ~unsigned(PROT_EXEC)) | (exec ? PROT_READ : 0);
     std::lock_guard lock(mappings_mu);
     std::lock_guard vm_lock(procfs::mapping_mutex());
     if (fixed) {
@@ -102,22 +107,40 @@ bool map_data(Registers& r, std::string&) {
         if (owned(r.x[0],size) == mappings.end() || intersects_code(r.x[0],size)) return fail(EINVAL);
         mode |= MAP_FIXED;
     }
-    auto* p = mmap(reinterpret_cast<void*>(r.x[0]), size, int(r.x[2]), mode, fd, off_t(r.x[5]));
+    auto* p = mmap(reinterpret_cast<void*>(r.x[0]), size, host_prot, mode, fd, off_t(r.x[5]));
     if (p == MAP_FAILED) return fail(errno);
+    if (exec) {
+        std::string why;
+        if (!engine.add_code({static_cast<const std::byte*>(p), size}, why)) {
+            if (!fixed) munmap(p, size);
+            return fail(EACCES);
+        }
+        pinned.emplace(reinterpret_cast<uintptr_t>(p), size);
+    }
     r.x[0] = reinterpret_cast<uintptr_t>(p);
     if (!fixed) mappings.emplace(r.x[0], size);
-    procfs::mapped(p, size, int(r.x[2]), mode, fd, off_t(r.x[5]));
+    procfs::mapped(p, size, int(prot), mode, fd, off_t(r.x[5]));
     return true;
 }
 
-bool unmap_data(Registers& r, std::string&) {
+bool unmap_data(Rewriter& engine, Registers& r, std::string&) {
     std::lock_guard lock(mappings_mu);
     std::lock_guard vm_lock(procfs::mapping_mutex());
     const size_t size = rounded(r.x[1]);
     auto it = owned(r.x[0], size);
-    if (it == mappings.end() || intersects_code(r.x[0],size) ||
-        !procfs::mutable_range(reinterpret_cast<void*>(r.x[0]), size) ||
-        munmap(reinterpret_cast<void*>(r.x[0]), size) != 0) {
+    auto pit = pinned.find(r.x[0]);
+    const bool exact_pinned = (pit != pinned.end() && pit->second == size);
+    if (it == mappings.end() || (intersects_code(r.x[0], size) && !exact_pinned) ||
+        !procfs::mutable_range(reinterpret_cast<void*>(r.x[0]), size)) {
+        guest_errno = EINVAL;
+        r.x[0] = UINT64_MAX;
+        return true;
+    }
+    if (exact_pinned) {
+        engine.remove_code(r.x[0], r.x[0] + size);
+        pinned.erase(pit);
+    }
+    if (munmap(reinterpret_cast<void*>(r.x[0]), size) != 0) {
         guest_errno = EINVAL;
         r.x[0] = UINT64_MAX;
     } else {
@@ -141,20 +164,47 @@ bool protect_data(Rewriter& engine, Registers& r, bool advice) {
     auto fail = [&](int code) { guest_errno = code; r.x[0] = -1; return true; };
     if (owned(r.x[0], size) == mappings.end()) return fail(EINVAL);
     if (!procfs::mutable_range(addr, size)) return fail(EACCES);
-    const bool code = !advice && op == (PROT_READ | PROT_EXEC);
+    const bool exec = !advice && (op & ~7) == 0 && (op & PROT_EXEC) != 0;
+    const int host_prot = (op & ~PROT_EXEC) | (exec ? PROT_READ : 0);
     if (intersects_code(r.x[0], size)) {
-        if (!code || !pinned.contains(r.x[0]) || pinned.at(r.x[0]) != size) return fail(EACCES);
+        auto pit = pinned.upper_bound(r.x[0]);
+        const bool covered = (pit != pinned.begin()) && [&] {
+            --pit;
+            return pit->first <= r.x[0] && pit->first + pit->second >= r.x[0] + size;
+        }();
+        const bool exact_pinned = covered && pit->first == r.x[0] && pit->second == size;
+        if (!covered) return fail(EACCES);
+        if (!exec) {
+            if (advice || !exact_pinned || (op & ~3)) return fail(EACCES);
+            engine.remove_code(r.x[0], r.x[0] + size);
+            pinned.erase(pit);
+            if (mprotect(addr, size, op)) return fail(errno);
+            procfs::protected_range(addr, size, op);
+            r.x[0] = 0;
+            return true;
+        }
+        if (mprotect(addr, size, host_prot)) return fail(errno);
+        if (exact_pinned) {
+            // Flush any stale translations if the guest modified a previously RWX page.
+            engine.remove_code(r.x[0], r.x[0] + size);
+            std::string why;
+            if (!engine.add_code({static_cast<const std::byte*>(addr), size}, why)) {
+                pinned.erase(pit);
+                return fail(EACCES);
+            }
+        }
+        procfs::protected_range(addr, size, op);
         r.x[0] = 0;
         return true;
     }
-    if (code) {
+    if (exec) {
         // Never put PROT_EXEC on a guest mapping. Register the original
         // addresses with the same decoder and return cache used for DSOs.
-        if (mprotect(addr,size,PROT_READ)) return fail(errno);
+        if (mprotect(addr, size, host_prot)) return fail(errno);
         std::string why;
-        if (!engine.add_code({static_cast<const std::byte*>(addr),size},why))
+        if (!engine.add_code({static_cast<const std::byte*>(addr), size}, why))
             return fail(EACCES);
-        pinned.emplace(r.x[0],size);
+        pinned.emplace(r.x[0], size);
         procfs::protected_range(addr, size, op);
         r.x[0] = 0;
         return true;
@@ -189,11 +239,11 @@ int64_t vm_syscall(Rewriter& engine, uint64_t number, const uint64_t* args) {
     switch (number) {
         case 222: // mmap
             std::copy_n(args, 6, r.x);
-            map_data(r, err);
+            map_data(engine, r, err);
             break;
         case 215: // munmap
             std::copy_n(args, 2, r.x);
-            unmap_data(r, err);
+            unmap_data(engine, r, err);
             break;
         case 226: // mprotect
             std::copy_n(args, 3, r.x);
@@ -440,9 +490,9 @@ void add_bionic_imports(Rewriter& engine, Imports& imports) {
         error = "guest stack protector check failed"; return false;
     });
     bind("getpagesize", [](Registers& r, std::string&) { r.x[0] = getpagesize(); return true; });
-    bind("mmap", map_data);
+    bind("mmap", [&engine](Registers& r, std::string& err) { return map_data(engine, r, err); });
     imports["mmap64"] = imports.at("mmap");
-    bind("munmap", unmap_data);
+    bind("munmap", [&engine](Registers& r, std::string& err) { return unmap_data(engine, r, err); });
     bind("mremap", [](Registers& r, std::string&) {
         guest_errno = ENOMEM;
         r.x[0] = UINT64_MAX;

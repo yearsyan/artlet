@@ -1,5 +1,5 @@
 // Darwin arm64 ABI. No generated instruction uses the platform register x18.
-// The guest uses an ordinary 16-byte-aligned stack. Never rely on a red zone.
+// The guest uses a 16-byte-aligned stack; exits preserve a 128-byte red zone below SP.
 .text
 .p2align 4
 .globl _artlet_a64_enter
@@ -166,7 +166,7 @@ _artlet_a64_exit:
     cbz x17, Lnormal
     // longjmp restores SP. Both IP registers are caller-clobbered.
     mov sp, x17
-    stp xzr, xzr, [sp, #-16]!
+    stp xzr, xzr, [sp, #-144]!
     br x16
 Lnormal:
     ldr x17, [sp, #128]

@@ -601,11 +601,14 @@ bool Rewriter::invoke(uintptr_t pc, const Arguments& args, Result* result, std::
         if (auto it = impl_->imports.find(pc); it != impl_->imports.end()) {
             auto fn = it->second;
             lock.unlock();
-            struct {
+            struct DirectFrame {
                 Registers regs{};
-                uint64_t spill[2]{};
+                uint64_t spill[Registers::kExitFrameBytes / sizeof(uint64_t)]{};
                 uint64_t stack[255]{};
-            } frame;
+            };
+            static_assert(offsetof(DirectFrame, stack) ==
+                          sizeof(Registers) + Registers::kExitFrameBytes);
+            DirectFrame frame;
             std::memcpy(frame.regs.x, args.x, sizeof(args.x));
             if (args.slots) std::memcpy(frame.stack, args.stack, args.slots * sizeof(uint64_t));
             for (unsigned i = 0; i < 8; ++i)

@@ -29,8 +29,9 @@ struct alignas(16) Registers {
     uint64_t nzcv, fpcr, fpsr, host_sp;
     alignas(16) std::byte q[32][16];
 
-    // gateway.S pushes x16/x17 immediately above this frame on every exit.
-    uintptr_t guest_sp() const { return reinterpret_cast<uintptr_t>(this + 1) + 16; }
+    // Exits push x16/x17 below a 128-byte red zone above this frame on every exit.
+    static constexpr size_t kExitFrameBytes = 144;
+    uintptr_t guest_sp() const { return reinterpret_cast<uintptr_t>(this + 1) + kExitFrameBytes; }
 };
 
 struct Statistics {
