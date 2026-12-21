@@ -4,6 +4,7 @@
 #if CS_API_MAJOR != 5
 #error "Artlet requires Capstone 5 with AArch64 support"
 #endif
+#include <algorithm>
 #include <cstring>
 #include <sstream>
 
@@ -149,6 +150,87 @@ bool virtualize_x18(csh handle, const cs_insn& original, uintptr_t pc, uint32_t 
     return false;
 }
 
+bool is_non_sp_write_to_sp(uint32_t op) {
+    // ADD/SUB [W]SP, Xn/Wn, #imm (S=0, Rd=SP, Rn!=SP).
+    return (op & 0x3f80001fu) == 0x1100001fu && ((op >> 5) & 31u) != 31u;
+}
+
+bool is_mov_sp_from_gpr(uint32_t op) {
+    // ADD [W]SP, Xn/Wn, #0 (S=0, Rd=SP, Rn!=SP, Rn!=x18), i.e. `mov sp, xN`.
+    if ((op & 0x7ffffc1fu) != 0x1100001fu) return false;
+    const unsigned rn = (op >> 5) & 31u;
+    return rn != 31u && rn != 18u;
+}
+
+bool is_sp_independent_reg_op(uint32_t op) {
+    if (op == 0xd503201fu) return true; // NOP
+    if ((op & 0x1f800000u) == 0x12800000u) { // MOVN/MOVZ/MOVK
+        return ((op >> 29) & 3u) != 1u && ((op >> 31) || !(op & (1u << 22)));
+    }
+    if ((op & 0x1f000000u) == 0x0a000000u) { // Logical (shifted register), incl. MOV
+        return (op >> 31) || !(op & (1u << 15));
+    }
+    if ((op & 0x1f800000u) == 0x12000000u) { // Logical (immediate): Rd=31 is SP when S=0
+        const unsigned rd = op & 31u;
+        const unsigned n = (op >> 22) & 1u;
+        const unsigned imms = (op >> 10) & 0x3fu;
+        if (rd == 31u || (!(op >> 31) && n)) return false;
+        const unsigned comb = (n << 6) | (~imms & 0x3fu);
+        if (comb < 2u) return false;
+        const unsigned len = 31u - static_cast<unsigned>(__builtin_clz(comb));
+        const unsigned mask = (1u << len) - 1u;
+        return (imms & mask) != mask;
+    }
+    if ((op & 0x1f800000u) == 0x11000000u) { // ADD/SUB[S] (immediate)
+        const unsigned rd = op & 31u;
+        const unsigned rn = (op >> 5) & 31u;
+        return rn != 31u && (rd != 31u || (op & (1u << 29)));
+    }
+    if ((op & 0x1f200000u) == 0x0b000000u) { // ADD/SUB[S] (shifted register)
+        return ((op >> 22) & 3u) != 3u && ((op >> 31) || !(op & (1u << 15)));
+    }
+    if ((op & 0x1f000000u) == 0x10000000u) { // ADR / ADRP
+        return true;
+    }
+    return false;
+}
+
+// Some anti-hook inline syscall stubs pivot SP via `mov sp, xN` right before
+// `svc #0` and unconditionally overwrite SP right after. On real AArch64
+// hardware `svc #0` uses SP_EL1 and never reads SP_EL0, whereas the rewriter
+// spills x16/x17 onto guest SP on Exit::Syscall. Guard such a dead-before-SVC
+// `mov sp, xN` with `cbz xN, .+8` so a null pivot keeps the caller's valid
+// stack while every non-null pivot (including legitimate stack allocations or
+// restorations) still executes verbatim.
+bool is_dead_sp_pivot_before_svc(const uint8_t* bytes, size_t available, uint32_t op,
+                                 size_t& lookahead_bytes) {
+    if (!is_mov_sp_from_gpr(op)) return false;
+    constexpr size_t kMaxPreSvc = 16;
+    constexpr size_t kMaxPostSvc = 4;
+    const size_t max_words = available / 4;
+    auto read_word = [&](size_t index) -> uint32_t {
+        uint32_t w = 0;
+        std::memcpy(&w, bytes + index * 4, sizeof(w));
+        return w;
+    };
+    for (size_t idx = 1; idx < max_words && idx <= kMaxPreSvc + 1; ++idx) {
+        const uint32_t w = read_word(idx);
+        if (w == 0xd4000001u) { // SVC #0
+            for (size_t post = 1; post <= kMaxPostSvc + 1 && idx + post < max_words; ++post) {
+                const uint32_t after = read_word(idx + post);
+                if (is_non_sp_write_to_sp(after)) {
+                    lookahead_bytes = (idx + post + 1) * 4;
+                    return true;
+                }
+                if (!is_sp_independent_reg_op(after)) return false;
+            }
+            return false;
+        }
+        if (!is_sp_independent_reg_op(w)) return false;
+    }
+    return false;
+}
+
 bool special(const cs_insn& decoded) {
     for (unsigned i = 0; i < decoded.detail->groups_count; ++i) {
         auto group = decoded.detail->groups[i];
@@ -185,8 +267,9 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
         return false;
     }
     const uintptr_t start_pc = pc;
+    uintptr_t max_guest_end = start_pc;
     auto finish = [&](uintptr_t end_pc) {
-        if (guest_bytes) *guest_bytes = static_cast<size_t>(end_pc - start_pc);
+        if (guest_bytes) *guest_bytes = static_cast<size_t>(std::max(end_pc, max_guest_end) - start_pc);
         return true;
     };
     // The dispatcher enters at this prefix. Linked branches and the host entry
@@ -253,6 +336,15 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
                 return finish(pc + 4);
             }
             constant(out, op & 31, address);
+            continue;
+        }
+
+        size_t lookahead_bytes = 0;
+        if (is_dead_sp_pivot_before_svc(bytes, available, op, lookahead_bytes)) {
+            const unsigned rn = (op >> 5) & 31u;
+            out.push_back((op & 0x80000000u) | 0x34000040u | rn); // cbz Xn/Wn, .+8
+            out.push_back(op);
+            max_guest_end = std::max(max_guest_end, pc + lookahead_bytes);
             continue;
         }
 
