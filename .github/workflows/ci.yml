@@ -1,0 +1,216 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    name: Preflight & ABI Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Python, shell scripts, and NDK ABI parity
+        run: |
+          python3 -m py_compile scripts/*.py runtime/build/*.py runtime/build/darwin/*.py
+          for script in scripts/*.sh runtime/build/*.sh runtime/build/darwin/*.sh; do
+            bash -n "$script"
+          done
+          python3 -B runtime/tests/test_darwin_pack.py
+          python3 scripts/audit_ndk_abi.py
+
+  linux:
+    name: Linux x86_64 (SDL3 + Dynarmic)
+    needs: preflight
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:22.04
+      volumes:
+        - /usr/local/lib/android/sdk:/opt/android-sdk:ro
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      ANDROID_SDK_ROOT: /opt/android-sdk
+      ANDROID_HOME: /opt/android-sdk
+      DEPS_PREFIX: /opt/artlet-deps
+      SDL3_VERSION: "3.2.20"
+      DYNARMIC_COMMIT: "a46601580d5512d324104f985b5f0209dc980ddc"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain & Linux dev dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            gnupg \
+            cmake \
+            ninja-build \
+            pkg-config \
+            g++-12 \
+            openjdk-17-jdk-headless \
+            libboost-dev \
+            zlib1g-dev \
+            libasound2-dev \
+            libpulse-dev \
+            libpipewire-0.3-dev \
+            libx11-dev \
+            libxext-dev \
+            libxrandr-dev \
+            libxcursor-dev \
+            libxfixes-dev \
+            libxi-dev \
+            libxss-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            wayland-protocols \
+            libdecor-0-dev \
+            libdrm-dev \
+            libgbm-dev \
+            libgl1-mesa-dev \
+            libgles2-mesa-dev \
+            libegl1-mesa-dev \
+            libdbus-1-dev \
+            libibus-1.0-dev \
+            libudev-dev
+          mkdir -p /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | gpg --dearmor -o /etc/apt/keyrings/llvm.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" \
+            > /etc/apt/sources.list.d/llvm-18.list
+          apt-get update
+          apt-get install -y --no-install-recommends clang-18 llvm-18
+          echo "JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> "${GITHUB_ENV}"
+          test -d "${ANDROID_SDK_ROOT}/platforms"
+          test -d "${ANDROID_SDK_ROOT}/build-tools"
+          clang-18 --version
+
+      - name: Cache prebuilt SDL3 and Dynarmic
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.DEPS_PREFIX }}
+          key: linux-u2204-clang18-sdl-${{ env.SDL3_VERSION }}-dynarmic-${{ env.DYNARMIC_COMMIT }}-${{ hashFiles('src/guest/translate/patches/**') }}
+
+      - name: Build static SDL3 and patched Dynarmic
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${DEPS_PREFIX}"
+
+          git clone --depth 1 --branch "release-${SDL3_VERSION}" \
+            https://github.com/libsdl-org/SDL.git /tmp/src-sdl3
+          cmake -S /tmp/src-sdl3 -B /tmp/build-sdl3 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_PREFIX="${DEPS_PREFIX}" \
+            -DSDL_SHARED=OFF \
+            -DSDL_STATIC=ON \
+            -DSDL_DEPS_SHARED=ON \
+            -DSDL_TEST_LIBRARY=OFF \
+            -DSDL_TESTS=OFF \
+            -DSDL_EXAMPLES=OFF \
+            -DSDL_LIBURING=OFF
+          cmake --build /tmp/build-sdl3 --parallel
+          cmake --install /tmp/build-sdl3
+          install -Dm644 /tmp/src-sdl3/LICENSE.txt \
+            "${DEPS_PREFIX}/share/licenses/SDL3-LICENSE.txt"
+          rm -rf /tmp/src-sdl3 /tmp/build-sdl3
+
+          git clone https://github.com/azahar-emu/dynarmic.git /tmp/src-dynarmic
+          git -C /tmp/src-dynarmic checkout "${DYNARMIC_COMMIT}"
+          git -C /tmp/src-dynarmic submodule update --init \
+            externals/fmt \
+            externals/mcl \
+            externals/robin-map \
+            externals/xbyak \
+            externals/zycore \
+            externals/zydis
+          git -C /tmp/src-dynarmic apply \
+            "${GITHUB_WORKSPACE}/src/guest/translate/patches/0001-artlet-direct-host-memory.patch"
+          cmake -S /tmp/src-dynarmic -B /tmp/build-dynarmic -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_PREFIX="${DEPS_PREFIX}" \
+            -DDYNARMIC_FRONTENDS=A64 \
+            -DDYNARMIC_TESTS=OFF \
+            -DDYNARMIC_USE_LLVM=OFF \
+            -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON \
+            -DDYNARMIC_WARNINGS_AS_ERRORS=OFF \
+            -DDYNARMIC_ENABLE_NO_EXECUTE_SUPPORT=OFF
+          cmake --build /tmp/build-dynarmic --parallel
+          cmake --install /tmp/build-dynarmic
+          cmake --install /tmp/build-dynarmic/externals/zydis/zycore \
+            --prefix "${DEPS_PREFIX}"
+          rm -rf /tmp/src-dynarmic /tmp/build-dynarmic
+
+      - name: Configure, build & test Artlet
+        run: |
+          cmake -S . -B build/ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_PREFIX_PATH="${DEPS_PREFIX}" \
+            -DARTLET_ENABLE_SDL=ON \
+            -DARTLET_HW_VIDEO=ON \
+            -DARTLET_AUDIO_DECODING=ON \
+            -DARTLET_ENABLE_ARM64_TRANSLATION=ON \
+            -DARTLET_BUILD_FRAMEWORK=ON \
+            -DARTLET_BUILD_TESTS=ON \
+            -DARTLET_BUILD_GRAPHICS_PROBE=OFF \
+            -DARTLET_SYNC_COMPILE_COMMANDS=OFF
+          cmake --build build/ci --parallel
+          ctest --test-dir build/ci --output-on-failure
+
+  macos:
+    name: macOS ARM64 (SDL3 + Rewriter)
+    needs: preflight
+    runs-on: macos-15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Homebrew dependencies & verify SDK
+        run: |
+          brew install cmake ninja sdl3 capstone
+          JDK_HOME="${JAVA_HOME_21_ARM64:-${JAVA_HOME_17_ARM64:-${JAVA_HOME:-}}}"
+          if [[ -z "${JDK_HOME}" || ! -f "${JDK_HOME}/include/jni.h" ]]; then
+            echo "No valid JDK found on macOS runner" >&2
+            exit 1
+          fi
+          echo "JAVA_HOME=${JDK_HOME}" >> "${GITHUB_ENV}"
+          echo "${JDK_HOME}/bin" >> "${GITHUB_PATH}"
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          test -d "${SDK}/platforms"
+          test -d "${SDK}/build-tools"
+
+      - name: Configure, build & test Artlet
+        run: |
+          cmake -S . -B build/ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix sdl3);$(brew --prefix capstone)" \
+            -DARTLET_ENABLE_SDL=ON \
+            -DARTLET_HW_VIDEO=ON \
+            -DARTLET_AUDIO_DECODING=ON \
+            -DARTLET_BUILD_FRAMEWORK=ON \
+            -DARTLET_BUILD_TESTS=ON \
+            -DARTLET_BUILD_GRAPHICS_PROBE=OFF \
+            -DARTLET_SYNC_COMPILE_COMMANDS=OFF
+          cmake --build build/ci --parallel
+          ctest --test-dir build/ci --output-on-failure
