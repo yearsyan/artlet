@@ -43,7 +43,7 @@ file(GLOB webp_src ${WEBP}/src/dec/*.c ${WEBP}/src/dsp/*.c ${WEBP}/src/enc/*.c
   ${WEBP}/src/utils/*.c ${WEBP}/src/demux/*.c ${WEBP}/src/mux/*.c ${WEBP}/sharpyuv/*.c)
 add_library(webp17 STATIC ${webp_src})
 target_include_directories(webp17 PUBLIC ${WEBP} ${WEBP}/src)
-target_compile_definitions(webp17 PRIVATE WEBP_USE_THREAD)
+target_compile_definitions(webp17 PRIVATE WEBP_USE_THREAD WEBP_SWAP_16BIT_CSP=1)
 
 add_library(wuffs17 STATIC wuffs.c)
 target_include_directories(wuffs17 PUBLIC ${E}/wuffs-mirror-release-c/release/c)
