@@ -27,11 +27,19 @@ namespace artlet::adb {
 namespace {
 
 constexpr uint32_t kCodecIdH264 = 0x68323634u;  // "h264"
-constexpr uint64_t kPacketFlagConfig = 1ULL << 63;
-constexpr uint64_t kPacketFlagKeyFrame = 1ULL << 62;
-constexpr uint64_t kPtsMask = (1ULL << 62) - 1ULL;
 
-// scrcpy 3.1 ControlMessage types (verified against ControlMessage.java).
+// scrcpy 3.x frame flags: bit 63 = config, bit 62 = keyframe.
+constexpr uint64_t kV3PacketFlagConfig = 1ULL << 63;
+constexpr uint64_t kV3PacketFlagKeyFrame = 1ULL << 62;
+constexpr uint64_t kV3PtsMask = (1ULL << 62) - 1ULL;
+
+// scrcpy 4.x frame flags: bit 63 = session header, bit 62 = config, bit 61 = keyframe.
+constexpr uint32_t kV4SessionFlagHi = 0x80000000u;
+constexpr uint64_t kV4PacketFlagConfig = 1ULL << 62;
+constexpr uint64_t kV4PacketFlagKeyFrame = 1ULL << 61;
+constexpr uint64_t kV4PtsMask = (1ULL << 61) - 1ULL;
+
+// scrcpy 3.x / 4.x ControlMessage types (verified against ControlMessage.java / control_msg.h).
 constexpr uint8_t kCtrlInjectKeycode = 0;
 constexpr uint8_t kCtrlInjectText = 1;
 constexpr uint8_t kCtrlInjectTouch = 2;
@@ -50,19 +58,25 @@ constexpr uint8_t kCtrlUhidDestroy = 14;
 constexpr uint8_t kCtrlOpenHardKbd = 15;
 constexpr uint8_t kCtrlStartApp = 16;
 constexpr uint8_t kCtrlResetVideo = 17;
+constexpr uint8_t kCtrlCameraSetTorch = 18;
+constexpr uint8_t kCtrlCameraZoomIn = 19;
+constexpr uint8_t kCtrlCameraZoomOut = 20;
+constexpr uint8_t kCtrlResizeDisplay = 21;
+constexpr uint8_t kCtrlScanFile = 22;
 
 constexpr uint8_t kDevMsgClipboard = 0;
 constexpr uint8_t kDevMsgAckClipboard = 1;
 
 struct ScrcpyOptions {
     std::string client_version = "3.1";
+    bool protocol_v4 = false;
     int32_t scid = -1;
     bool tunnel_forward = false;
     bool video = true;
     bool audio = true;
     bool control = true;
     bool send_device_meta = true;
-    bool send_codec_meta = true;
+    bool send_stream_meta = true;
     bool send_frame_meta = true;
     bool send_dummy_byte = true;
     bool raw_stream = false;
@@ -71,6 +85,14 @@ struct ScrcpyOptions {
     double max_fps = 0.0;
     int bit_rate = 8'000'000;
 };
+
+uint32_t parse_major_version(const std::string& ver) {
+    if (ver.empty()) return 3u;
+    char* end = nullptr;
+    unsigned long major = std::strtoul(ver.c_str(), &end, 10);
+    if (end == ver.c_str()) return 3u;
+    return static_cast<uint32_t>(major);
+}
 
 bool parse_bool(const std::string& v, bool fallback) {
     if (v == "true" || v == "1") return true;
@@ -90,6 +112,7 @@ ScrcpyOptions parse_scrcpy_options(const std::vector<std::string>& argv) {
     if (idx < argv.size() && argv[idx].find('=') == std::string::npos) {
         opt.client_version = argv[idx++];
     }
+    opt.protocol_v4 = (parse_major_version(opt.client_version) >= 4u);
     for (; idx < argv.size(); ++idx) {
         const size_t eq = argv[idx].find('=');
         if (eq == std::string::npos) continue;
@@ -107,8 +130,8 @@ ScrcpyOptions parse_scrcpy_options(const std::vector<std::string>& argv) {
             opt.control = parse_bool(v, true);
         } else if (k == "send_device_meta") {
             opt.send_device_meta = parse_bool(v, true);
-        } else if (k == "send_codec_meta") {
-            opt.send_codec_meta = parse_bool(v, true);
+        } else if (k == "send_codec_meta" || k == "send_stream_meta") {
+            opt.send_stream_meta = parse_bool(v, true);
         } else if (k == "send_frame_meta") {
             opt.send_frame_meta = parse_bool(v, true);
         } else if (k == "send_dummy_byte") {
@@ -127,7 +150,7 @@ ScrcpyOptions parse_scrcpy_options(const std::vector<std::string>& argv) {
     }
     if (opt.raw_stream) {
         opt.send_device_meta = false;
-        opt.send_codec_meta = false;
+        opt.send_stream_meta = false;
         opt.send_frame_meta = false;
         opt.send_dummy_byte = false;
     }
@@ -201,6 +224,7 @@ struct ControlSharedState {
     std::atomic<uint32_t> fb_w{720};
     std::atomic<uint32_t> fb_h{1280};
     std::atomic<bool> reset_video{false};
+    std::atomic<bool> client_resized{false};
     std::atomic<bool> stop{false};
     std::mutex clip_mu;
     std::string last_clipboard;
@@ -267,6 +291,7 @@ public:
             KeyEvent,
             Text,
             ClipboardSync,
+            ResizeDisplay,
         };
         Kind kind = Kind::TouchMove;
         int32_t x = 0;
@@ -316,6 +341,12 @@ public:
             }
             if (cmd.kind == Cmd::Kind::ClipboardSync && back.kind == Cmd::Kind::ClipboardSync) {
                 back.text = std::move(cmd.text);
+                return;
+            }
+            if (cmd.kind == Cmd::Kind::ResizeDisplay && back.kind == Cmd::Kind::ResizeDisplay) {
+                back.x = cmd.x;
+                back.y = cmd.y;
+                back.received_ns = cmd.received_ns;
                 return;
             }
         }
@@ -411,6 +442,14 @@ private:
                     break;
                 case Cmd::Kind::ClipboardSync:
                     backend_.sync_host_clipboard(cmd.text);
+                    break;
+                case Cmd::Kind::ResizeDisplay:
+                    backend_.resize_display(static_cast<uint32_t>(std::clamp(cmd.x, 240, 4096)),
+                                            static_cast<uint32_t>(std::clamp(cmd.y, 240, 4096)),
+                                            0u,
+                                            /*interactive=*/true,
+                                            nullptr,
+                                            &err);
                     break;
             }
         }
@@ -656,6 +695,37 @@ void run_control_loop(const std::shared_ptr<AdbStream>& ctrl,
                 state->request_reset_video();
                 break;
             }
+            case kCtrlCameraSetTorch: {
+                uint8_t on = 0;
+                if (!ctrl->read_exact(&on, 1)) { stream_ok = false; break; }
+                break;
+            }
+            case kCtrlCameraZoomIn:
+            case kCtrlCameraZoomOut:
+                break;  // 0-byte payload
+            case kCtrlResizeDisplay: {
+                uint8_t buf[4];
+                if (!ctrl->read_exact(buf, sizeof(buf))) { stream_ok = false; break; }
+                const uint16_t rw = get_be16(buf);
+                const uint16_t rh = get_be16(buf + 2);
+                if (rw >= 240u && rh >= 240u) {
+                    state->client_resized.store(true, std::memory_order_release);
+                    ScrcpyInputDispatcher::Cmd cmd;
+                    cmd.kind = ScrcpyInputDispatcher::Cmd::Kind::ResizeDisplay;
+                    cmd.x = static_cast<int32_t>(rw);
+                    cmd.y = static_cast<int32_t>(rh);
+                    cmd.received_ns = now_ns;
+                    dispatcher.enqueue(std::move(cmd));
+                }
+                break;
+            }
+            case kCtrlScanFile: {
+                uint8_t lbuf[4];
+                if (!ctrl->read_exact(lbuf, sizeof(lbuf))) { stream_ok = false; break; }
+                const uint32_t len = get_be32(lbuf);
+                if (len > 4096u || !skip_bytes(len)) { stream_ok = false; break; }
+                break;
+            }
             default:
                 // Unknown control message type: stop reading to avoid desynchronized stream.
                 stream_ok = false;
@@ -822,6 +892,7 @@ int run_scrcpy_server_session(AdbDeviceServer& adb_server,
     }
 
     streams.out("[server] INFO: Artlet scrcpy bridge active (client=" + opt.client_version +
+                ", proto=" + (opt.protocol_v4 ? "v4" : "v3") +
                 ", codec=h264, socket=" + sock_name + ")\n");
 
     // ---- Video stream loop (event-driven via FrameCommitHub) ----
@@ -829,12 +900,17 @@ int run_scrcpy_server_session(AdbDeviceServer& adb_server,
         auto frame_sub = gfx::FrameCommitHub::instance().subscribe(
             *backend, [&shared_state](uint64_t fid) { shared_state.on_frame_committed(fid); });
 
+        const uint64_t flag_config = opt.protocol_v4 ? kV4PacketFlagConfig : kV3PacketFlagConfig;
+        const uint64_t flag_keyframe = opt.protocol_v4 ? kV4PacketFlagKeyFrame : kV3PacketFlagKeyFrame;
+        const uint64_t pts_mask = opt.protocol_v4 ? kV4PtsMask : kV3PtsMask;
+
         uint64_t last_fid = 0;
         uint32_t cur_src_w = 0, cur_src_h = 0;
         uint32_t cur_out_w = 0, cur_out_h = 0;
         uint32_t idr_counter = 0;
         std::unique_ptr<media::Encoder> encoder;
         bool codec_header_sent = false;
+        bool session_sent = false;
         std::vector<uint8_t> rgba_buf;
         gfx::SharedFrame shared_frame;
         std::vector<uint8_t> config_buf;
@@ -847,12 +923,22 @@ int run_scrcpy_server_session(AdbDeviceServer& adb_server,
                 : 0LL;
         int64_t next_allowed_ns = 0;
 
+        auto send_session_meta = [&](uint32_t out_w, uint32_t out_h, bool is_client_resize) -> bool {
+            if (!opt.protocol_v4 || !opt.send_stream_meta) return true;
+            uint8_t shdr[12];
+            const uint32_t flags = kV4SessionFlagHi | (is_client_resize ? 1u : 0u);
+            put_be32(shdr, flags);
+            put_be32(shdr + 4, out_w);
+            put_be32(shdr + 8, out_h);
+            return video_stream->write_all(shdr, sizeof(shdr));
+        };
+
         auto send_config_packet = [&](const std::vector<uint8_t>& payload) -> bool {
             if (!opt.send_frame_meta) {
                 return video_stream->write_all(payload.data(), payload.size());
             }
             wire_buf.resize(12u + payload.size());
-            put_be64(wire_buf.data(), kPacketFlagConfig);
+            put_be64(wire_buf.data(), flag_config);
             put_be32(wire_buf.data() + 8, static_cast<uint32_t>(payload.size()));
             std::memcpy(wire_buf.data() + 12, payload.data(), payload.size());
             return video_stream->write_all(wire_buf.data(), wire_buf.size());
@@ -877,14 +963,23 @@ int run_scrcpy_server_session(AdbDeviceServer& adb_server,
             shared_state.fb_w.store(w, std::memory_order_release);
             shared_state.fb_h.store(h, std::memory_order_release);
 
-            if (!codec_header_sent && opt.send_codec_meta) {
-                uint8_t vhdr[12];
-                put_be32(vhdr, kCodecIdH264);
-                put_be32(vhdr + 4, out_w);
-                put_be32(vhdr + 8, out_h);
-                if (!video_stream->write_all(vhdr, sizeof(vhdr))) {
-                    if (release_after_encode) *release_after_encode = {};
-                    return false;
+            if (!codec_header_sent && opt.send_stream_meta) {
+                if (opt.protocol_v4) {
+                    uint8_t vhdr[4];
+                    put_be32(vhdr, kCodecIdH264);
+                    if (!video_stream->write_all(vhdr, sizeof(vhdr))) {
+                        if (release_after_encode) *release_after_encode = {};
+                        return false;
+                    }
+                } else {
+                    uint8_t vhdr[12];
+                    put_be32(vhdr, kCodecIdH264);
+                    put_be32(vhdr + 4, out_w);
+                    put_be32(vhdr + 8, out_h);
+                    if (!video_stream->write_all(vhdr, sizeof(vhdr))) {
+                        if (release_after_encode) *release_after_encode = {};
+                        return false;
+                    }
                 }
                 codec_header_sent = true;
             }
@@ -892,6 +987,16 @@ int run_scrcpy_server_session(AdbDeviceServer& adb_server,
             const int64_t pts_us = std::max<int64_t>(0, (capture_ns - start_ns) / 1000LL);
             bool need_config = size_changed || force_config;
             if (need_config) {
+                if (opt.protocol_v4 && opt.send_stream_meta) {
+                    const bool is_client_resize =
+                        session_sent && size_changed &&
+                        shared_state.client_resized.exchange(false, std::memory_order_acq_rel);
+                    if (!send_session_meta(out_w, out_h, is_client_resize)) {
+                        if (release_after_encode) *release_after_encode = {};
+                        return false;
+                    }
+                    session_sent = true;
+                }
                 cur_out_w = out_w;
                 cur_out_h = out_h;
                 encoder.reset();
@@ -910,7 +1015,9 @@ int run_scrcpy_server_session(AdbDeviceServer& adb_server,
                     if (!packet.config.empty() && !send_config_packet(packet.config)) return false;
                     if (opt.send_frame_meta) {
                         uint8_t header[12];
-                        put_be64(header, (packet.key ? kPacketFlagKeyFrame : 0) | (pts_us & kPtsMask));
+                        put_be64(header,
+                                 (packet.key ? flag_keyframe : 0) |
+                                     (static_cast<uint64_t>(pts_us) & pts_mask));
                         put_be32(header + 8, static_cast<uint32_t>(packet.data.size()));
                         if (!video_stream->write_all(header, sizeof(header))) return false;
                     }
@@ -938,7 +1045,7 @@ int run_scrcpy_server_session(AdbDeviceServer& adb_server,
             if (!encoded) return false;
 
             if (opt.send_frame_meta) {
-                put_be64(wire_buf.data(), kPacketFlagKeyFrame | (pts_us & kPtsMask));
+                put_be64(wire_buf.data(), flag_keyframe | (static_cast<uint64_t>(pts_us) & pts_mask));
                 put_be32(wire_buf.data() + 8, static_cast<uint32_t>(wire_buf.size() - 12u));
             }
             return video_stream->write_all(wire_buf.data(), wire_buf.size());
