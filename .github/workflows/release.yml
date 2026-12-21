@@ -222,6 +222,7 @@ jobs:
             build/release/libsoundpool.so \
             build/release/libstats_jni.so \
             build/release/librs_jni.so \
+            build/release/libaudioeffect_jni.so \
             build/release/libframework-connectivity-jni.so \
             build/release/libframework-connectivity-tiramisu-jni.so \
             "${STAGE}/"
@@ -310,6 +311,7 @@ jobs:
             build/release/libsoundpool.dylib \
             build/release/libstats_jni.dylib \
             build/release/librs_jni.dylib \
+            build/release/libaudioeffect_jni.dylib \
             build/release/libframework-connectivity-jni.dylib \
             build/release/libframework-connectivity-tiramisu-jni.dylib
 

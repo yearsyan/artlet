@@ -126,6 +126,12 @@ struct VirtualShellHost::JavaProcessHandle {
     int exit_code = 0;
     std::atomic<bool> cancelled{false};
     std::thread worker;
+    std::once_flag joined;
+
+    void join_worker() {
+        // The Java process reaper and runtime shutdown can both own this handle.
+        std::call_once(joined, [this] { worker.join(); });
+    }
 };
 
 VirtualShellHost& VirtualShellHost::instance() {
@@ -178,7 +184,7 @@ void VirtualShellHost::reset() {
         }
         for (auto& [pid, p] : procs) {
             p->cancelled.store(true, std::memory_order_release);
-            if (p->worker.joinable()) p->worker.join();
+            p->join_worker();
         }
     }
 
@@ -405,13 +411,10 @@ int VirtualShellHost::spawn_java_process(const std::vector<std::string>& argv,
     std_fds[2] = (err_pipe[0] >= 0) ? err_pipe[0] : -1;
 
     auto proc = std::make_shared<JavaProcessHandle>();
-    {
-        std::lock_guard<std::mutex> lock(proc_mu_);
-        proc->pid = next_virtual_pid_++;
-        if (next_virtual_pid_ > 900000) next_virtual_pid_ = 200000;
-        java_procs_.emplace(proc->pid, proc);
-    }
-
+    // Publish the worker and its PID together, including when reset races launch.
+    std::lock_guard<std::mutex> registry_lock(proc_mu_);
+    proc->pid = next_virtual_pid_++;
+    if (next_virtual_pid_ > 900000) next_virtual_pid_ = 200000;
     const int assigned_pid = proc->pid;
     proc->worker = std::thread([this, proc, caller, argv, env_vars, cwd,
                                 child_in_fd, child_out_fd, child_err_fd]() {
@@ -480,6 +483,7 @@ int VirtualShellHost::spawn_java_process(const std::vector<std::string>& argv,
         proc->cv.notify_all();
     });
 
+    java_procs_.emplace(assigned_pid, proc);
     return assigned_pid;
 }
 
@@ -497,12 +501,11 @@ int VirtualShellHost::wait_java_process(int pid) {
         proc->cv.wait(lock, [&]() { return proc->finished; });
         rc = proc->exit_code;
     }
-    if (proc->worker.joinable()) {
-        proc->worker.join();
-    }
+    proc->join_worker();
     {
         std::lock_guard<std::mutex> lock(proc_mu_);
-        java_procs_.erase(pid);
+        auto it = java_procs_.find(pid);
+        if (it != java_procs_.end() && it->second == proc) java_procs_.erase(it);
     }
     return rc;
 }

@@ -475,7 +475,22 @@ public final class HostNetworkController {
             if (!numericOnly && !sOnline) {
                 throw new GaiException("android_getaddrinfo", OsConstants.EAI_NODATA);
             }
-            return super.android_getaddrinfo(node, hints, netId);
+            try {
+                return super.android_getaddrinfo(node, hints, netId);
+            } catch (GaiException failure) {
+                // Darwin can attach EPERM to EAI_NONAME when the host is offline.
+                // libcore interprets that errno as a missing Android INTERNET grant.
+                Context context = sBroadcastContext;
+                if (!numericOnly && failure.error == OsConstants.EAI_NONAME
+                        && failure.getCause() instanceof ErrnoException
+                        && ((ErrnoException) failure.getCause()).errno == OsConstants.EPERM
+                        && context != null
+                        && context.checkSelfPermission(android.Manifest.permission.INTERNET)
+                                == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    throw new GaiException("android_getaddrinfo", OsConstants.EAI_NONAME);
+                }
+                throw failure;
+            }
         }
 
         @Override

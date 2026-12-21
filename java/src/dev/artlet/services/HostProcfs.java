@@ -15,9 +15,12 @@ import libcore.io.Os;
 public final class HostProcfs extends ForwardingOs {
     private final int uid;
 
-    private HostProcfs(Os delegate, int uid) {
+    private final String dataDir;
+
+    private HostProcfs(Os delegate, DeviceState state) {
         super(delegate);
-        this.uid = uid;
+        this.uid = state.logicalUid;
+        this.dataDir = state.dataDir.getAbsolutePath();
     }
 
     public static void install(DeviceState state) {
@@ -37,7 +40,7 @@ public final class HostProcfs extends ForwardingOs {
                 "none".equals(System.getProperty("artlet.webview")) ? "" : System.getProperty("artlet.webview.plugins", ""),
                 state.logicalUid, abi, props,
                 !"off".equals(System.getProperty("artlet.compat")));
-        Libcore.os = new HostProcfs(Libcore.os, state.logicalUid);
+        Libcore.os = new HostProcfs(Libcore.os, state);
     }
 
     @Override public int getuid() { return uid; }
@@ -114,7 +117,9 @@ public final class HostProcfs extends ForwardingOs {
     }
 
     @Override public android.system.StructStatVfs statvfs(String path) throws ErrnoException {
-        return super.statvfs(readPath(path));
+        // SQLite uses StatFs("/data") for the data volume's block size.
+        // Only this statistics query is mapped to the app's own volume.
+        return super.statvfs(readPath("/data".equals(path) || "/data/".equals(path) ? dataDir : path));
     }
 
     @Override public byte[] getxattr(String path, String name) throws ErrnoException {

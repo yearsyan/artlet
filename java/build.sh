@@ -30,7 +30,7 @@ if [[ -d "$SCRIPT_DIR/compile-stubs" ]]; then
     STUB_SRCS=()
     while IFS= read -r file; do STUB_SRCS+=("$file"); done < <(find "$SCRIPT_DIR/compile-stubs" -name '*.java' | sort)
     if [[ ${#STUB_SRCS[@]} -gt 0 ]]; then
-        javac --release 11 -cp "$ANDROID_JAR" -d "$TMP_DIR/stubs" "${STUB_SRCS[@]}"
+        javac -encoding UTF-8 --release 11 -cp "$ANDROID_JAR" -d "$TMP_DIR/stubs" "${STUB_SRCS[@]}"
         COMPILE_CP="$TMP_DIR/stubs:$ANDROID_JAR"
         D8_LIB_ARGS=(--lib "$TMP_DIR/stubs" --lib "$ANDROID_JAR")
     fi
@@ -43,7 +43,7 @@ if [[ ${#JAVA_SRCS[@]} -eq 0 ]]; then
     exit 1
 fi
 
-javac --release 11 -cp "$COMPILE_CP" -d "$TMP_DIR/classes" "${JAVA_SRCS[@]}"
+javac -encoding UTF-8 --release 11 -cp "$COMPILE_CP" -d "$TMP_DIR/classes" "${JAVA_SRCS[@]}"
 
 CLASS_FILES=()
 while IFS= read -r file; do CLASS_FILES+=("$file"); done < <(find "$TMP_DIR/classes" -name '*.class' | sort)

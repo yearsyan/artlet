@@ -19,6 +19,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import org.json.JSONArray;
+import org.json.JSONException;
 
 /**
  * In-process ContentProvider for authorities "media" and "media_legacy" backing Android MediaStore.
@@ -39,6 +44,14 @@ public final class HostMediaStoreProvider extends ContentProvider {
     public static final int MEDIA_TYPE_DOCUMENT = 6;
 
     private static final String TABLE = "files";
+    private static final String[] AUDIO_COLUMNS = {
+        "artist TEXT", "artist_id INTEGER", "album TEXT", "album_artist TEXT",
+        "year INTEGER", "album_id INTEGER", "track INTEGER", "genre TEXT", "genre_id INTEGER",
+        "cd_track_number TEXT", "compilation TEXT", "composer TEXT", "datetaken INTEGER",
+        "writer TEXT", "disc_number TEXT", "author TEXT", "is_music INTEGER DEFAULT 0",
+        "is_ringtone INTEGER DEFAULT 0", "is_alarm INTEGER DEFAULT 0",
+        "is_notification INTEGER DEFAULT 0", "is_podcast INTEGER DEFAULT 0"
+    };
     private static final String CREATE_TABLE_SQL =
             "CREATE TABLE IF NOT EXISTS files ("
                     + "_id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -61,7 +74,8 @@ public final class HostMediaStoreProvider extends ContentProvider {
                     + "duration INTEGER DEFAULT 0,"
                     + "orientation INTEGER DEFAULT 0,"
                     + "is_download INTEGER DEFAULT 0,"
-                    + "owner_package_name TEXT"
+                    + "owner_package_name TEXT,"
+                    + String.join(",", AUDIO_COLUMNS)
                     + ")";
 
     private final DeviceState mState;
@@ -90,13 +104,74 @@ public final class HostMediaStoreProvider extends ContentProvider {
         return true;
     }
 
+    // Android exposes unary SQLite scalar functions. Adapt simple MediaStore
+    // predicates using a JSON pair so bound patterns stay bound and NULL survives.
+    private static final Pattern REGEXP = Pattern.compile(
+            "'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|--[^\\n]*|/\\*.*?\\*/"
+            + "|\\b([a-z_][a-z_0-9]*)\\s+(NOT\\s+)?REGEXP\\s*('(?:''|[^'])*'|\\?\\d*)",
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+
+    private static String mediaSelection(String selection) {
+        if (selection == null || !selection.toUpperCase(Locale.ROOT).contains("REGEXP")) return selection;
+        Matcher matcher = REGEXP.matcher(selection);
+        StringBuffer result = new StringBuffer();
+        while (matcher.find()) {
+            if (matcher.group(1) == null) continue; // quoted text or comment
+            String call = "artlet_regexp(json_array(" + matcher.group(3) + "," + matcher.group(1) + "))";
+            matcher.appendReplacement(result, Matcher.quoteReplacement(
+                    matcher.group(2) == null ? call : "(NOT " + call + ")"));
+        }
+        return matcher.appendTail(result).toString();
+    }
+
+    private volatile Pattern lastPattern;
+
+    private String regexp(String input) {
+        try {
+            JSONArray pair = new JSONArray(input);
+            if (pair.isNull(0) || pair.isNull(1)) return null;
+            String expression = pair.getString(0);
+            Pattern pattern = lastPattern;
+            if (pattern == null || !pattern.pattern().equals(expression)) {
+                lastPattern = pattern = Pattern.compile(expression);
+            }
+            return pattern.matcher(pair.getString(1)).find() ? "1" : "0";
+        } catch (JSONException e) {
+            throw new IllegalArgumentException("Invalid REGEXP arguments", e);
+        }
+    }
+
     private SQLiteDatabase ensureDb() {
         synchronized (mDbLock) {
             if (mDb == null || !mDb.isOpen()) {
                 File sysDir = mState.hostSystemDir();
                 File dbFile = new File(sysDir, "mediastore.db");
-                mDb = SQLiteDatabase.openOrCreateDatabase(dbFile, null);
-                mDb.execSQL(CREATE_TABLE_SQL);
+                SQLiteDatabase db = SQLiteDatabase.openOrCreateDatabase(dbFile, null);
+                try {
+                    db.setCustomScalarFunction("artlet_regexp", this::regexp);
+                    if (db.getVersion() < 1) {
+                        db.beginTransaction();
+                        try {
+                            db.execSQL(CREATE_TABLE_SQL);
+                            // Pre-versioned catalogs already have the files table.
+                            java.util.Set<String> existing = new java.util.HashSet<>();
+                            try (Cursor columns = db.rawQuery("PRAGMA table_info(files)", null)) {
+                                while (columns.moveToNext()) existing.add(columns.getString(1));
+                            }
+                            for (String column : AUDIO_COLUMNS) {
+                                if (existing.contains(column.substring(0, column.indexOf(' ')))) continue;
+                                db.execSQL("ALTER TABLE files ADD COLUMN " + column);
+                            }
+                            db.setVersion(1);
+                            db.setTransactionSuccessful();
+                        } finally {
+                            db.endTransaction();
+                        }
+                    }
+                    mDb = db;
+                } finally {
+                    if (mDb != db) db.close();
+                }
             }
             return mDb;
         }
@@ -234,7 +309,7 @@ public final class HostMediaStoreProvider extends ContentProvider {
             clauses.add("is_trashed = 0");
         }
         if (userSelection != null && !userSelection.trim().isEmpty()) {
-            clauses.add("(" + userSelection + ")");
+            clauses.add("(" + mediaSelection(userSelection) + ")");
             if (userArgs != null) {
                 for (String a : userArgs) args.add(a);
             }

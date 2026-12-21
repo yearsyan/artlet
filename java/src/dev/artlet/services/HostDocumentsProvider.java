@@ -81,10 +81,18 @@ public final class HostDocumentsProvider extends ContentProvider {
     public static final class PickerOutcome {
         public final int resultCode;
         public final Intent resultData;
+        public final Intent browseIntent;
 
         public PickerOutcome(int resultCode, Intent resultData) {
             this.resultCode = resultCode;
             this.resultData = resultData;
+            this.browseIntent = null;
+        }
+
+        private PickerOutcome(Intent request) {
+            this.resultCode = Activity.RESULT_CANCELED;
+            this.resultData = null;
+            this.browseIntent = new Intent(request);
         }
     }
 
@@ -101,6 +109,11 @@ public final class HostDocumentsProvider extends ContentProvider {
 
     public HostDocumentsProvider(DeviceState state) {
         mState = state;
+    }
+
+    static File pickerRoot() {
+        HostDocumentsProvider provider = sInstance;
+        return provider == null ? null : provider.mState.sharedStorageDir();
     }
 
     public static void setNativeDialogHandler(NativeDialogHandler handler) {
@@ -187,7 +200,7 @@ public final class HostDocumentsProvider extends ContentProvider {
     }
 
     /**
-     * Resolves a system SAF/media picker Intent into an Activity result (RESULT_OK or RESULT_CANCELED).
+     * Resolves a picker request into an Activity result or an in-process browse request.
      * Returns null if the intent is not a supported picker action or provider is unavailable.
      */
     public static PickerOutcome handlePickerIntent(Intent rawIntent) {
@@ -220,6 +233,13 @@ public final class HostDocumentsProvider extends ContentProvider {
                     chosen = null;
                 }
             }
+        }
+
+        // An empty selection is an explicit cancellation. Only fall back to
+        // browsing guest files when there was no dialog and no queued result.
+        if (chosen == null && (Intent.ACTION_OPEN_DOCUMENT.equals(action)
+                || Intent.ACTION_GET_CONTENT.equals(action))) {
+            return new PickerOutcome(intent);
         }
 
         if (chosen == null && Intent.ACTION_CREATE_DOCUMENT.equals(action)) {
@@ -665,7 +685,7 @@ public final class HostDocumentsProvider extends ContentProvider {
         return data != null && "content".equals(data.getScheme()) && "media".equals(data.getAuthority());
     }
 
-    private static boolean isWithin(File root, File candidate) {
+    static boolean isWithin(File root, File candidate) {
         try {
             String r = root.getCanonicalPath();
             String c = candidate.getCanonicalPath();
@@ -710,7 +730,7 @@ public final class HostDocumentsProvider extends ContentProvider {
         f.delete();
     }
 
-    private static String guessMimeType(String filename) {
+    static String guessMimeType(String filename) {
         int dot = filename.lastIndexOf('.');
         if (dot > 0 && dot + 1 < filename.length()) {
             String ext = filename.substring(dot + 1).toLowerCase(Locale.ROOT);
