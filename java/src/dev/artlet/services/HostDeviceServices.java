@@ -1,21 +1,32 @@
 package dev.artlet.services;
 
 import android.app.KeyguardManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.hardware.input.InputManager;
 import android.hardware.usb.UsbManager;
+import android.media.AudioAttributes;
+import android.media.MediaMetadata;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
+import android.net.nsd.NsdManager;
 import android.os.BatteryManager;
+import android.os.Binder;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.PowerManager;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import dev.artlet.services.VirtualDeviceConfig.PowerConfig;
 import dev.artlet.services.VirtualDeviceConfig.Snapshot;
@@ -26,9 +37,10 @@ public final class HostDeviceServices {
     private static final String VOICE_AIDL = "com.android.internal.app.IVoiceInteractionManagerService";
     private static final String STATS = "com.android.internal.app.IBatteryStats";
     private static final String PROPERTIES = "android.os.IBatteryPropertiesRegistrar";
+    private static final String MEDIA_SESSION_AIDL = "android.media.session.ISessionManager";
     private static final Map<BatteryManager, Boolean> batteries = new WeakHashMap<>();
     private static final Map<Object, Integer> listeners = new ConcurrentHashMap<>();
-    private static IBinder stats, properties, voice;
+    private static IBinder stats, properties, voice, mediaSession;
 
     private HostDeviceServices() {}
 
@@ -40,6 +52,52 @@ public final class HostDeviceServices {
                         case "getApplicationRestrictionsPerAdmin": return Collections.emptyList();
                         case "hasRestrictionsProvider": return false;
                         case "createLocalApprovalIntent": return null;
+                        default: return HostServiceRegistry.UNHANDLED;
+                    }
+                });
+        HostServiceRegistry.registerLocalAidlService(Context.NSD_SERVICE,
+                "android.net.nsd.INsdManager", (p, m, a) -> {
+                    if ("connect".equals(m.getName()) && a != null && a.length >= 1) {
+                        return createNsdConnector(m.getReturnType().getName(), a[0]);
+                    }
+                    return HostServiceRegistry.UNHANDLED;
+                });
+        initMediaServiceManager();
+        mediaSession = HostServiceRegistry.registerLocalAidlService(Context.MEDIA_SESSION_SERVICE,
+                MEDIA_SESSION_AIDL, (p, m, a) -> {
+                    switch (m.getName()) {
+                        case "createSession": {
+                            String pkg = (a != null && a.length > 0 && a[0] instanceof String) ? (String) a[0] : "";
+                            String tag = (a != null && a.length > 3 && a[3] instanceof String) ? (String) a[3] : "";
+                            Bundle info = (a != null && a.length > 4 && a[4] instanceof Bundle) ? (Bundle) a[4] : null;
+                            return new LocalMediaSession(pkg, tag, info).session;
+                        }
+                        case "getSessions": return Collections.emptyList();
+                        case "getMediaKeyEventSession": return null;
+                        case "getMediaKeyEventSessionPackageName": return "";
+                        case "getSessionPolicies": return 0;
+                        case "isGlobalPriorityActive":
+                        case "hasCustomMediaKeyDispatcher":
+                        case "hasCustomMediaSessionPolicyProvider":
+                        case "isTrusted": return false;
+                        case "addSessionsListener":
+                        case "removeSessionsListener":
+                        case "removeSessionsListenerForPackage":
+                        case "addSession2TokensListener":
+                        case "removeSession2TokensListener":
+                        case "addOnMediaKeyEventDispatchedListener":
+                        case "removeOnMediaKeyEventDispatchedListener":
+                        case "addOnMediaKeyEventSessionChangedListener":
+                        case "removeOnMediaKeyEventSessionChangedListener":
+                        case "registerRemoteSessionCallback":
+                        case "unregisterRemoteSessionCallback":
+                        case "setOnMediaKeyListener":
+                        case "setOnVolumeKeyLongPressListener":
+                        case "dispatchMediaKeyEvent":
+                        case "dispatchVolumeKeyEvent":
+                        case "dispatchAdjustVolume":
+                        case "expireTempEngagedSessions":
+                            return HostServiceRegistry.NO_OP;
                         default: return HostServiceRegistry.UNHANDLED;
                     }
                 });
@@ -130,6 +188,11 @@ public final class HostDeviceServices {
                 case Context.RESTRICTIONS_SERVICE:
                     return HostServiceRegistry.createManager(context, service,
                             android.content.RestrictionsManager.class, "android.content.IRestrictionsManager");
+                case Context.NSD_SERVICE:
+                    return HostServiceRegistry.createManager(context, service,
+                            NsdManager.class, "android.net.nsd.INsdManager");
+                case Context.MEDIA_SESSION_SERVICE:
+                    return createMediaSessionManager(context);
                 case Context.KEYGUARD_SERVICE:
                     return construct(KeyguardManager.class, new Class<?>[]{Context.class}, context);
                 case Context.INPUT_SERVICE:
@@ -156,6 +219,320 @@ public final class HostDeviceServices {
             }
         } catch (ClassNotFoundException e) {
             throw new IllegalStateException("Missing framework service " + service, e);
+        }
+    }
+
+    private static void initMediaServiceManager() {
+        try {
+            Class<?> initCls = Class.forName("android.media.MediaFrameworkPlatformInitializer");
+            if (initCls.getMethod("getMediaServiceManager").invoke(null) == null) {
+                Class<?> mgrCls = Class.forName("android.media.MediaServiceManager");
+                Object mgr = mgrCls.getDeclaredConstructor().newInstance();
+                initCls.getMethod("setMediaServiceManager", mgrCls).invoke(null, mgr);
+            }
+        } catch (Throwable ignored) {
+            // Optional across Android API levels where MediaSessionManager queries ServiceManager directly.
+        }
+    }
+
+    private static MediaSessionManager createMediaSessionManager(Context context) {
+        try {
+            Constructor<MediaSessionManager> ctor =
+                    MediaSessionManager.class.getDeclaredConstructor(Context.class);
+            ctor.setAccessible(true);
+            return ctor.newInstance(context);
+        } catch (InvocationTargetException e) {
+            // Runtime Packs without framework-media.jar lack MediaCommunicationManager, which
+            // MediaSessionManager.<init> casts at the end of construction. Allocate and populate
+            // all standard fields directly when that optional APEX class is absent.
+            if (!(e.getCause() instanceof NoClassDefFoundError)) {
+                throw new IllegalStateException("Cannot create MediaSessionManager", e);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Cannot create MediaSessionManager", e);
+        }
+        try {
+            Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+            Field uField = unsafeCls.getDeclaredField("theUnsafe");
+            uField.setAccessible(true);
+            Object unsafe = uField.get(null);
+            MediaSessionManager mgr = (MediaSessionManager) unsafeCls
+                    .getMethod("allocateInstance", Class.class)
+                    .invoke(unsafe, MediaSessionManager.class);
+            setField(mgr, "mContext", context);
+            setField(mgr, "mService", mediaSession != null
+                    ? mediaSession.queryLocalInterface(MEDIA_SESSION_AIDL) : null);
+            setField(mgr, "mLock", new Object());
+            setField(mgr, "mListeners", new android.util.ArrayMap<>());
+            setField(mgr, "mSession2TokensListeners", new android.util.ArrayMap<>());
+            setField(mgr, "mOnMediaKeyEventDispatchedListeners", new CopyOnWriteArrayList<>());
+            setField(mgr, "mMediaKeyEventSessionChangedCallbacks", new CopyOnWriteArrayList<>());
+            setField(mgr, "mRemoteSessionCallbacks", new CopyOnWriteArrayList<>());
+            setField(mgr, "mCurMediaKeyEventSessionPackage", "");
+            initInnerStubField(mgr, "mOnMediaKeyEventDispatchedListenerStub",
+                    "android.media.session.MediaSessionManager$OnMediaKeyEventDispatchedListenerStub");
+            initInnerStubField(mgr, "mOnMediaKeyEventSessionChangedListenerStub",
+                    "android.media.session.MediaSessionManager$OnMediaKeyEventSessionChangedListenerStub");
+            initInnerStubField(mgr, "mRemoteSessionCallbackStub",
+                    "android.media.session.MediaSessionManager$RemoteSessionCallbackStub");
+            return mgr;
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Cannot allocate MediaSessionManager", e);
+        }
+    }
+
+    private static void setField(Object target, String name, Object value) {
+        try {
+            Field f = target.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(target, value);
+        } catch (ReflectiveOperationException ignored) {
+            // Optional across Android API levels.
+        }
+    }
+
+    private static void initInnerStubField(MediaSessionManager mgr, String fieldName, String className) {
+        try {
+            Class<?> cls = Class.forName(className);
+            for (Constructor<?> c : cls.getDeclaredConstructors()) {
+                Class<?>[] pt = c.getParameterTypes();
+                if (pt.length >= 1 && pt[0] == MediaSessionManager.class) {
+                    c.setAccessible(true);
+                    Object[] args = new Object[pt.length];
+                    args[0] = mgr;
+                    setField(mgr, fieldName, c.newInstance(args));
+                    return;
+                }
+            }
+        } catch (ReflectiveOperationException ignored) {
+            // Optional across Android API levels.
+        }
+    }
+
+    private static Object createNsdConnector(String connectorIface, Object callback) throws Exception {
+        return HostServiceRegistry.createLocalAidlInterface(connectorIface, (p, m, a) -> {
+            switch (m.getName()) {
+                case "startDaemon":
+                case "registerOffloadEngine":
+                case "unregisterOffloadEngine":
+                case "injectOffloadEngineResponse":
+                case "checkPermissionForService":
+                    return HostServiceRegistry.NO_OP;
+                case "discoverServices":
+                    if (a != null && a.length >= 2) {
+                        notifyNsdCallback(callback, "onDiscoverServicesStarted", a[0], a[1]);
+                    }
+                    return null;
+                case "stopDiscovery":
+                    if (a != null && a.length >= 1) {
+                        notifyNsdCallback(callback, "onStopDiscoverySucceeded", a[0]);
+                    }
+                    return null;
+                case "registerService":
+                    if (a != null && a.length >= 1) {
+                        notifyNsdCallback(callback, "onRegisterServiceFailed",
+                                a[0], NsdManager.FAILURE_INTERNAL_ERROR);
+                    }
+                    return null;
+                case "unregisterService":
+                    if (a != null && a.length >= 1) {
+                        notifyNsdCallback(callback, "onUnregisterServiceSucceeded", a[0]);
+                    }
+                    return null;
+                case "resolveService":
+                    if (a != null && a.length >= 1) {
+                        notifyNsdCallback(callback, "onResolveServiceFailed",
+                                a[0], NsdManager.FAILURE_INTERNAL_ERROR);
+                    }
+                    return null;
+                case "stopResolution":
+                    if (a != null && a.length >= 1) {
+                        notifyNsdCallback(callback, "onStopResolutionSucceeded", a[0]);
+                    }
+                    return null;
+                case "registerServiceInfoCallback":
+                case "registerServiceInfoCallbackWithRequest":
+                    if (a != null && a.length >= 1) {
+                        notifyNsdCallback(callback, "onServiceInfoCallbackRegistered", a[0]);
+                    }
+                    return null;
+                case "unregisterServiceInfoCallback":
+                    if (a != null && a.length >= 1) {
+                        notifyNsdCallback(callback, "onServiceInfoCallbackUnregistered", a[0]);
+                    }
+                    return null;
+                default:
+                    return HostServiceRegistry.UNHANDLED;
+            }
+        });
+    }
+
+    private static void notifyNsdCallback(Object callback, String methodName, Object... args) {
+        if (callback == null) return;
+        for (Method cm : callback.getClass().getMethods()) {
+            if (cm.getName().equals(methodName) && cm.getParameterCount() == args.length) {
+                try {
+                    cm.setAccessible(true);
+                    cm.invoke(callback, args);
+                } catch (Throwable ignored) {
+                    // Best-effort local NSD callback delivery.
+                }
+                return;
+            }
+        }
+    }
+
+    private static final class LocalMediaSession {
+        final String packageName;
+        final String tag;
+        final Bundle sessionInfo;
+        final Binder queueBinder = new Binder();
+        final Object controller;
+        final Object session;
+
+        volatile long flags;
+        volatile int ratingType;
+        volatile PlaybackState playbackState;
+        volatile MediaMetadata metadata;
+        volatile Bundle extras;
+        volatile CharSequence queueTitle;
+        volatile PendingIntent launchPendingIntent;
+        volatile AudioAttributes audioAttributes = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .build();
+        volatile int playbackType = MediaController.PlaybackInfo.PLAYBACK_TYPE_LOCAL;
+        volatile int volumeControl;
+        volatile int maxVolume = 15;
+        volatile int currentVolume = 10;
+        volatile String volumeControlId;
+
+        LocalMediaSession(String packageName, String tag, Bundle sessionInfo) throws Exception {
+            this.packageName = packageName != null ? packageName : "";
+            this.tag = tag != null ? tag : "";
+            this.sessionInfo = sessionInfo != null ? new Bundle(sessionInfo) : new Bundle();
+            this.controller = HostServiceRegistry.createLocalAidlInterface(
+                    "android.media.session.ISessionController", this::handleController);
+            this.session = HostServiceRegistry.createLocalAidlInterface(
+                    "android.media.session.ISession", this::handleSession);
+        }
+
+        private Object handleSession(Object proxy, Method method, Object[] args) {
+            switch (method.getName()) {
+                case "getController": return controller;
+                case "getBinderForSetQueue": return queueBinder;
+                case "setFlags":
+                    if (args != null && args.length > 0 && args[0] instanceof Number) {
+                        flags = ((Number) args[0]).longValue();
+                    }
+                    return null;
+                case "setPlaybackState":
+                    playbackState = (args != null && args.length > 0) ? (PlaybackState) args[0] : null;
+                    return null;
+                case "setMetadata":
+                    metadata = (args != null && args.length > 0) ? (MediaMetadata) args[0] : null;
+                    return null;
+                case "setExtras":
+                    extras = (args != null && args.length > 0 && args[0] instanceof Bundle)
+                            ? new Bundle((Bundle) args[0]) : null;
+                    return null;
+                case "setQueueTitle":
+                    queueTitle = (args != null && args.length > 0) ? (CharSequence) args[0] : null;
+                    return null;
+                case "setRatingType":
+                    if (args != null && args.length > 0 && args[0] instanceof Integer) {
+                        ratingType = (Integer) args[0];
+                    }
+                    return null;
+                case "setLaunchPendingIntent":
+                    launchPendingIntent = (args != null && args.length > 0) ? (PendingIntent) args[0] : null;
+                    return null;
+                case "setPlaybackToLocal":
+                    playbackType = MediaController.PlaybackInfo.PLAYBACK_TYPE_LOCAL;
+                    if (args != null && args.length > 0 && args[0] instanceof AudioAttributes) {
+                        audioAttributes = (AudioAttributes) args[0];
+                    }
+                    return null;
+                case "setPlaybackToRemote":
+                    playbackType = MediaController.PlaybackInfo.PLAYBACK_TYPE_REMOTE;
+                    if (args != null && args.length >= 2) {
+                        if (args[0] instanceof Integer) volumeControl = (Integer) args[0];
+                        if (args[1] instanceof Integer) maxVolume = (Integer) args[1];
+                        if (args.length > 2 && args[2] instanceof String) volumeControlId = (String) args[2];
+                    }
+                    return null;
+                case "setCurrentVolume":
+                    if (args != null && args.length > 0 && args[0] instanceof Integer) {
+                        currentVolume = (Integer) args[0];
+                    }
+                    return null;
+                case "setActive":
+                case "sendEvent":
+                case "resetQueue":
+                case "setMediaButtonReceiver":
+                case "setMediaButtonBroadcastReceiver":
+                case "destroySession":
+                    return HostServiceRegistry.NO_OP;
+                default:
+                    return HostServiceRegistry.UNHANDLED;
+            }
+        }
+
+        private Object handleController(Object proxy, Method method, Object[] args) {
+            switch (method.getName()) {
+                case "getPackageName": return packageName;
+                case "getTag": return tag;
+                case "getSessionInfo": return new Bundle(sessionInfo);
+                case "getFlags": return flags;
+                case "getPlaybackState": return playbackState;
+                case "getMetadata": return metadata;
+                case "getExtras": return extras != null ? new Bundle(extras) : null;
+                case "getQueue": return null;
+                case "getQueueTitle": return queueTitle;
+                case "getRatingType": return ratingType;
+                case "getLaunchPendingIntent": return launchPendingIntent;
+                case "getVolumeAttributes": return createPlaybackInfo();
+                case "isTransportControlEnabled": return true;
+                case "sendMediaButton": return false;
+                case "registerCallback":
+                case "unregisterCallback":
+                case "sendCommand":
+                case "prepare":
+                case "prepareFromMediaId":
+                case "prepareFromSearch":
+                case "prepareFromUri":
+                case "play":
+                case "playFromMediaId":
+                case "playFromSearch":
+                case "playFromUri":
+                case "skipToQueueItem":
+                case "pause":
+                case "stop":
+                case "next":
+                case "previous":
+                case "fastForward":
+                case "rewind":
+                case "seekTo":
+                case "rate":
+                case "setPlaybackSpeed":
+                case "sendCustomAction":
+                case "adjustVolume":
+                case "setVolumeTo":
+                    return HostServiceRegistry.NO_OP;
+                default:
+                    return HostServiceRegistry.UNHANDLED;
+            }
+        }
+
+        private Object createPlaybackInfo() {
+            try {
+                Constructor<?> ctor = MediaController.PlaybackInfo.class.getDeclaredConstructor(
+                        int.class, int.class, int.class, int.class, AudioAttributes.class, String.class);
+                ctor.setAccessible(true);
+                return ctor.newInstance(playbackType, volumeControl, maxVolume,
+                        currentVolume, audioAttributes, volumeControlId);
+            } catch (ReflectiveOperationException e) {
+                return null;
+            }
         }
     }
 

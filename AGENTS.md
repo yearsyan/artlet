@@ -4,6 +4,7 @@ Guidelines and non-negotiable engineering rules for AI coding agents working in 
 
 ## 1. Workflow & Scope Rules
 
+- **Branch naming**: Always create new working branches from the latest `main` using the `feature/<short-kebab-name>` prefix (e.g., `feature/nsd-media-session-egl-compat`).
 - **Never create test cases without explicit user approval**: Do **not** add new test files, test fixtures, sample APKs, C/C++ probes, or unit/integration test cases unless the user explicitly asks for them or approves them first. Validate changes by building and running existing `ctest` or verification scripts; if a new test seems helpful, ask the user before writing it.
 - **No milestone tags, diaries, or gatekeeper bloat**: Never introduce internal milestone labels (`M1.x`, `Stage A`, etc.), iterative changelog prose inside technical docs, or wrapper scripts/configs for git hooks and linters (`pre-commit`, `pyproject.toml`, custom `clang-format`/`clang-tidy` wrappers).
 - **Documentation language & tone**: Keep all repository documentation in clear, understated technical English (`README.md`, `docs/*.md`, subdirectory `README.md` files), except for `README_zh.md` which is the standalone Simplified Chinese README. Keep `README.md` and `README_zh.md` in sync when user-facing CLI behavior or installation steps change. Avoid marketing slogans and AI-style hype.

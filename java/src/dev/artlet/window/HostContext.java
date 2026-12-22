@@ -796,6 +796,7 @@ public final class HostContext extends ContextWrapper {
     private Object findSystemService(String name) {
         if (Context.KEYGUARD_SERVICE.equals(name) || Context.INPUT_SERVICE.equals(name)
                 || Context.SHORTCUT_SERVICE.equals(name) || Context.MEDIA_ROUTER_SERVICE.equals(name)
+                || Context.MEDIA_SESSION_SERVICE.equals(name) || Context.NSD_SERVICE.equals(name)
                 || Context.BATTERY_SERVICE.equals(name) || Context.USB_SERVICE.equals(name)
                 || Context.RESTRICTIONS_SERVICE.equals(name) || HostDeviceServices.VOICE.equals(name)) {
             synchronized (mDeviceServices) {
@@ -1099,6 +1100,10 @@ public final class HostContext extends ContextWrapper {
         if (serviceClass == android.hardware.usb.UsbManager.class) return Context.USB_SERVICE;
         if (serviceClass == android.content.pm.ShortcutManager.class) return Context.SHORTCUT_SERVICE;
         if (serviceClass == android.media.MediaRouter.class) return Context.MEDIA_ROUTER_SERVICE;
+        if (serviceClass == android.media.session.MediaSessionManager.class) {
+            return Context.MEDIA_SESSION_SERVICE;
+        }
+        if (serviceClass == android.net.nsd.NsdManager.class) return Context.NSD_SERVICE;
         if (serviceClass == android.os.BatteryManager.class) return Context.BATTERY_SERVICE;
         if (serviceClass != null && "android.app.voiceinteraction.VoiceInteractionManager".equals(
                 serviceClass.getName())) return HostDeviceServices.VOICE;
