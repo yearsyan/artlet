@@ -99,6 +99,7 @@ public final class HostContext extends ContextWrapper {
     private final HostContentResolver mContentResolver;
     private volatile ClassLoader mClassLoader;
     private volatile AppComponentFactory mAppComponentFactory = new AppComponentFactory();
+    private volatile Object mLoadedApk;
     private final Looper mMainLooper;
     private final Executor mMainExecutor;
     private final HostWindowManager mWindowManager;
@@ -298,6 +299,11 @@ public final class HostContext extends ContextWrapper {
         } else {
             mTheme.applyStyle(mThemeResId, true);
         }
+        if (!isolateAppContext
+                && (packageNameOverride == null || packageNameOverride.equals(source.mState.packageName))
+                && source.mLoadedApk != null) {
+            setLoadedApk(source.mLoadedApk);
+        }
     }
 
     private File storageSubDir(String name) {
@@ -324,6 +330,25 @@ public final class HostContext extends ContextWrapper {
 
     public AppComponentFactory getAppComponentFactory() {
         return mAppComponentFactory;
+    }
+
+    public void setLoadedApk(Object loadedApk) {
+        if (loadedApk == null) return;
+        mLoadedApk = loadedApk;
+        try {
+            Context base = getBaseContext();
+            if (base != null) {
+                Field pkgInfoField = base.getClass().getDeclaredField("mPackageInfo");
+                pkgInfoField.setAccessible(true);
+                pkgInfoField.set(base, loadedApk);
+            }
+        } catch (Throwable ignored) {
+            // Optional across Android API levels.
+        }
+    }
+
+    public Object getLoadedApk() {
+        return mLoadedApk;
     }
 
     /**

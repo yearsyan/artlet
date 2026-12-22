@@ -1260,6 +1260,7 @@ public final class HostActivityManager implements HostServiceRegistry.ActivityMa
             setFieldIfPresent(acrCls, acr, "intent", record.intent);
             setFieldIfPresent(acrCls, acr, "activityInfo", record.activityInfo);
             setFieldIfPresent(acrCls, acr, "activity", record.activity);
+            setFieldIfPresent(acrCls, acr, "packageInfo", mProcess.applicationContext.getLoadedApk());
             if (record.activity != null) {
                 setFieldIfPresent(acrCls, acr, "window", record.activity.getWindow());
             }

@@ -37,11 +37,13 @@ import dev.artlet.window.HostVsyncScheduler;
 import dev.artlet.window.HostWindowManager;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -367,10 +369,18 @@ public final class ArtletBootstrap {
                 app = new Application();
             }
             setField(activityThread.getClass(), activityThread, "mInitialApplication", app);
+            Object appLoadedApk = bindAppLoadedApk(
+                    activityThread, app, appInfo, appClassLoader, appResources, appFactory);
             appContext.setApplicationContext(app);
+            if (appLoadedApk != null) {
+                appContext.setLoadedApk(appLoadedApk);
+            }
             Method appAttach = Application.class.getDeclaredMethod("attach", Context.class);
             appAttach.setAccessible(true);
             appAttach.invoke(app, appContext);
+            if (appLoadedApk != null) {
+                setField(Application.class, app, "mLoadedApk", appLoadedApk);
+            }
             HostNetworkController.setBroadcastContext(app);
 
             NativeBridge.markStartup("application_attached");
@@ -2130,6 +2140,87 @@ public final class ArtletBootstrap {
             setField(atCls, at, "mSystemContext", sysCtx);
         } catch (Throwable t) {
             System.err.println("[Artlet][ActivityThread] Warning seeding mSystemContext: " + t);
+        }
+    }
+
+    /**
+     * Constructs and registers a LoadedApk for the guest application, wiring it into
+     * ActivityThread.mBoundApplication.info and ActivityThread.mPackages so both framework
+     * ContextImpl lookups and guest reflection (e.g. Application.mLoadedApk -> mActivityThread
+     * -> mActivities) observe a consistent Android process model without re-instantiating
+     * AppComponentFactory.
+     */
+    @SuppressWarnings("unchecked")
+    private static Object bindAppLoadedApk(Object activityThread,
+                                           Application app,
+                                           ApplicationInfo appInfo,
+                                           ClassLoader appClassLoader,
+                                           Resources appResources,
+                                           AppComponentFactory appFactory) {
+        if (activityThread == null || appInfo == null) return null;
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Class<?> loadedApkCls = Class.forName("android.app.LoadedApk");
+            Class<?> compatCls = Class.forName("android.content.res.CompatibilityInfo");
+            Field defaultCompatField = compatCls.getDeclaredField("DEFAULT_COMPATIBILITY_INFO");
+            defaultCompatField.setAccessible(true);
+            Object defaultCompat = defaultCompatField.get(null);
+
+            // Pass null baseLoader so LoadedApk does not instantiate a second AppComponentFactory;
+            // we wire the already-created factory, class loader, and resources immediately below.
+            Constructor<?> ctor = loadedApkCls.getDeclaredConstructor(
+                    atCls, ApplicationInfo.class, compatCls, ClassLoader.class,
+                    boolean.class, boolean.class, boolean.class);
+            ctor.setAccessible(true);
+            Object loadedApk = ctor.newInstance(
+                    activityThread, appInfo, defaultCompat, null, false, true, false);
+
+            setField(loadedApkCls, loadedApk, "mAppComponentFactory", appFactory);
+            setField(loadedApkCls, loadedApk, "mDefaultClassLoader", appClassLoader);
+            setField(loadedApkCls, loadedApk, "mClassLoader", appClassLoader);
+            setField(loadedApkCls, loadedApk, "mResources", appResources);
+            setField(loadedApkCls, loadedApk, "mApplication", app);
+
+            try {
+                Field appsField = loadedApkCls.getDeclaredField("sApplications");
+                appsField.setAccessible(true);
+                Object appsObj = appsField.get(null);
+                if (appsObj instanceof Map && appInfo.packageName != null) {
+                    synchronized (appsObj) {
+                        ((Map<String, Application>) appsObj).put(appInfo.packageName, app);
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Optional across Android versions.
+            }
+
+            try {
+                Field boundField = atCls.getDeclaredField("mBoundApplication");
+                boundField.setAccessible(true);
+                Object bindData = boundField.get(activityThread);
+                if (bindData != null) {
+                    setField(bindData.getClass(), bindData, "info", loadedApk);
+                }
+            } catch (Throwable ignored) {
+            }
+
+            try {
+                Field pkgsField = atCls.getDeclaredField("mPackages");
+                pkgsField.setAccessible(true);
+                Object pkgsObj = pkgsField.get(activityThread);
+                if (pkgsObj instanceof Map && appInfo.packageName != null) {
+                    synchronized (pkgsObj) {
+                        ((Map<String, WeakReference<Object>>) pkgsObj).put(
+                                appInfo.packageName, new WeakReference<>(loadedApk));
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
+            return loadedApk;
+        } catch (Throwable t) {
+            System.err.println("[Artlet][ActivityThread] Warning binding app LoadedApk: " + t);
+            return null;
         }
     }
 

@@ -90,6 +90,7 @@ public final class ArtletProcess {
                 mainLooper, windows, packageManager, themeResId);
         context.setApplicationContext(application);
         context.setAppComponentFactory(appComponentFactory);
+        context.setLoadedApk(applicationContext.getLoadedApk());
         context.setServiceBindings(serviceBindings);
         return context;
     }
