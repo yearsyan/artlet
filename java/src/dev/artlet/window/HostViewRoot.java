@@ -21,6 +21,7 @@ import android.view.PointerIcon;
 import android.view.Surface;
 import android.view.SurfaceControl;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.ViewTreeObserver;
@@ -356,6 +357,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
             for (Rect frame : frames) frame.set(0, 0, width, height);
         }
         mApplyInsetsRequested = true;
+        finishNestedWheel();
         dispatchHoverExitIfActive();
         return true;
     }
@@ -413,6 +415,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     /** Release foreground ownership immediately, before we know if the next window occludes us. */
     public void pauseInput() {
         if (!mActive) return;
+        finishNestedWheel();
         mActive = false;
         mUnderlays = Collections.emptyList();
         mRootGeneration = 0L;
@@ -624,6 +627,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     }
 
     public void detachAndRelease() {
+        finishNestedWheel();
         dispatchHoverExitIfActive();
         mKeyDownTimes.clear();
         mConsumedButtonsMask = 0;
@@ -762,6 +766,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
             return;
         }
         mOverlays.add(ov);
+        finishNestedWheel();
         refreshWindowFocus();
         dispatchHoverExitIfActive();
         mLayoutRequested = true;
@@ -793,6 +798,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
             }
         }
         if (removed != null) {
+            if (removed.rootView == mWheelWindow) finishNestedWheel();
             refreshWindowFocus();
             dispatchHoverExitIfActive();
             detachOverlayWindow(removed);
@@ -1453,34 +1459,150 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         updateNativePointerIcon(PointerIcon.TYPE_ARROW);
     }
 
-    /**
-     * Dispatches a native Android SOURCE_MOUSE ACTION_SCROLL event (AXIS_HSCROLL / AXIS_VSCROLL).
-     * Returns true if the view hierarchy (RecyclerView, ScrollView, Compose, Flutter) consumed it.
-     */
-    public boolean dispatchScrollEvent(int x, int y, float hScroll, float vScroll, int metaState, long inputSeq) {
-        if (inputSeq > mPendingInputSeq) {
-            mPendingInputSeq = inputSeq;
+    // Wheel events have no end marker in Android. Include the momentum tail
+    // and close the nested scroll after a short pause in the stream.
+    private static final int WHEEL_IDLE_MS = 90;
+    private float mScrollRemainderX, mScrollRemainderY;
+    private long mLastScrollTime;
+    private long mScrollGeneration;
+    private int mScrollMeta;
+    private View mNestedWheelChild;
+    private View mWheelWindow;
+    private int mWheelX, mWheelY, mWheelCrossAxis;
+    private final int[] mWheelConsumed = new int[2];
+    private final Runnable mEndWheel = this::finishWheelIfIdle;
+
+    private void finishWheelIfIdle() {
+        if (mNestedWheelChild == null) return;
+        long remaining = mLastScrollTime + WHEEL_IDLE_MS - SystemClock.uptimeMillis();
+        if (remaining > 0) mMainHandler.postDelayed(mEndWheel, remaining);
+        else finishNestedWheel();
+    }
+
+    private void finishNestedWheel() {
+        View child = mNestedWheelChild;
+        if (child == null) return;
+        mNestedWheelChild = null;
+        mWheelWindow = null;
+        mWheelCrossAxis = 0;
+        mMainHandler.removeCallbacks(mEndWheel);
+        child.stopNestedScroll();
+    }
+
+    // AndroidX classes belong to the APK's class loader.
+    private static boolean isWidget(View view, String name) {
+        for (Class<?> c = view.getClass(); c != View.class; c = c.getSuperclass()) {
+            if (name.equals(c.getName())) return true;
         }
-        if (!mActive || mDecorView == null) return false;
+        return false;
+    }
+
+    private static View coordinatedList(View root, int x, int y) {
+        View list = null;
+        for (View v = findDeepestVisibleViewAt(root, x, y); v != null;
+                v = v.getParent() instanceof View ? (View) v.getParent() : null) {
+            if (list == null) {
+                // Do not take a wheel gesture away from an embedded scrollable view.
+                if (!v.canScrollVertically(1) && !v.canScrollVertically(-1)) continue;
+                if (!v.isNestedScrollingEnabled()
+                        || !isWidget(v, "androidx.recyclerview.widget.RecyclerView")) return null;
+                list = v;
+            } else if (isWidget(v, "androidx.coordinatorlayout.widget.CoordinatorLayout")) {
+                return list;
+            }
+        }
+        return null;
+    }
+
+    // RecyclerView ends its non-touch nested scroll after each ACTION_SCROLL.
+    // A snapping app bar then settles between wheel samples. Keep one nested
+    // scroll open and let the parent consume its share before scrolling the list.
+    private boolean scrollCoordinatedList(View root, int x, int y, int dx, int dy, int meta) {
+        if (mTouchActive || meta != 0 || mMainHandler == null || mInputQueue != null) {
+            finishNestedWheel();
+            return false;
+        }
+        View list = mNestedWheelChild;
+        if (list != null && (root != mWheelWindow || !list.isShown() || !list.hasNestedScrollingParent()
+                || ((x != mWheelX || y != mWheelY) && coordinatedList(root, x, y) != list))) {
+            finishNestedWheel();
+            list = null;
+        }
+        if (list == null) {
+            if (Math.abs(dy) <= Math.abs(dx)) return false;
+            list = coordinatedList(root, x, y);
+            if (list == null || list.hasNestedScrollingParent()
+                    || !list.startNestedScroll(View.SCROLL_AXIS_VERTICAL)) return false;
+            mNestedWheelChild = list;
+            mWheelWindow = root;
+            mMainHandler.postDelayed(mEndWheel, WHEEL_IDLE_MS);
+        } else if (Math.abs(dx) > Math.abs(dy)) {
+            // A small diagonal sample must not stop and re-snap the app bar.
+            mWheelCrossAxis += dx;
+            if (Math.abs(mWheelCrossAxis) > ViewConfiguration.get(mContext).getScaledTouchSlop()) {
+                finishNestedWheel();
+                return false;
+            }
+        } else {
+            mWheelCrossAxis = 0;
+        }
+        mWheelX = x;
+        mWheelY = y;
+        if (dy == 0) return true;
+        mWheelConsumed[0] = mWheelConsumed[1] = 0;
+        list.dispatchNestedPreScroll(0, dy, mWheelConsumed, null);
+        int rest = dy - mWheelConsumed[1];
+        if (rest != 0 && list.canScrollVertically(rest)) list.scrollBy(0, rest);
+        return true;
+    }
+
+    // Keep subpixel motion until it is visible. RecyclerView truncates axis * factor
+    // to int, whereas ScrollView rounds it. Feed both the same whole-pixel distance.
+    private static float scrollAxis(int pixels, float factor) {
+        float axis = pixels / Math.max(1f, factor);
+        if ((int) (axis * factor) == pixels) return axis;
+        return Math.nextAfter(axis, pixels < 0 ? Double.NEGATIVE_INFINITY : Double.POSITIVE_INFINITY);
+    }
+
+    public void dispatchScrollPixels(int x, int y, float dx, float dy, int metaState, long inputSeq) {
+        if (!mActive || mDecorView == null) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - mLastScrollTime > WHEEL_IDLE_MS || mScrollGeneration != mRootGeneration
+                || mScrollMeta != metaState) {
+            finishNestedWheel();
+            mScrollRemainderX = mScrollRemainderY = 0;
+        }
+        mLastScrollTime = now;
+        mScrollGeneration = mRootGeneration;
+        mScrollMeta = metaState;
+        mScrollRemainderX += dx;
+        mScrollRemainderY += dy;
+        int px = Math.round(mScrollRemainderX);
+        int py = Math.round(mScrollRemainderY);
+        if (px == 0 && py == 0) return;
+        mScrollRemainderX -= px;
+        mScrollRemainderY -= py;
+
         WindowFrame window = pointerWindow(x, y, false);
         View target = window.rootView;
-        int offX = window.left;
-        int offY = window.top;
-        if (target == null) return false;
-        long now = SystemClock.uptimeMillis();
+        if (target == null) return;
+        syncPendingInputSeq(inputSeq);
+        ViewConfiguration config = ViewConfiguration.get(mContext);
         MotionEvent scroll = obtainMouseMotionEvent(
-                now, now, MotionEvent.ACTION_SCROLL, (float) (x - offX), (float) (y - offY),
-                0, metaState, hScroll, vScroll);
-        boolean handled;
+                now, now, MotionEvent.ACTION_SCROLL, x - window.left, y - window.top, 0, metaState,
+                scrollAxis(px, config.getScaledHorizontalScrollFactor()),
+                scrollAxis(py, config.getScaledVerticalScrollFactor()));
         try {
-            handled = dispatchGenericPointer(target, scroll);
+            // RecyclerView can move content and still return false. Never follow
+            // an unhandled wheel event with a second, synthetic touch gesture.
+            if (dispatchSurfaceInput(target, scroll)
+                    || scrollCoordinatedList(target, x - window.left, y - window.top, px, -py, metaState)
+                    || dispatchGenericMotion(target, scroll)) {
+                mDirty = true;
+            }
         } finally {
             scroll.recycle();
         }
-        if (handled) {
-            mDirty = true;
-        }
-        return handled;
     }
 
     /**
@@ -1568,6 +1690,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         }
         if (!mActive || mDecorView == null) return;
         if (action == 0 /* MULTI_DOWN */) {
+            finishNestedWheel();
             dispatchHoverExitIfActive();
             if (mTouchActive) {
                 dispatchTouchCancel(inputSeq);
@@ -1678,7 +1801,10 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     }
 
     private boolean dispatchGenericPointer(View target, MotionEvent event) {
-        if (dispatchSurfaceInput(target, event)) return true;
+        return dispatchSurfaceInput(target, event) || dispatchGenericMotion(target, event);
+    }
+
+    private boolean dispatchGenericMotion(View target, MotionEvent event) {
         if (target != mDecorView || mInputQueue == null) return target.dispatchGenericMotionEvent(event);
         mInputQueue.send(event, true);
         return true;
@@ -1699,6 +1825,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
 
     public void dispatchTouchDown(int x, int y, long inputSeq) {
         if (!mActive) return;
+        finishNestedWheel();
         if (inputSeq > mPendingInputSeq) {
             mPendingInputSeq = inputSeq;
         }

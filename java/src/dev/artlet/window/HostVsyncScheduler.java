@@ -157,6 +157,10 @@ public final class HostVsyncScheduler {
         return sControlledClock;
     }
 
+    public static boolean isPaused() {
+        return sPaused;
+    }
+
     public static void setPaused(boolean paused) {
         synchronized (LOCK) {
             if (sPaused == paused) {

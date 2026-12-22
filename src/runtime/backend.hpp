@@ -193,6 +193,8 @@ public:
         (void)error;
         return ARTLET_OK;
     }
+    // Signed framebuffer pixel deltas, positive right/up. The Android bridge
+    // converts to MotionEvent axis units using the current ViewConfiguration.
     virtual artlet_status_t scroll_interactive(int32_t x,
                                                int32_t y,
                                                float h_scroll,
