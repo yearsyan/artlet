@@ -194,18 +194,17 @@ public:
         remaining_elems_ = static_cast<size_t>(rem);
 
         if (void* direct = env->GetDirectBufferAddress(buf)) {
-            const jlong cap_bytes = env->GetDirectBufferCapacity(buf);
-            const size_t byte_off = static_cast<size_t>(pos) * elem_sz_;
-            if (cap_bytes >= 0) {
-                const size_t cap_sz = static_cast<size_t>(cap_bytes);
-                if (byte_off > cap_sz) {
+            const jlong cap_elems = env->GetDirectBufferCapacity(buf);
+            if (cap_elems >= 0) {
+                const size_t cap_sz = static_cast<size_t>(cap_elems);
+                if (static_cast<size_t>(pos) > cap_sz) {
                     throw_iae(env, "Buffer position exceeds capacity");
                     failed_ = true;
                     return;
                 }
-                remaining_elems_ = std::min(remaining_elems_, (cap_sz - byte_off) / elem_sz_);
+                remaining_elems_ = std::min(remaining_elems_, cap_sz - static_cast<size_t>(pos));
             }
-            ptr_ = static_cast<uint8_t*>(direct) + byte_off;
+            ptr_ = static_cast<uint8_t*>(direct) + static_cast<size_t>(pos) * elem_sz_;
             return;
         }
         if (g_nio.has_array_mid && env->CallBooleanMethod(buf, g_nio.has_array_mid) == JNI_TRUE) {

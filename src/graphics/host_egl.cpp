@@ -404,6 +404,44 @@ void HostEglLayer::load_virtual_configs_locked() {
         configs_.push_back(vc);
         ++idx;
     }
+
+    // Backends such as ANGLE Metal only expose 32-bit RGBA configs (alpha_size=8).
+    // Android apps (e.g. libGDX/Arc GLSurfaceView config choosers) frequently look for
+    // an exact opaque RGBX8888 (8-8-8-0) config with depth >= 16. Synthesize opaque
+    // virtual configs backed by the matching 8-8-8-8 Pbuffer configs; swap readback
+    // already forces alpha=0xFF whenever alpha_size == 0.
+    const bool has_opaque_rgbx_with_depth = std::any_of(
+        configs_.begin(), configs_.end(), [](const VirtualConfig& c) {
+            return c.red_size == 8 && c.green_size == 8 && c.blue_size == 8 &&
+                   c.alpha_size == 0 && c.depth_size >= 16;
+        });
+    if (!has_opaque_rgbx_with_depth) {
+        const size_t base_count = configs_.size();
+        for (size_t i = 0; i < base_count; ++i) {
+            const VirtualConfig src = configs_[i];
+            if (src.red_size != 8 || src.green_size != 8 || src.blue_size != 8 ||
+                src.alpha_size != 8) {
+                continue;
+            }
+            const bool dup = std::any_of(
+                configs_.begin() + static_cast<std::ptrdiff_t>(base_count), configs_.end(),
+                [&](const VirtualConfig& existing) {
+                    return existing.depth_size == src.depth_size &&
+                           existing.stencil_size == src.stencil_size &&
+                           existing.sample_buffers == src.sample_buffers &&
+                           existing.samples == src.samples;
+                });
+            if (dup) continue;
+            VirtualConfig rgbx = src;
+            rgbx.config_id = static_cast<EGLint>(idx);
+            rgbx.logical_handle = reinterpret_cast<EGLConfig>(kConfigHandleMask | idx);
+            rgbx.alpha_size = 0;
+            rgbx.buffer_size = 24;
+            rgbx.native_visual_id = kWindowFormatRgbx8888;
+            configs_.push_back(rgbx);
+            ++idx;
+        }
+    }
 }
 
 bool HostEglLayer::validate_display_locked(EGLDisplay dpy, bool require_init) const {
@@ -597,6 +635,7 @@ EGLBoolean HostEglLayer::egl_choose_config(EGLDisplay dpy,
     EGLint req_r = 0, req_g = 0, req_b = 0, req_a = 0, req_buf = 0;
     EGLint req_depth = 0, req_stencil = 0;
     EGLint req_sb = 0, req_samples = 0;
+    EGLint req_cov_buffers = 0, req_cov_samples = 0;
     EGLint req_surface_type = kEglWindowBit;
     EGLint req_renderable = kEglOpenglEsBit;
     EGLint req_conformant = 0;
@@ -640,6 +679,12 @@ EGLBoolean HostEglLayer::egl_choose_config(EGLDisplay dpy,
                     break;
                 case kEglSamples:
                     if (val != kEglDontCare) req_samples = val;
+                    break;
+                case kEglCoverageBuffersNv:
+                    if (val != kEglDontCare) req_cov_buffers = val;
+                    break;
+                case kEglCoverageSamplesNv:
+                    if (val != kEglDontCare) req_cov_samples = val;
                     break;
                 case kEglSurfaceType:
                     if (val != kEglDontCare) req_surface_type = val;
@@ -695,6 +740,7 @@ EGLBoolean HostEglLayer::egl_choose_config(EGLDisplay dpy,
         }
         if (vc.depth_size < req_depth || vc.stencil_size < req_stencil) continue;
         if (vc.sample_buffers < req_sb || vc.samples < req_samples) continue;
+        if (req_cov_buffers > 0 || req_cov_samples > 0) continue;
         if ((vc.surface_type & req_surface_type) != req_surface_type) continue;
         if ((vc.renderable_type & req_renderable) != req_renderable) continue;
         if (req_conformant != 0 && (vc.conformant & req_conformant) != req_conformant) continue;
@@ -789,6 +835,8 @@ EGLBoolean HostEglLayer::egl_get_config_attrib(EGLDisplay dpy,
         case kEglMaxSwapInterval: *value = vc->max_swap_interval; break;
         case kEglRecordableAndroid: *value = kEglTrue; break;
         case kEglFramebufferTargetAndroid: *value = kEglTrue; break;
+        case kEglCoverageBuffersNv:
+        case kEglCoverageSamplesNv: *value = 0; break;
         default:
             if (!fns_ || !fns_->getConfigAttrib(phys_display_, vc->phys_config, attribute, value)) {
                 return set_error(kEglBadAttribute);
