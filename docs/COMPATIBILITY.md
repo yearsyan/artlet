@@ -60,8 +60,9 @@ Audited by `scripts/audit_framework_jni.py` against the Android 17 (`android-17.
 | `android.opengl` | Core set registered | `EGL10`, `EGL14`, `GLES20`, `GLES30` bridged to host GLES / ANGLE |
 | `android.view` | Runtime Pack + engine JNI | `Surface`, `SurfaceControl`, `SurfaceTexture`, `Choreographer`, `InputQueue`, motion/key events |
 | `android.os` | Runtime Pack + engine JNI | `Parcel`, `Binder`, `MessageQueue`, `SharedMemory`, `Process`, `Debug`, `SystemProperties`, `SELinux` |
-| `android.media` | Audio + optional HW video | `AudioTrack`, `AudioRecord`, `AudioSystem`, and `SoundPool` (15 lazy-registered JNI methods, up to 32 active streams) over SDL3; synchronous AVC/HEVC `MediaCodec` when `ARTLET_HW_VIDEO=ON` (see [MEDIA.md](MEDIA.md)). `MediaExtractor`, `MediaPlayer`, and `MediaDrm` are stubbed or partial |
-| `android.hardware`, `renderscript`, `drm`, `mtp` | Unimplemented | No physical camera, sensor, or hardware DRM passthrough |
+| `android.media` | Audio + `ImageReader` + optional HW video | `AudioTrack`, `AudioRecord`, `AudioSystem`, and `SoundPool` (15 lazy-registered JNI methods, up to 32 active streams) over SDL3; in-memory `ImageReader` (`YUV_420_888`, `JPEG`/`BLOB`, `RGBA_8888`, `PRIVATE`) backed by `HardwareBuffer`; synchronous AVC/HEVC `MediaCodec` when `ARTLET_HW_VIDEO=ON` (see [MEDIA.md](MEDIA.md)). `MediaExtractor`, `MediaPlayer`, and `MediaDrm` are stubbed or partial |
+| `android.hardware` | Simulated Camera2 | In-process `LIMITED`-level Camera2 (`CameraMetadataNative`, `SurfaceUtils`, `ICameraService`/`ICameraDeviceUser`, CameraX compatible) backed by static image or synthetic test-card sources configured via `--device-config` (empty by default). Legacy Camera1, physical webcam passthrough, and physical sensors are unimplemented |
+| `renderscript`, `drm`, `mtp` | Stubbed / Unimplemented | Minimal `RenderScript` stub (`librs_jni` fallback); no hardware DRM or MTP passthrough |
 
 ---
 
@@ -77,8 +78,8 @@ Artlet reuses AOSP host implementations where possible, maps desktop capabilitie
 | Files, Media & SAF | `StorageManager`, `StorageStatsManager`, `DownloadManager`, `MediaStore`, SAF picker | Implemented | SQLite-backed `downloads` (async HTTP) and `media` providers; native SDL3 file dialog on desktop or `ctl picker` in headless mode |
 | Audio, Network & Crypto | `AudioManager`, `ConnectivityManager`, `DnsResolver`, `AndroidKeyStore`, `CookieManager` | Implemented | Audio focus/routing/volume + SDL3 streams; AOSP trust store + OkHttp/WebSocket + `ctl network` fault injection; AES-GCM encrypted local persistence |
 | Web & Hardware Video | `WebView`, `WebStorage`, `MediaCodec` (AVC / HEVC) | Optional | Optional CEF WebView plugin ([WEBVIEW.md](WEBVIEW.md)); optional hardware video codecs ([MEDIA.md](MEDIA.md)) |
-| Virtual Device Profile | `WifiManager`, `LocationManager`, `BluetoothManager`, `BatteryManager`, `PowerManager`, `KeyguardManager`, `UsbManager`, `Build.*` | Simulated | Driven by `--device-config <json>` (or `<data-dir>/device-env.json`) with live `ctl device reload`; defaults to safe empty state without host hardware passthrough |
-| No-Hardware Fallbacks | `TelephonyManager`, `SubscriptionManager`, `SensorManager`, `CameraManager`, `NotificationManager`, `Vibrator`, `JobScheduler`, `AlarmManager` | Contract fallback | No SIM, empty sensor/camera lists, lightweight local or no-op notifications/vibration/jobs |
+| Virtual Device Profile | `WifiManager`, `LocationManager`, `BluetoothManager`, `CameraManager`, `BatteryManager`, `PowerManager`, `KeyguardManager`, `UsbManager`, `Build.*` | Simulated | Driven by `--device-config <json>` (or `<data-dir>/device-env.json`) with live `ctl device reload`; includes `LIMITED`-level Camera2 front/back virtual cameras (`cameras.back` / `cameras.front` with static image or synthetic fallback); defaults to safe empty state without host hardware passthrough |
+| No-Hardware Fallbacks | `TelephonyManager`, `SubscriptionManager`, `SensorManager`, `NotificationManager`, `Vibrator`, `JobScheduler`, `AlarmManager` | Contract fallback | No SIM, empty sensor list, lightweight local or no-op notifications/vibration/jobs |
 | Shortcuts & Routing | `ShortcutManager`, `MediaRouter` | Partial | In-process dynamic shortcut CRUD and default local audio/video routing (no launcher pinning or wireless cast) |
 | Unsupported | Cross-app multi-process IPC, async `MediaCodec` callbacks, physical camera/BLE/GPS passthrough, GMS / Widevine DRM | Unimplemented | — |
 

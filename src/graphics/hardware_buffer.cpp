@@ -179,6 +179,10 @@ void release(Buffer* b) {
     if (b && b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete b;
 }
 
+bool is_uniquely_owned(const Buffer* b) {
+    return b && b->refs.load(std::memory_order_acquire) == 1;
+}
+
 void describe(const Buffer* b, Desc* out) {
     if (b && out) *out = b->desc;
 }

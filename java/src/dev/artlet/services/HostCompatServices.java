@@ -74,6 +74,7 @@ public final class HostCompatServices {
         map.put("android.net.ConnectivityDiagnosticsManager", "connectivity_diagnostics");
         map.put("android.os.health.SystemHealthManager", Context.SYSTEM_HEALTH_SERVICE);
         map.put("android.app.StatusBarManager", "statusbar");
+        map.put("android.hardware.devicestate.DeviceStateManager", "device_state");
         return Collections.unmodifiableMap(map);
     }
 
@@ -650,6 +651,25 @@ public final class HostCompatServices {
                         default: return HostServiceRegistry.UNHANDLED;
                     }
                 });
+
+        final Object defaultDeviceStateInfo = createDefaultDeviceStateInfo();
+        registerOptional("device_state",
+                "android.hardware.devicestate.IDeviceStateManager",
+                (p, m, a) -> {
+                    switch (m.getName()) {
+                        case "getDeviceStateInfo":
+                        case "registerCallback":
+                            return defaultDeviceStateInfo;
+                        case "requestState":
+                        case "cancelStateRequest":
+                        case "requestBaseStateOverride":
+                        case "cancelBaseStateOverride":
+                        case "onStateRequestOverlayDismissed":
+                            return HostServiceRegistry.NO_OP;
+                        default:
+                            return HostServiceRegistry.UNHANDLED;
+                    }
+                });
     }
 
     public static Object create(Context context, String service) {
@@ -767,6 +787,9 @@ public final class HostCompatServices {
                 case "statusbar":
                     return construct("android.app.StatusBarManager",
                             new Class<?>[]{Context.class}, context);
+                case "device_state":
+                    return construct("android.hardware.devicestate.DeviceStateManager",
+                            new Class<?>[0]);
                 default:
                     return null;
             }
@@ -867,6 +890,30 @@ public final class HostCompatServices {
             onError.invoke(cb, type, msg);
         } catch (Throwable ignored) {
             // Best-effort callback when no credential provider is configured.
+        }
+    }
+
+    private static Object createDefaultDeviceStateInfo() {
+        try {
+            Class<?> cfgCls = Class.forName("android.hardware.devicestate.DeviceState$Configuration");
+            Constructor<?> cfgCtor = cfgCls.getDeclaredConstructor(
+                    int.class, String.class, android.util.ArraySet.class, android.util.ArraySet.class);
+            cfgCtor.setAccessible(true);
+            Object cfg = cfgCtor.newInstance(
+                    0, "DEFAULT", new android.util.ArraySet<>(), new android.util.ArraySet<>());
+            Class<?> stateCls = Class.forName("android.hardware.devicestate.DeviceState");
+            Constructor<?> stateCtor = stateCls.getDeclaredConstructor(cfgCls);
+            stateCtor.setAccessible(true);
+            Object state = stateCtor.newInstance(cfg);
+            java.util.ArrayList<Object> supported = new java.util.ArrayList<>(1);
+            supported.add(state);
+            Class<?> infoCls = Class.forName("android.hardware.devicestate.DeviceStateInfo");
+            Constructor<?> infoCtor = infoCls.getDeclaredConstructor(
+                    java.util.ArrayList.class, stateCls, stateCls);
+            infoCtor.setAccessible(true);
+            return infoCtor.newInstance(supported, state, state);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 

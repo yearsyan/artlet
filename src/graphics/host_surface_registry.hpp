@@ -57,6 +57,20 @@ struct FrameSnapshot {
 enum class ChildSurfaceKind {
     SurfaceViewLayer,
     SurfaceTextureProducer,
+    ImageReaderConsumer,
+};
+
+struct CameraSurfaceDesc {
+    uint64_t surface_id = 0;
+    uint64_t generation = 0;
+    ChildSurfaceKind kind = ChildSurfaceKind::SurfaceViewLayer;
+    uint64_t owner_id = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+    int32_t hal_format = 0x22;  // HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED
+    int32_t dataspace = 0;
+    uint64_t usage = 0;
+    bool alive = false;
 };
 
 using ChildSurfaceFrameHook = void (*)(uint64_t surface_id,
@@ -129,6 +143,16 @@ public:
     bool is_surface_valid(uint64_t surface_id) const;
     void* create_java_surface(void* jni_env, uint64_t surface_id) const;
     int64_t get_native_surface_ptr(uint64_t surface_id, int64_t existing_native_ptr) const;
+
+    void set_child_surface_format(uint64_t surface_id,
+                                  int32_t hal_format,
+                                  int32_t dataspace,
+                                  uint64_t usage);
+    bool describe_camera_surface(uint64_t surface_id, CameraSurfaceDesc* out) const;
+    void record_native_surface_ptr(int64_t native_ptr, uint64_t surface_id);
+    bool find_surface_by_native_ptr(int64_t native_ptr,
+                                    uint64_t* out_surface_id,
+                                    uint64_t* out_generation) const;
 
     // Publishes RGBA pixels (top-left origin) through ArtletHostSurface callback & mailbox.
     bool publish_rgba(uint64_t surface_id,
@@ -252,9 +276,11 @@ private:
     uint64_t next_tx_id_ = 100;
     uint64_t next_bbq_id_ = 100;
     uint64_t next_order_ = 1;
+    uint64_t next_surface_generation_ = 1;
     uint64_t child_frames_published_ = 0;
 
     std::unordered_map<uint64_t, std::shared_ptr<ChildSurfaceEntry>> child_surfaces_;
+    mutable std::unordered_map<int64_t, uint64_t> native_ptr_to_surface_id_;
     std::unordered_map<uint64_t, std::shared_ptr<SurfaceControlNode>> surface_controls_;
     std::unordered_map<uint64_t, std::unique_ptr<TransactionState>> transactions_;
     std::deque<std::unique_ptr<Submission>> submitted_;

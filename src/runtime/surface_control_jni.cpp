@@ -483,7 +483,20 @@ jobject bbq_native_get_surface(JNIEnv* env, jclass, jlong ptr, jboolean /*includ
     const uint64_t sid =
         HostSurfaceRegistry::instance().get_bbq_surface_id(static_cast<uint64_t>(ptr));
     if (sid == 0) return nullptr;
-    return static_cast<jobject>(HostSurfaceRegistry::instance().create_java_surface(env, sid));
+    auto surface = static_cast<jobject>(HostSurfaceRegistry::instance().create_java_surface(env, sid));
+    if (surface) {
+        if (jclass s_cls = env->GetObjectClass(surface)) {
+            if (jfieldID fid = env->GetFieldID(s_cls, "mNativeObject", "J")) {
+                const jlong native_ptr = env->GetLongField(surface, fid);
+                if (native_ptr != 0) {
+                    HostSurfaceRegistry::instance().record_native_surface_ptr(native_ptr, sid);
+                }
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(s_cls);
+        }
+    }
+    return surface;
 }
 
 void bbq_native_update(JNIEnv*, jclass, jlong ptr, jlong sc, jlong w, jlong h, jint fmt) {
@@ -843,17 +856,110 @@ jlong surface_native_create_from_st(JNIEnv* env, jclass, jobject st_obj) {
     return static_cast<jlong>(HostSurfaceRegistry::instance().get_native_surface_ptr(sid, 0));
 }
 
+constexpr uint32_t kSurfaceParcelMagic = 0x41535231u;  // "ASR1"
+constexpr uint32_t kSurfaceParcelVersion = 1u;
+
+jmethodID g_surf_ext_release_mid = nullptr;
+jclass g_surf_ext_cls = nullptr;
+
+void surface_native_write_to_parcel(JNIEnv* env, jclass, jlong native_obj, jobject dest) {
+    if (!env || !dest) {
+        if (env) {
+            jclass ex = env->FindClass("java/lang/IllegalArgumentException");
+            if (ex) {
+                env->ThrowNew(ex, "dest parcel must not be null");
+                env->DeleteLocalRef(ex);
+            }
+        }
+        return;
+    }
+    uint64_t sid = 0;
+    uint64_t gen = 0;
+    if (native_obj != 0) {
+        HostSurfaceRegistry::instance().find_surface_by_native_ptr(native_obj, &sid, &gen);
+    }
+    jclass p_cls = env->GetObjectClass(dest);
+    if (!p_cls) return;
+    jmethodID write_int = env->GetMethodID(p_cls, "writeInt", "(I)V");
+    jmethodID write_long = env->GetMethodID(p_cls, "writeLong", "(J)V");
+    env->DeleteLocalRef(p_cls);
+    if (!write_int || !write_long) return;
+    env->CallVoidMethod(dest, write_int, static_cast<jint>(kSurfaceParcelMagic));
+    env->CallVoidMethod(dest, write_int, static_cast<jint>(kSurfaceParcelVersion));
+    env->CallVoidMethod(dest, write_long, static_cast<jlong>(sid));
+    env->CallVoidMethod(dest, write_long, static_cast<jlong>(gen));
+}
+
+jlong surface_native_read_from_parcel(JNIEnv* env, jclass, jlong existing_native_obj, jobject src) {
+    if (!env || !src) {
+        if (env) {
+            jclass ex = env->FindClass("java/lang/IllegalArgumentException");
+            if (ex) {
+                env->ThrowNew(ex, "source parcel must not be null");
+                env->DeleteLocalRef(ex);
+            }
+        }
+        return existing_native_obj;
+    }
+    jclass p_cls = env->GetObjectClass(src);
+    if (!p_cls) return existing_native_obj;
+    jmethodID read_int = env->GetMethodID(p_cls, "readInt", "()I");
+    jmethodID read_long = env->GetMethodID(p_cls, "readLong", "()J");
+    env->DeleteLocalRef(p_cls);
+    if (!read_int || !read_long) return existing_native_obj;
+
+    const uint32_t magic = static_cast<uint32_t>(env->CallIntMethod(src, read_int));
+    const uint32_t version = static_cast<uint32_t>(env->CallIntMethod(src, read_int));
+    if (env->ExceptionCheck()) return existing_native_obj;
+    if (magic != kSurfaceParcelMagic || version != kSurfaceParcelVersion) {
+        jclass ex = env->FindClass("android/os/BadParcelableException");
+        if (ex) {
+            env->ThrowNew(ex, "Invalid Artlet Surface parcel token");
+            env->DeleteLocalRef(ex);
+        }
+        return existing_native_obj;
+    }
+    const uint64_t sid = static_cast<uint64_t>(env->CallLongMethod(src, read_long));
+    const uint64_t gen = static_cast<uint64_t>(env->CallLongMethod(src, read_long));
+    if (env->ExceptionCheck()) return existing_native_obj;
+
+    jlong next_ptr = 0;
+    if (sid != 0) {
+        artlet::gfx::CameraSurfaceDesc desc{};
+        if (HostSurfaceRegistry::instance().describe_camera_surface(sid, &desc) &&
+            desc.alive && desc.generation == gen) {
+            next_ptr = static_cast<jlong>(
+                HostSurfaceRegistry::instance().get_native_surface_ptr(sid, existing_native_obj));
+        }
+    }
+
+    if (existing_native_obj != 0 && existing_native_obj != next_ptr &&
+        g_surf_ext_cls && g_surf_ext_release_mid) {
+        env->CallStaticVoidMethod(g_surf_ext_cls, g_surf_ext_release_mid, existing_native_obj);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    return next_ptr;
+}
+
 bool register_surface_extensions(JNIEnv* env, std::string* /*error*/) {
     jclass cls = env->FindClass("android/view/Surface");
     if (!cls) {
         env->ExceptionClear();
         return true;
     }
+    g_surf_ext_cls = static_cast<jclass>(env->NewGlobalRef(cls));
+    g_surf_ext_release_mid = env->GetStaticMethodID(cls, "nativeRelease", "(J)V");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+
     const JNINativeMethod kMethods[] = {
         make_method("nativeGetFromBlastBufferQueue", "(JJ)J",
                     reinterpret_cast<void*>(&surface_native_get_from_bbq)),
         make_method("nativeCreateFromSurfaceTexture", "(Landroid/graphics/SurfaceTexture;)J",
                     reinterpret_cast<void*>(&surface_native_create_from_st)),
+        make_method("nativeWriteToParcel", "(JLandroid/os/Parcel;)V",
+                    reinterpret_cast<void*>(&surface_native_write_to_parcel)),
+        make_method("nativeReadFromParcel", "(JLandroid/os/Parcel;)J",
+                    reinterpret_cast<void*>(&surface_native_read_from_parcel)),
     };
     for (const auto& m : kMethods) {
         if (env->RegisterNatives(cls, &m, 1) != JNI_OK) {
@@ -1202,7 +1308,12 @@ void shutdown_surface_and_texture_natives(JavaVM* vm) {
     if (env && g_surface_cls_global) {
         env->DeleteGlobalRef(g_surface_cls_global);
     }
+    if (env && g_surf_ext_cls) {
+        env->DeleteGlobalRef(g_surf_ext_cls);
+    }
     g_surface_cls_global = nullptr;
+    g_surf_ext_cls = nullptr;
+    g_surf_ext_release_mid = nullptr;
     g_tv_native_window_fid = nullptr;
 }
 

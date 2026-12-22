@@ -308,7 +308,7 @@ def scan_static_artlet_jni(root: Path) -> tuple[set[tuple[str, str, str]], set[t
     if not rt_dir.is_dir():
         return exact_sigs, name_only
 
-    for cpp in sorted(rt_dir.glob("*.cpp")):
+    for cpp in sorted(rt_dir.rglob("*.cpp")):
         txt = cpp.read_text(encoding="utf-8", errors="replace")
         # 1. JNIEXPORT ... Java_* exports (media_jni_stub.cpp, stats_jni_stub.cpp, etc.)
         for m in re.finditer(r"\bJNIEXPORT\b[^;{]*\b(Java_[A-Za-z0-9_]+)\s*\(", txt):

@@ -114,6 +114,13 @@ add_library(artlet_core STATIC
     src/runtime/debug_process_jni.cpp
     src/runtime/display_capabilities_jni.cpp
     src/runtime/media_capabilities_jni.cpp
+    src/runtime/camera/camera_metadata.cpp
+    src/runtime/camera/camera_metadata_jni.cpp
+    src/runtime/camera/camera_surface_jni.cpp
+    src/runtime/camera/static_frame_source.cpp
+    src/runtime/camera/camera_frame_router.cpp
+    src/runtime/media/image_reader_queue.cpp
+    src/runtime/media/image_reader_jni.cpp
     src/runtime/hardware_buffer_jni.cpp
     src/runtime/media_codec_jni.cpp
     src/runtime/shared_memory_jni.cpp

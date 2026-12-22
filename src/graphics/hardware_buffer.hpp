@@ -24,6 +24,7 @@ ARTLET_GFX_API int supported(const Desc*);
 ARTLET_GFX_API int allocate(const Desc*, Buffer**);
 ARTLET_GFX_API void acquire(Buffer*);
 ARTLET_GFX_API void release(Buffer*);
+ARTLET_GFX_API bool is_uniquely_owned(const Buffer*);
 ARTLET_GFX_API void describe(const Buffer*, Desc*);
 ARTLET_GFX_API int get_id(const Buffer*, uint64_t*);
 ARTLET_GFX_API const void* native_handle(const Buffer*);

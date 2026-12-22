@@ -94,6 +94,18 @@ public final class HostPackageManager extends PackageManager {
         if (FEATURE_BLUETOOTH_LE.equals(name)) {
             return snap.bluetooth.supported && snap.bluetooth.bleSupported;
         }
+        if (FEATURE_CAMERA_ANY.equals(name)) {
+            return snap.cameras.hasAny();
+        }
+        if (FEATURE_CAMERA.equals(name)) {
+            return snap.cameras.hasBack();
+        }
+        if (FEATURE_CAMERA_FRONT.equals(name)) {
+            return snap.cameras.hasFront();
+        }
+        if (FEATURE_CAMERA_AUTOFOCUS.equals(name)) {
+            return snap.cameras.hasBack();
+        }
         return false;
     }
 
@@ -415,6 +427,16 @@ public final class HostPackageManager extends PackageManager {
             if (snap.bluetooth.bleSupported) {
                 addFeature(features, FEATURE_BLUETOOTH_LE);
             }
+        }
+        if (snap.cameras.hasAny()) {
+            addFeature(features, FEATURE_CAMERA_ANY);
+        }
+        if (snap.cameras.hasBack()) {
+            addFeature(features, FEATURE_CAMERA);
+            addFeature(features, FEATURE_CAMERA_AUTOFOCUS);
+        }
+        if (snap.cameras.hasFront()) {
+            addFeature(features, FEATURE_CAMERA_FRONT);
         }
         return features.toArray(new FeatureInfo[0]);
     }

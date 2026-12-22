@@ -2,6 +2,7 @@
 #include "platform/startup_trace.hpp"
 #include "platform/system_properties.hpp"
 #include "runtime/art_jni.hpp"
+#include "runtime/camera/camera_frame_source.hpp"
 #include "runtime/virtual_files_jni.hpp"
 #include "runtime/opengl_jni.hpp"
 #include "shell/shell_host.hpp"
@@ -278,7 +279,7 @@ bool seed_android_system_properties(JNIEnv* env,
         {"ro.product.name", "artlet_" + arch},
         {"ro.product.board", "artlet"},
         {"ro.hardware", "artlet"},
-        {"config.disable_cameraservice", "true"},
+        {"config.disable_cameraservice", "false"},
         {"ro.sf.lcd_density", dpi_str},
         {"persist.sys.locale", "en-US"},
         {"dalvik.vm.heapgrowthlimit", "256m"},
@@ -290,6 +291,11 @@ bool seed_android_system_properties(JNIEnv* env,
         props.emplace_back("ro.product.cpu.abilist32", "");
     }
     apply_device_identity_overrides(data_dir, props);
+    art::camera::CameraSourceRegistry::instance().set_data_dir(data_dir);
+    std::string cam_err;
+    if (!art::camera::CameraSourceRegistry::instance().reload(&cam_err) && !cam_err.empty()) {
+        std::fprintf(stderr, "[Artlet][Camera] Initial device config warning: %s\n", cam_err.c_str());
+    }
 
     for (const auto& [k, v] : props) {
         artlet::platform::set_system_property(k, v);

@@ -47,6 +47,7 @@ struct EglJniRefs {
 
     jclass surface_cls = nullptr;
     jfieldID surface_native_fid = nullptr;
+    jfieldID surface_lock_fid = nullptr;
     jclass surface_texture_cls = nullptr;
     jfieldID st_native_fid = nullptr;
     jclass surface_holder_cls = nullptr;
@@ -997,6 +998,8 @@ bool cache_egl_refs(JNIEnv* env) {
     g_egl_refs.egl10_ctx_fid = safe_fid(g_egl_refs.egl10_ctx_cls, "mEGLContext", "J");
     g_egl_refs.egl10_surf_fid = safe_fid(g_egl_refs.egl10_surf_cls, "mEGLSurface", "J");
     g_egl_refs.surface_native_fid = safe_fid(g_egl_refs.surface_cls, "mNativeObject", "J");
+    g_egl_refs.surface_lock_fid =
+        safe_fid(g_egl_refs.surface_cls, "mLock", "Ljava/lang/Object;");
     g_egl_refs.st_native_fid = safe_fid(g_egl_refs.surface_texture_cls, "mSurfaceTexture", "J");
     g_egl_refs.sh_get_surface_mid =
         safe_mid(g_egl_refs.surface_holder_cls, "getSurface", "()Landroid/view/Surface;");
@@ -1312,6 +1315,62 @@ bool register_egl10_and_gl10(JNIEnv* env) {
 
 void* native_window_from_java(JNIEnv* env, jobject surface) {
     return extract_native_window_from_java(env, surface);
+}
+
+uint64_t surface_id_from_java_surface(JNIEnv* env, jobject surface) {
+    if (!env || !surface || !g_egl_refs.surface_cls ||
+        !env->IsInstanceOf(surface, g_egl_refs.surface_cls) ||
+        !g_egl_refs.anw_from_surface) {
+        return 0;
+    }
+    jobject surf_lock = nullptr;
+    bool monitor_held = false;
+    if (g_egl_refs.surface_lock_fid) {
+        surf_lock = env->GetObjectField(surface, g_egl_refs.surface_lock_fid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            surf_lock = nullptr;
+        }
+        if (surf_lock) {
+            if (env->MonitorEnter(surf_lock) == JNI_OK) {
+                monitor_held = true;
+            } else if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        }
+    }
+
+    uint64_t sid = 0;
+    void* win = g_egl_refs.anw_from_surface(env, surface);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        if (win && g_egl_refs.anw_release) g_egl_refs.anw_release(win);
+        win = nullptr;
+    }
+    if (win) {
+        jlong native_ptr = 0;
+        if (g_egl_refs.surface_native_fid) {
+            native_ptr = env->GetLongField(surface, g_egl_refs.surface_native_fid);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                native_ptr = 0;
+            }
+        }
+        sid = HostSurfaceRegistry::instance().find_surface_id_by_window(win);
+        if (sid != 0 && native_ptr != 0) {
+            HostSurfaceRegistry::instance().record_native_surface_ptr(native_ptr, sid);
+        }
+        if (g_egl_refs.anw_release) g_egl_refs.anw_release(win);
+    }
+
+    if (monitor_held && surf_lock) {
+        env->MonitorExit(surf_lock);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    if (surf_lock) {
+        env->DeleteLocalRef(surf_lock);
+    }
+    return sid;
 }
 
 void set_opengl_native_window_ops(void* (*from_surface)(JNIEnv*, jobject),
