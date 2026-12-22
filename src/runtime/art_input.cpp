@@ -89,7 +89,7 @@ artlet_status_t ArtRuntimeBackend::dispatch_input_tagged(const char* method, con
     }
 
     jboolean ok;
-    if constexpr ((std::is_same_v<Args, const char*> && ...)) {
+    if constexpr (sizeof...(Args) == 1 && (std::is_same_v<Args, const char*> && ...)) {
         jstring text = call.env->NewStringUTF(args...);
         if (call.exception("failed to create input text", error)) return ARTLET_ERR_EXECUTION;
         ok = call.env->CallStaticBooleanMethod(call.cls, mid, text, static_cast<jlong>(seq));
@@ -168,6 +168,114 @@ artlet_status_t ArtRuntimeBackend::text(const std::string& text,
                                           std::string* error) {
     return dispatch_input("dispatchText", "(Ljava/lang/String;J)Z", "text", out_input_seq, error,
                           text.c_str());
+}
+
+artlet_status_t ArtRuntimeBackend::clear_text(uint64_t* out_input_seq, std::string* error) {
+    BootstrapCall call(*this, error);
+    if (!call.env) return call.status;
+    auto mid = call.method("dispatchClearText", "(J)Ljava/lang/String;", error);
+    if (!mid) return ARTLET_ERR_EXECUTION;
+
+    uint64_t seq = 0;
+    {
+        std::lock_guard lock(mu_);
+        seq = ++input_seq_;
+    }
+    bool java_owns_seq = false;
+    struct ClearAckGuard {
+        ArtRuntimeBackend& self;
+        uint64_t seq;
+        bool& java_owns;
+        ~ClearAckGuard() {
+            if (!java_owns) self.on_java_ack_input_seq(seq);
+        }
+    } guard{*this, seq, java_owns_seq};
+
+    auto jres = static_cast<jstring>(
+        call.env->CallStaticObjectMethod(call.cls, mid, static_cast<jlong>(seq)));
+    if (call.exception("exception while dispatching clear-text", error)) {
+        return ARTLET_ERR_EXECUTION;
+    }
+    std::string res = art::to_string(call.env, jres);
+    if (jres) call.env->DeleteLocalRef(jres);
+    if (res == "ok") {
+        java_owns_seq = true;
+        if (out_input_seq) *out_input_seq = seq;
+        return ARTLET_OK;
+    }
+    if (res == "timeout") {
+        if (error) *error = "clear-text dispatch timed out on main Looper";
+        return ARTLET_ERR_TIMEOUT;
+    }
+    if (res == "clear_failed_or_unsupported") {
+        java_owns_seq = true;
+        if (error) *error = "failed to clear text: focused editor is missing, disabled, or does not support clearing";
+        return ARTLET_ERR_EXECUTION;
+    }
+    if (error) {
+        std::lock_guard lock(mu_);
+        if (uncaught_error_count_ > 0 && !last_error_.empty()) {
+            *error = "app uncaught exception: " + last_error_;
+        } else {
+            *error = "clear-text failed: " + (res.empty() ? "unknown error" : res);
+        }
+    }
+    return ARTLET_ERR_EXECUTION;
+}
+
+artlet_status_t ArtRuntimeBackend::ime_action(int32_t action_id,
+                                                uint64_t* out_input_seq,
+                                                std::string* error) {
+    BootstrapCall call(*this, error);
+    if (!call.env) return call.status;
+    auto mid = call.method("dispatchImeAction", "(IJ)Ljava/lang/String;", error);
+    if (!mid) return ARTLET_ERR_EXECUTION;
+
+    uint64_t seq = 0;
+    {
+        std::lock_guard lock(mu_);
+        seq = ++input_seq_;
+    }
+    bool java_owns_seq = false;
+    struct ImeAckGuard {
+        ArtRuntimeBackend& self;
+        uint64_t seq;
+        bool& java_owns;
+        ~ImeAckGuard() {
+            if (!java_owns) self.on_java_ack_input_seq(seq);
+        }
+    } guard{*this, seq, java_owns_seq};
+
+    auto jres = static_cast<jstring>(call.env->CallStaticObjectMethod(
+        call.cls, mid, static_cast<jint>(action_id), static_cast<jlong>(seq)));
+    if (call.exception("exception while dispatching ime-action", error)) {
+        return ARTLET_ERR_EXECUTION;
+    }
+    std::string res = art::to_string(call.env, jres);
+    if (jres) call.env->DeleteLocalRef(jres);
+    if (res == "ok") {
+        java_owns_seq = true;
+        if (out_input_seq) *out_input_seq = seq;
+        return ARTLET_OK;
+    }
+    if (res == "timeout") {
+        if (error) *error = "ime-action dispatch timed out on main Looper";
+        return ARTLET_ERR_TIMEOUT;
+    }
+    if (res == "no_focused_editor_or_unsupported") {
+        java_owns_seq = true;
+        if (error) *error = "ime-action failed: no enabled focused editor or action not handled";
+        return ARTLET_ERR_EXECUTION;
+    }
+    if (error) {
+        std::lock_guard lock(mu_);
+        if (uncaught_error_count_ > 0 && !last_error_.empty()) {
+            *error = "app uncaught exception: " + last_error_;
+        } else {
+            *error = "ime-action failed: " + (res.empty() ? "unknown error" : res);
+        }
+    }
+    return ARTLET_ERR_EXECUTION;
 }
 
 artlet_status_t ArtRuntimeBackend::touch_interactive(TouchAction action,

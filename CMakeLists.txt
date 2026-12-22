@@ -94,7 +94,9 @@ add_library(artlet_core STATIC
     src/graphics/frame_telemetry.cpp
     src/graphics/host_vsync.cpp
     src/graphics/resize_transition.cpp
+    src/graphics/snapshot_image.cpp
     src/agent/json.cpp
+    src/agent/ui_selector.cpp
     src/agent/control_server.cpp
     src/shell/virtual_fs.cpp
     src/shell/virtual_shell.cpp

@@ -64,10 +64,28 @@ std::vector<UiNode> parse_tree_json(const std::string& tree_json) {
         if (!item.is_object()) continue;
         UiNode node;
         node.node_id = item.get("nodeId").as_string();
+        node.parent_id = item.get("parentId").as_string();
         node.test_tag = item.get("testTag").as_string();
+        node.resource_id = item.get("resourceId").as_string();
+        node.content_desc = item.get("contentDesc").as_string();
+        node.hint = item.get("hint").as_string();
+        node.class_name = item.get("className").as_string();
         node.role = item.get("role").as_string("view");
         node.text = item.get("text").as_string();
         node.enabled = item.get("enabled").as_bool(true);
+        node.window_index = static_cast<int32_t>(item.get("windowIndex").as_int(0));
+        node.clickable = item.get("clickable").as_bool(false);
+        node.long_clickable = item.get("longClickable").as_bool(false);
+        node.scrollable = item.get("scrollable").as_bool(false);
+        node.focusable = item.get("focusable").as_bool(false);
+        node.focused = item.get("focused").as_bool(false);
+        node.editable = item.get("editable").as_bool(false);
+        node.checkable = item.get("checkable").as_bool(false);
+        node.checked = item.get("checked").as_bool(false);
+        node.selected = item.get("selected").as_bool(false);
+        node.password = item.get("password").as_bool(false);
+        node.window_touchable = item.get("windowTouchable").as_bool(true);
+        node.window_modal = item.get("windowModal").as_bool(false);
         if (item.has("bounds") && item.get("bounds").is_object()) {
             const auto& b = item.get("bounds");
             node.left = static_cast<int32_t>(b.get("left").as_int(0));
@@ -78,6 +96,10 @@ std::vector<UiNode> parse_tree_json(const std::string& tree_json) {
         if (item.has("actions") && item.get("actions").is_array()) {
             for (const auto& act : item.get("actions").as_array()) {
                 std::string s = act.as_string();
+                if (s == "click") node.clickable = true;
+                else if (s == "long_click") node.long_clickable = true;
+                else if (s == "scroll") node.scrollable = true;
+                else if (s == "set_text") node.editable = true;
                 if (!s.empty()) node.actions.push_back(std::move(s));
             }
         }
@@ -601,6 +623,7 @@ void ArtRuntimeBackend::record_inspection_locked(std::vector<UiNode> nodes) {
     inspected_.meta.timestamp_ns = clock_.monotonic_ns();
     inspected_.meta.buffer = fb_.descriptor();
     inspected_.nodes = std::move(nodes);
+    inspected_.activity_name = activity_name_;
     inspection_error_.clear();
     if (inspect_pixels_) copy_pixels_locked(&inspected_, &inspection_error_);
     ++inspection_count_;
@@ -610,6 +633,14 @@ artlet_status_t ArtRuntimeBackend::snapshot(SnapshotResult* out_snapshot,
                                             std::string* error,
                                             bool include_pixels,
                                             bool unmerged) {
+    return snapshot_with_timeout(out_snapshot, error, include_pixels, unmerged, 5000u);
+}
+
+artlet_status_t ArtRuntimeBackend::snapshot_with_timeout(SnapshotResult* out_snapshot,
+                                                         std::string* error,
+                                                         bool include_pixels,
+                                                         bool unmerged,
+                                                         uint32_t timeout_ms) {
     std::lock_guard serialize(inspection_mu_);
     uint64_t previous_capture;
     {
@@ -626,6 +657,7 @@ artlet_status_t ArtRuntimeBackend::snapshot(SnapshotResult* out_snapshot,
             out_snapshot->meta.buffer = fb_.descriptor();
             out_snapshot->meta.timestamp_ns = clock_.monotonic_ns();
             out_snapshot->nodes = inspected_.nodes;
+            out_snapshot->activity_name = frame_id_ ? inspected_.activity_name : activity_name_;
             if (include_pixels && !copy_pixels_locked(out_snapshot, error)) return ARTLET_ERR_EXECUTION;
             return ARTLET_OK;
         }
@@ -636,13 +668,17 @@ artlet_status_t ArtRuntimeBackend::snapshot(SnapshotResult* out_snapshot,
     // and the main Looper's frame commit both acquire it.
     BootstrapCall call(*this, error);
     if (!call.env) return call.status;
-    auto mid = call.method("captureSnapshot", "(Z)Z", error);
-    if (!mid) return ARTLET_ERR_EXECUTION;
+    auto timed_mid = call.method("captureSnapshot", "(ZI)Z", nullptr);
+    auto legacy_mid = timed_mid ? nullptr : call.method("captureSnapshot", "(Z)Z", error);
+    if (!timed_mid && !legacy_mid) return ARTLET_ERR_EXECUTION;
     {
         std::lock_guard lock(mu_);
         inspect_pixels_ = include_pixels;
     }
-    jboolean ok = call.env->CallStaticBooleanMethod(call.cls, mid, static_cast<jboolean>(unmerged));
+    const jint wait_ms = static_cast<jint>(std::clamp<uint32_t>(timeout_ms > 0 ? timeout_ms : 5000u, 10u, 30000u));
+    jboolean ok = timed_mid
+        ? call.env->CallStaticBooleanMethod(call.cls, timed_mid, static_cast<jboolean>(unmerged), wait_ms)
+        : call.env->CallStaticBooleanMethod(call.cls, legacy_mid, static_cast<jboolean>(unmerged));
     bool threw = call.exception("exception in captureSnapshot", error);
     std::lock_guard lock(mu_);
     inspect_pixels_ = false;
@@ -658,6 +694,7 @@ artlet_status_t ArtRuntimeBackend::snapshot(SnapshotResult* out_snapshot,
     }
     out_snapshot->meta = inspected_.meta;
     out_snapshot->nodes = inspected_.nodes;
+    out_snapshot->activity_name = inspected_.activity_name;
     out_snapshot->shm_owner = std::move(inspected_.shm_owner);
     out_snapshot->shm_fd = out_snapshot->shm_owner.fd();
     return ARTLET_OK;

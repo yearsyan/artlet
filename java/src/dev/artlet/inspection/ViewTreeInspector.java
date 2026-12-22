@@ -2,15 +2,26 @@ package dev.artlet.inspection;
 
 import android.content.res.Resources;
 import android.graphics.Rect;
+import android.text.InputType;
+import android.text.method.PasswordTransformationMethod;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
+import android.webkit.WebView;
+import android.widget.AdapterView;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.Checkable;
+import android.widget.CheckedTextView;
 import android.widget.CompoundButton;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
+import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 
 import java.lang.reflect.Method;
@@ -32,13 +43,57 @@ public final class ViewTreeInspector {
         public final int offsetX;
         public final int offsetY;
         public final int windowIndex;
+        public final boolean touchable;
+        public final boolean modal;
 
         public WindowLayer(View rootView, int offsetX, int offsetY, int windowIndex) {
+            this(rootView, offsetX, offsetY, windowIndex, true, false);
+        }
+
+        public WindowLayer(View rootView,
+                           int offsetX,
+                           int offsetY,
+                           int windowIndex,
+                           boolean touchable,
+                           boolean modal) {
             this.rootView = rootView;
             this.offsetX = offsetX;
             this.offsetY = offsetY;
             this.windowIndex = windowIndex;
+            this.touchable = touchable;
+            this.modal = modal;
         }
+    }
+
+    private static final class NodeAttrs {
+        String nodeId = "";
+        String parentId = "";
+        String testTag = "";
+        String resourceId = "";
+        String contentDesc = "";
+        String hint = "";
+        String className = "";
+        String role = "view";
+        String text = "";
+        int left;
+        int top;
+        int right;
+        int bottom;
+        int windowIndex;
+        boolean windowTouchable = true;
+        boolean windowModal;
+        boolean enabled = true;
+        boolean clickable;
+        boolean longClickable;
+        boolean scrollable;
+        boolean focusable;
+        boolean focused;
+        boolean editable;
+        boolean checkable;
+        boolean checked;
+        boolean selected;
+        boolean password;
+        List<String> actions = List.of();
     }
 
     private ViewTreeInspector() {}
@@ -51,6 +106,9 @@ public final class ViewTreeInspector {
         return dumpTreeJson(layers, false);
     }
 
+    private static final int UNBOUNDED_MIN = Integer.MIN_VALUE / 4;
+    private static final int UNBOUNDED_MAX = Integer.MAX_VALUE / 4;
+
     public static String dumpTreeJson(List<WindowLayer> layers, boolean unmergedCompose) {
         StringBuilder sb = new StringBuilder(4096);
         sb.append('[');
@@ -59,8 +117,10 @@ public final class ViewTreeInspector {
             for (WindowLayer layer : layers) {
                 if (layer != null && layer.rootView != null) {
                     walkView(layer.rootView, layer.offsetX, layer.offsetY,
-                            layer.offsetX, layer.offsetY, layer.windowIndex,
-                            unmergedCompose, emittedCount, sb);
+                            layer.offsetX, layer.offsetY,
+                            UNBOUNDED_MIN, UNBOUNDED_MIN, UNBOUNDED_MAX, UNBOUNDED_MAX,
+                            layer.windowIndex, layer.touchable, layer.modal,
+                            "", unmergedCompose, emittedCount, sb);
                 }
             }
         }
@@ -73,7 +133,14 @@ public final class ViewTreeInspector {
                                  int offsetY,
                                  int windowOffsetX,
                                  int windowOffsetY,
+                                 int clipLeft,
+                                 int clipTop,
+                                 int clipRight,
+                                 int clipBottom,
                                  int windowIndex,
+                                 boolean windowTouchable,
+                                 boolean windowModal,
+                                 String parentId,
                                  boolean unmergedCompose,
                                  int[] emittedCount,
                                  StringBuilder sb) {
@@ -86,15 +153,86 @@ public final class ViewTreeInspector {
         int right = left + view.getWidth();
         int bottom = top + view.getHeight();
 
-        String testTag = resolveTestTag(view);
+        int visLeft = Math.max(left, clipLeft);
+        int visTop = Math.max(top, clipTop);
+        int visRight = Math.min(right, clipRight);
+        int visBottom = Math.min(bottom, clipBottom);
+        boolean clippedOut = (right > left && bottom > top) && (visRight <= visLeft || visBottom <= visTop);
+        if (clippedOut) {
+            if (!(view instanceof ViewGroup) || ((ViewGroup) view).getClipChildren()) {
+                return;
+            }
+            ViewGroup vg = (ViewGroup) view;
+            int childOffsetX = left - view.getScrollX();
+            int childOffsetY = top - view.getScrollY();
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View child = vg.getChildAt(i);
+                if (child != null) {
+                    walkView(child, childOffsetX, childOffsetY, windowOffsetX, windowOffsetY,
+                            clipLeft, clipTop, clipRight, clipBottom,
+                            windowIndex, windowTouchable, windowModal,
+                            parentId, unmergedCompose, emittedCount, sb);
+                }
+            }
+            return;
+        }
+        int emitLeft = (right > left && bottom > top) ? visLeft : left;
+        int emitTop = (right > left && bottom > top) ? visTop : top;
+        int emitRight = (right > left && bottom > top) ? visRight : right;
+        int emitBottom = (right > left && bottom > top) ? visBottom : bottom;
+
+        String resourceId = resolveResourceId(view);
+        String resourceEntryName = extractResourceEntryName(resourceId);
+        String contentDesc = resolveContentDesc(view);
+        String testTag = resolveTestTag(view, contentDesc, resourceEntryName);
         String role = resolveRole(view);
-        String text = resolveText(view);
+        String text = resolveText(view, contentDesc);
+        String hint = resolveHint(view);
+
         boolean clickable = view.isClickable() || view.hasOnClickListeners();
-        List<String> actions = clickable ? List.of("click") : List.of();
+        boolean longClickable = view.isLongClickable();
+        boolean editable = isEditableView(view);
+        boolean scrollable = isScrollableView(view);
+        boolean checkable = isCheckableView(view);
+        boolean checked = checkable && ((Checkable) view).isChecked();
+
+        List<String> actions = new ArrayList<>(4);
+        if (clickable) actions.add("click");
+        if (longClickable) actions.add("long_click");
+        if (editable) actions.add("set_text");
+        if (scrollable) actions.add("scroll");
 
         String nodeId = (windowIndex == 0 ? "view:" : ("win" + windowIndex + ":view:")) + emittedCount[0];
-        emitNode(sb, emittedCount, nodeId, testTag, role, text, left, top, right, bottom,
-                view.isEnabled(), actions);
+        NodeAttrs attrs = new NodeAttrs();
+        attrs.nodeId = nodeId;
+        attrs.parentId = parentId != null ? parentId : "";
+        attrs.testTag = testTag;
+        attrs.resourceId = resourceId;
+        attrs.contentDesc = contentDesc;
+        attrs.hint = hint;
+        attrs.className = view.getClass().getName();
+        attrs.role = role;
+        attrs.text = text;
+        attrs.left = emitLeft;
+        attrs.top = emitTop;
+        attrs.right = emitRight;
+        attrs.bottom = emitBottom;
+        attrs.windowIndex = windowIndex;
+        attrs.windowTouchable = windowTouchable;
+        attrs.windowModal = windowModal;
+        attrs.enabled = view.isEnabled();
+        attrs.clickable = clickable;
+        attrs.longClickable = longClickable;
+        attrs.scrollable = scrollable;
+        attrs.focusable = view.isFocusable();
+        attrs.focused = view.isFocused();
+        attrs.editable = editable;
+        attrs.checkable = checkable;
+        attrs.checked = checked;
+        attrs.selected = view.isSelected();
+        attrs.password = isPasswordView(view);
+        attrs.actions = actions;
+        emitNode(sb, emittedCount, attrs);
 
         // ClassLoader-isolated Compose SemanticsOwner bridge: SemanticsNode.getBoundsInRoot()
         // is relative to AndroidComposeView's own (0, 0), so shifting by (left, top) yields
@@ -104,22 +242,50 @@ public final class ViewTreeInspector {
         boolean walkedCompose = false;
         Object semanticsOwner = tryGetComposeSemanticsOwner(view);
         if (semanticsOwner != null) {
-            walkedCompose = walkComposeSemanticsOwner(semanticsOwner, left, top, windowIndex,
-                    unmergedCompose, emittedCount, sb);
+            walkedCompose = walkComposeSemanticsOwner(semanticsOwner, left, top,
+                    emitLeft, emitTop, emitRight, emitBottom, windowIndex,
+                    windowTouchable, windowModal, nodeId, unmergedCompose, emittedCount, sb);
         }
         if (!walkedCompose) {
-            walkAccessibilityNodeProvider(view, left, top, windowIndex, emittedCount, sb);
+            walkAccessibilityNodeProvider(view, left, top,
+                    emitLeft, emitTop, emitRight, emitBottom, windowIndex,
+                    windowTouchable, windowModal, nodeId, emittedCount, sb);
         }
 
         if (view instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) view;
+            int childClipLeft = clipLeft;
+            int childClipTop = clipTop;
+            int childClipRight = clipRight;
+            int childClipBottom = clipBottom;
+            if (vg.getClipChildren() && right > left && bottom > top) {
+                int cL = left;
+                int cT = top;
+                int cR = right;
+                int cB = bottom;
+                if (vg.getClipToPadding()) {
+                    cL += view.getPaddingLeft();
+                    cT += view.getPaddingTop();
+                    cR -= view.getPaddingRight();
+                    cB -= view.getPaddingBottom();
+                }
+                childClipLeft = Math.max(childClipLeft, cL);
+                childClipTop = Math.max(childClipTop, cT);
+                childClipRight = Math.min(childClipRight, cR);
+                childClipBottom = Math.min(childClipBottom, cB);
+                if (childClipRight <= childClipLeft || childClipBottom <= childClipTop) {
+                    return;
+                }
+            }
             int childOffsetX = left - view.getScrollX();
             int childOffsetY = top - view.getScrollY();
             for (int i = 0; i < vg.getChildCount(); i++) {
                 View child = vg.getChildAt(i);
                 if (child != null) {
                     walkView(child, childOffsetX, childOffsetY, windowOffsetX, windowOffsetY,
-                            windowIndex, unmergedCompose, emittedCount, sb);
+                            childClipLeft, childClipTop, childClipRight, childClipBottom,
+                            windowIndex, windowTouchable, windowModal,
+                            nodeId, unmergedCompose, emittedCount, sb);
                 }
             }
         }
@@ -141,7 +307,14 @@ public final class ViewTreeInspector {
     private static boolean walkComposeSemanticsOwner(Object semanticsOwner,
                                                      int hostOffsetX,
                                                      int hostOffsetY,
+                                                     int clipLeft,
+                                                     int clipTop,
+                                                     int clipRight,
+                                                     int clipBottom,
                                                      int windowIndex,
+                                                     boolean windowTouchable,
+                                                     boolean windowModal,
+                                                     String hostNodeId,
                                                      boolean unmerged,
                                                      int[] emittedCount,
                                                      StringBuilder sb) {
@@ -160,7 +333,10 @@ public final class ViewTreeInspector {
             }
             Object rootNode = rootMethod.invoke(semanticsOwner);
             if (rootNode != null) {
-                walkComposeNode(rootNode, hostOffsetX, hostOffsetY, windowIndex, unmerged, emittedCount, sb);
+                walkComposeNode(rootNode, hostOffsetX, hostOffsetY,
+                        clipLeft, clipTop, clipRight, clipBottom, windowIndex,
+                        windowTouchable, windowModal, hostNodeId,
+                        unmerged, emittedCount, sb);
                 return true;
             }
         } catch (NoSuchMethodException ignored) {
@@ -192,7 +368,14 @@ public final class ViewTreeInspector {
     private static void walkAccessibilityNodeProvider(View view,
                                                       int hostOffsetX,
                                                       int hostOffsetY,
+                                                      int clipLeft,
+                                                      int clipTop,
+                                                      int clipRight,
+                                                      int clipBottom,
                                                       int windowIndex,
+                                                      boolean windowTouchable,
+                                                      boolean windowModal,
+                                                      String hostNodeId,
                                                       int[] emittedCount,
                                                       StringBuilder sb) {
         AccessibilityNodeProvider provider;
@@ -221,7 +404,9 @@ public final class ViewTreeInspector {
             Set<Integer> visited = new HashSet<>();
             visited.add(AccessibilityNodeProvider.HOST_VIEW_ID);
             walkA11yVirtualChildren(provider, root, hostOffsetX, hostOffsetY, shiftX, shiftY,
-                    windowIndex, 0, visited, emittedCount, sb);
+                    clipLeft, clipTop, clipRight, clipBottom,
+                    windowIndex, windowTouchable, windowModal, hostNodeId, hostNodeId, 0,
+                    visited, emittedCount, sb);
         } catch (Throwable t) {
             System.err.println("[Artlet][A11yInspector] Warning walking AccessibilityNodeProvider: " + t);
         }
@@ -233,7 +418,15 @@ public final class ViewTreeInspector {
                                                 int hostOffsetY,
                                                 int shiftX,
                                                 int shiftY,
+                                                int clipLeft,
+                                                int clipTop,
+                                                int clipRight,
+                                                int clipBottom,
                                                 int windowIndex,
+                                                boolean windowTouchable,
+                                                boolean windowModal,
+                                                String hostNodeId,
+                                                String parentId,
                                                 int depth,
                                                 Set<Integer> visited,
                                                 int[] emittedCount,
@@ -269,42 +462,93 @@ public final class ViewTreeInspector {
             } else if (shiftX != 0 || shiftY != 0) {
                 rect.offset(shiftX, shiftY);
             }
+            int visLeft = Math.max(rect.left, clipLeft);
+            int visTop = Math.max(rect.top, clipTop);
+            int visRight = Math.min(rect.right, clipRight);
+            int visBottom = Math.min(rect.bottom, clipBottom);
 
-            String testTag = child.getViewIdResourceName() != null ? child.getViewIdResourceName() : "";
+            String resourceId = sanitizeResourceName(child.getViewIdResourceName());
             CharSequence txt = child.getText();
             CharSequence desc = child.getContentDescription();
-            String text = (txt != null && txt.length() > 0)
+            CharSequence hintCs = child.getHintText();
+            CharSequence cls = child.getClassName();
+            String contentDesc = desc != null ? desc.toString() : "";
+            String text = (txt != null)
                     ? txt.toString()
-                    : (desc != null ? desc.toString() : "");
+                    : (child.isEditable() ? "" : contentDesc);
+            String hint = hintCs != null ? hintCs.toString() : "";
+            String className = cls != null ? cls.toString() : "";
 
             List<String> actions = new ArrayList<>();
             boolean clickable = child.isClickable();
+            boolean longClickable = child.isLongClickable();
             boolean scrollable = child.isScrollable();
             boolean editable = child.isEditable();
             for (AccessibilityNodeInfo.AccessibilityAction act : child.getActionList()) {
                 int aid = act.getId();
                 if (aid == AccessibilityNodeInfo.ACTION_CLICK) clickable = true;
+                else if (aid == AccessibilityNodeInfo.ACTION_LONG_CLICK) longClickable = true;
                 else if (aid == AccessibilityNodeInfo.ACTION_SET_TEXT) editable = true;
                 else if (aid == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
                         || aid == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) scrollable = true;
             }
             if (clickable) actions.add("click");
+            if (longClickable) actions.add("long_click");
             if (editable) actions.add("set_text");
             if (scrollable) actions.add("scroll");
 
+            boolean checkable = child.isCheckable();
+            boolean checked = child.isChecked();
+            boolean selected = child.isSelected();
+            boolean focusable = child.isFocusable();
+            boolean focused = child.isFocused();
+            boolean password = child.isPassword();
+
             String role = resolveA11yRole(child, clickable, editable, text);
-            boolean meaningful = !testTag.isEmpty() || !text.isEmpty() || !actions.isEmpty()
-                    || child.isHeading() || child.isCheckable();
-            if (meaningful && rect.right > rect.left && rect.bottom > rect.top
+            boolean meaningful = !resourceId.isEmpty() || !text.isEmpty() || !contentDesc.isEmpty()
+                    || !hint.isEmpty() || !actions.isEmpty() || child.isHeading()
+                    || checkable || selected || focused;
+            String childParentId = parentId;
+            if (meaningful && visRight > visLeft && visBottom > visTop
                     && child.isVisibleToUser()) {
-                String nodeId = "a11y:" + windowIndex + ":" + virtualId;
-                emitNode(sb, emittedCount, nodeId, testTag, role, text,
-                        rect.left, rect.top, rect.right, rect.bottom,
-                        child.isEnabled(), actions);
+                String nodeId = "a11y:" + hostNodeId + ":" + virtualId;
+                NodeAttrs attrs = new NodeAttrs();
+                attrs.nodeId = nodeId;
+                attrs.parentId = parentId != null ? parentId : "";
+                attrs.testTag = !resourceId.isEmpty() ? resourceId : contentDesc;
+                attrs.resourceId = resourceId;
+                attrs.contentDesc = contentDesc;
+                attrs.hint = hint;
+                attrs.className = className;
+                attrs.role = role;
+                attrs.text = text;
+                attrs.left = visLeft;
+                attrs.top = visTop;
+                attrs.right = visRight;
+                attrs.bottom = visBottom;
+                attrs.windowIndex = windowIndex;
+                attrs.windowTouchable = windowTouchable;
+                attrs.windowModal = windowModal;
+                attrs.enabled = child.isEnabled();
+                attrs.clickable = clickable;
+                attrs.longClickable = longClickable;
+                attrs.scrollable = scrollable;
+                attrs.focusable = focusable;
+                attrs.focused = focused;
+                attrs.editable = editable;
+                attrs.checkable = checkable;
+                attrs.checked = checked;
+                attrs.selected = selected;
+                attrs.password = password;
+                attrs.actions = actions;
+                emitNode(sb, emittedCount, attrs);
+                childParentId = nodeId;
             }
 
             walkA11yVirtualChildren(provider, child, hostOffsetX, hostOffsetY, shiftX, shiftY,
-                    windowIndex, depth + 1, visited, emittedCount, sb);
+                    clipLeft, clipTop, clipRight, clipBottom,
+                    windowIndex, windowTouchable, windowModal, hostNodeId, childParentId,
+                    depth + 1, visited, emittedCount, sb);
         }
     }
 
@@ -330,7 +574,14 @@ public final class ViewTreeInspector {
     private static void walkComposeNode(Object node,
                                         int hostOffsetX,
                                         int hostOffsetY,
+                                        int clipLeft,
+                                        int clipTop,
+                                        int clipRight,
+                                        int clipBottom,
                                         int windowIndex,
+                                        boolean windowTouchable,
+                                        boolean windowModal,
+                                        String parentId,
                                         boolean unmerged,
                                         int[] emittedCount,
                                         StringBuilder sb) throws Exception {
@@ -353,9 +604,20 @@ public final class ViewTreeInspector {
         String testTag = "";
         StringBuilder textBuilder = new StringBuilder();
         String contentDesc = "";
+        String hint = "";
         String explicitRole = "";
         boolean isHeading = false;
         boolean enabled = true;
+        boolean clickable = false;
+        boolean longClickable = false;
+        boolean scrollable = false;
+        boolean focusable = false;
+        boolean focused = false;
+        boolean editable = false;
+        boolean checkable = false;
+        boolean checked = false;
+        boolean selected = false;
+        boolean password = false;
         List<String> actions = new ArrayList<>();
 
         Object config = nodeCls.getMethod("getConfig").invoke(node);
@@ -390,6 +652,7 @@ public final class ViewTreeInspector {
                         }
                         break;
                     case "EditableText":
+                        editable = true;
                         if (valObj != null && textBuilder.length() == 0) {
                             textBuilder.append(valObj.toString());
                         }
@@ -408,6 +671,10 @@ public final class ViewTreeInspector {
                             contentDesc = valObj.toString();
                         }
                         break;
+                    case "Placeholder":
+                    case "Hint":
+                        if (valObj != null) hint = valObj.toString();
+                        break;
                     case "Role":
                         if (valObj != null) {
                             explicitRole = normalizeComposeRole(valObj.toString());
@@ -419,14 +686,40 @@ public final class ViewTreeInspector {
                     case "Disabled":
                         enabled = false;
                         break;
+                    case "ToggleableState":
+                        checkable = true;
+                        if (valObj != null) {
+                            checked = "On".equalsIgnoreCase(valObj.toString());
+                        }
+                        break;
+                    case "Selected":
+                        selected = Boolean.TRUE.equals(valObj);
+                        break;
+                    case "Focused":
+                        focusable = true;
+                        focused = Boolean.TRUE.equals(valObj);
+                        break;
+                    case "RequestFocus":
+                        focusable = true;
+                        break;
+                    case "Password":
+                        password = true;
+                        break;
                     case "OnClick":
+                        clickable = true;
                         if (!actions.contains("click")) actions.add("click");
                         break;
+                    case "OnLongClick":
+                        longClickable = true;
+                        if (!actions.contains("long_click")) actions.add("long_click");
+                        break;
                     case "SetText":
+                        editable = true;
                         if (!actions.contains("set_text")) actions.add("set_text");
                         break;
                     case "ScrollBy":
                     case "ScrollToIndex":
+                        scrollable = true;
                         if (!actions.contains("scroll")) actions.add("scroll");
                         break;
                     case "Dismiss":
@@ -438,15 +731,18 @@ public final class ViewTreeInspector {
             }
         }
 
-        String text = textBuilder.length() > 0 ? textBuilder.toString() : contentDesc;
+        String text = editable ? textBuilder.toString()
+                : (textBuilder.length() > 0 ? textBuilder.toString() : contentDesc);
         String role;
         if (!explicitRole.isEmpty()) {
             role = explicitRole;
         } else if (isHeading) {
             role = "heading";
-        } else if (actions.contains("set_text")) {
+        } else if (editable || actions.contains("set_text")) {
             role = "edit_text";
-        } else if (actions.contains("click")) {
+        } else if (checkable) {
+            role = "checkbox";
+        } else if (clickable || actions.contains("click")) {
             role = "button";
         } else if (!text.isEmpty()) {
             role = "text";
@@ -454,12 +750,47 @@ public final class ViewTreeInspector {
             role = "compose_node";
         }
 
-        boolean meaningful = !testTag.isEmpty() || !text.isEmpty() || !actions.isEmpty()
-                || !explicitRole.isEmpty() || isHeading;
-        if (meaningful && right > left && bottom > top) {
+        int visLeft = Math.max(left, clipLeft);
+        int visTop = Math.max(top, clipTop);
+        int visRight = Math.min(right, clipRight);
+        int visBottom = Math.min(bottom, clipBottom);
+
+        boolean meaningful = !testTag.isEmpty() || !text.isEmpty() || !contentDesc.isEmpty()
+                || !hint.isEmpty() || !actions.isEmpty() || !explicitRole.isEmpty() || isHeading
+                || checkable || selected || focused || editable;
+        String childParentId = parentId;
+        if (meaningful && visRight > visLeft && visBottom > visTop) {
             String nodeId = "compose:" + windowIndex + ":" + id;
-            emitNode(sb, emittedCount, nodeId, testTag, role, text, left, top, right, bottom,
-                    enabled, actions);
+            NodeAttrs attrs = new NodeAttrs();
+            attrs.nodeId = nodeId;
+            attrs.parentId = parentId != null ? parentId : "";
+            attrs.testTag = testTag;
+            attrs.contentDesc = contentDesc;
+            attrs.hint = hint;
+            attrs.className = "androidx.compose.ui.semantics.SemanticsNode";
+            attrs.role = role;
+            attrs.text = text;
+            attrs.left = visLeft;
+            attrs.top = visTop;
+            attrs.right = visRight;
+            attrs.bottom = visBottom;
+            attrs.windowIndex = windowIndex;
+            attrs.windowTouchable = windowTouchable;
+            attrs.windowModal = windowModal;
+            attrs.enabled = enabled;
+            attrs.clickable = clickable;
+            attrs.longClickable = longClickable;
+            attrs.scrollable = scrollable;
+            attrs.focusable = focusable || editable;
+            attrs.focused = focused;
+            attrs.editable = editable;
+            attrs.checkable = checkable;
+            attrs.checked = checked;
+            attrs.selected = selected;
+            attrs.password = password;
+            attrs.actions = actions;
+            emitNode(sb, emittedCount, attrs);
+            childParentId = nodeId;
         }
 
         // Recurse into children.
@@ -477,7 +808,9 @@ public final class ViewTreeInspector {
         if (childrenObj instanceof List<?>) {
             for (Object child : (List<?>) childrenObj) {
                 if (child != null) {
-                    walkComposeNode(child, hostOffsetX, hostOffsetY, windowIndex,
+                    walkComposeNode(child, hostOffsetX, hostOffsetY,
+                            clipLeft, clipTop, clipRight, clipBottom, windowIndex,
+                            windowTouchable, windowModal, childParentId,
                             unmerged, emittedCount, sb);
                 }
             }
@@ -498,83 +831,213 @@ public final class ViewTreeInspector {
 
     private static void emitNode(StringBuilder sb,
                                  int[] emittedCount,
-                                 String nodeId,
-                                 String testTag,
-                                 String role,
-                                 String text,
-                                 int left,
-                                 int top,
-                                 int right,
-                                 int bottom,
-                                 boolean enabled,
-                                 List<String> actions) {
+                                 NodeAttrs a) {
         if (emittedCount[0]++ > 0) {
             sb.append(',');
         }
         sb.append('{');
         sb.append("\"nodeId\":");
-        appendJsonString(sb, nodeId);
+        appendJsonString(sb, a.nodeId);
+        if (a.parentId != null && !a.parentId.isEmpty()) {
+            sb.append(",\"parentId\":");
+            appendJsonString(sb, a.parentId);
+        }
         sb.append(",\"testTag\":");
-        appendJsonString(sb, testTag);
+        appendJsonString(sb, a.testTag);
+        if (a.resourceId != null && !a.resourceId.isEmpty()) {
+            sb.append(",\"resourceId\":");
+            appendJsonString(sb, a.resourceId);
+        }
+        if (a.contentDesc != null && !a.contentDesc.isEmpty()) {
+            sb.append(",\"contentDesc\":");
+            appendJsonString(sb, a.contentDesc);
+        }
+        if (a.hint != null && !a.hint.isEmpty()) {
+            sb.append(",\"hint\":");
+            appendJsonString(sb, a.hint);
+        }
+        if (a.className != null && !a.className.isEmpty()) {
+            sb.append(",\"className\":");
+            appendJsonString(sb, a.className);
+        }
         sb.append(",\"role\":");
-        appendJsonString(sb, role);
+        appendJsonString(sb, a.role);
         sb.append(",\"text\":");
-        appendJsonString(sb, text);
-        sb.append(",\"bounds\":{\"left\":").append(left)
-                .append(",\"top\":").append(top)
-                .append(",\"right\":").append(right)
-                .append(",\"bottom\":").append(bottom)
-                .append("},\"enabled\":").append(enabled ? "true" : "false")
-                .append(",\"actions\":[");
-        for (int i = 0; i < actions.size(); i++) {
+        appendJsonString(sb, a.text);
+        sb.append(",\"bounds\":{\"left\":").append(a.left)
+                .append(",\"top\":").append(a.top)
+                .append(",\"right\":").append(a.right)
+                .append(",\"bottom\":").append(a.bottom)
+                .append("},\"enabled\":").append(a.enabled ? "true" : "false");
+        if (a.windowIndex > 0) {
+            sb.append(",\"windowIndex\":").append(a.windowIndex);
+        }
+        if (!a.windowTouchable) {
+            sb.append(",\"windowTouchable\":false");
+        }
+        if (a.windowModal && a.windowIndex > 0) {
+            sb.append(",\"windowModal\":true");
+        }
+        if (a.clickable) sb.append(",\"clickable\":true");
+        if (a.longClickable) sb.append(",\"longClickable\":true");
+        if (a.scrollable) sb.append(",\"scrollable\":true");
+        if (a.focusable) sb.append(",\"focusable\":true");
+        if (a.focused) sb.append(",\"focused\":true");
+        if (a.editable) sb.append(",\"editable\":true");
+        if (a.checkable) {
+            sb.append(",\"checkable\":true,\"checked\":").append(a.checked ? "true" : "false");
+        } else if (a.checked) {
+            sb.append(",\"checked\":true");
+        }
+        if (a.selected) sb.append(",\"selected\":true");
+        if (a.password) sb.append(",\"password\":true");
+        sb.append(",\"actions\":[");
+        for (int i = 0; i < a.actions.size(); i++) {
             if (i > 0) sb.append(',');
-            appendJsonString(sb, actions.get(i));
+            appendJsonString(sb, a.actions.get(i));
         }
         sb.append("]}");
     }
 
-    private static String resolveTestTag(View view) {
-        Object tag = view.getTag();
-        if (tag instanceof String && !((String) tag).isEmpty()) {
-            return (String) tag;
+    private static String sanitizeResourceName(String name) {
+        if (name == null || name.isEmpty()) return "";
+        if ("0_resource_name_obfuscated".equals(name) || name.endsWith("/0_resource_name_obfuscated")) {
+            return "";
         }
-        CharSequence desc = view.getContentDescription();
-        if (desc != null && desc.length() > 0) {
-            return desc.toString();
-        }
+        return name;
+    }
+
+    private static String extractResourceEntryName(String qualifiedName) {
+        if (qualifiedName == null || qualifiedName.isEmpty()) return "";
+        int slash = qualifiedName.lastIndexOf('/');
+        return slash >= 0 && slash + 1 < qualifiedName.length()
+                ? qualifiedName.substring(slash + 1)
+                : qualifiedName;
+    }
+
+    private static String resolveResourceId(View view) {
         int id = view.getId();
         // View.generateViewId() allocates the low 24 bits only. These IDs
         // never refer to packaged resources; probing them logs on every frame.
         if (id != View.NO_ID && (id & 0xff000000) != 0 && view.getResources() != null) {
             try {
-                return view.getResources().getResourceEntryName(id);
+                return sanitizeResourceName(view.getResources().getResourceName(id));
             } catch (Resources.NotFoundException ignored) {
-                // Fall through to empty testTag.
+                // Fall through to empty resourceId.
             }
         }
         return "";
     }
 
+    private static String resolveContentDesc(View view) {
+        CharSequence desc = view.getContentDescription();
+        return desc != null ? desc.toString() : "";
+    }
+
+    private static String resolveHint(View view) {
+        if (view instanceof TextView) {
+            CharSequence hint = ((TextView) view).getHint();
+            if (hint != null) {
+                return hint.toString();
+            }
+        }
+        return "";
+    }
+
+    private static String resolveTestTag(View view, String contentDesc, String resourceId) {
+        Object tag = view.getTag();
+        if (tag instanceof String && !((String) tag).isEmpty()) {
+            return (String) tag;
+        }
+        if (contentDesc != null && !contentDesc.isEmpty()) {
+            return contentDesc;
+        }
+        return resourceId != null ? resourceId : "";
+    }
+
+    private static boolean isCheckableView(View view) {
+        if (!(view instanceof Checkable)) return false;
+        if (view instanceof CompoundButton || view instanceof CheckedTextView) return true;
+        if (view instanceof Button) {
+            // MaterialButton implements Checkable even when checkable=false (e.g. Dialog OK/Cancel).
+            try {
+                Method m = view.getClass().getMethod("isCheckable");
+                Object res = m.invoke(view);
+                if (res instanceof Boolean) return (Boolean) res;
+            } catch (Throwable ignored) {
+                return ((Checkable) view).isChecked();
+            }
+        }
+        return true;
+    }
+
+    private static boolean isEditableView(View view) {
+        if (view instanceof EditText) return true;
+        try {
+            return view.onCheckIsTextEditor();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isScrollableView(View view) {
+        try {
+            return view.canScrollVertically(1) || view.canScrollVertically(-1)
+                    || view.canScrollHorizontally(1) || view.canScrollHorizontally(-1);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isPasswordView(View view) {
+        if (!(view instanceof TextView)) return false;
+        TextView tv = (TextView) view;
+        if (tv.getTransformationMethod() instanceof PasswordTransformationMethod) {
+            return true;
+        }
+        int inputType = tv.getInputType();
+        int cls = inputType & InputType.TYPE_MASK_CLASS;
+        int variation = inputType & InputType.TYPE_MASK_VARIATION;
+        if (cls == InputType.TYPE_CLASS_TEXT) {
+            return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+        }
+        if (cls == InputType.TYPE_CLASS_NUMBER) {
+            return variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD;
+        }
+        return false;
+    }
+
     private static String resolveRole(View view) {
         if (view instanceof CheckBox) return "checkbox";
+        if (view instanceof RadioButton) return "radio_button";
         if (view instanceof CompoundButton) return "switch";
         if (view instanceof Button) return "button";
         if (view instanceof EditText) return "edit_text";
         if (view instanceof TextView) return "text";
         if (view instanceof ImageView) return "image";
+        if (view instanceof SeekBar) return "slider";
+        if (view instanceof ProgressBar) return "progress";
+        if (view instanceof WebView) return "web_view";
+        if (view instanceof ScrollView || view instanceof HorizontalScrollView) return "scroll_view";
+        if (view instanceof AdapterView) return "list";
+        String simpleName = view.getClass().getSimpleName();
+        if (simpleName.contains("RecyclerView") || simpleName.contains("ListView")) return "list";
+        if (simpleName.contains("NestedScrollView") || simpleName.contains("ScrollView")) return "scroll_view";
+        if (simpleName.contains("TabView") || simpleName.equals("Tab")) return "tab";
         if (view instanceof ViewGroup) return "container";
         return "view";
     }
 
-    private static String resolveText(View view) {
+    private static String resolveText(View view, String contentDesc) {
         if (view instanceof TextView) {
             CharSequence cs = ((TextView) view).getText();
             if (cs != null) {
                 return cs.toString();
             }
         }
-        CharSequence desc = view.getContentDescription();
-        return desc != null ? desc.toString() : "";
+        return contentDesc != null ? contentDesc : "";
     }
 
     private static void appendJsonString(StringBuilder sb, String s) {

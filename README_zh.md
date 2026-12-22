@@ -33,13 +33,15 @@ curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/instal
 # 启动桌面窗口运行 APK（CI 或无界面环境可加 --headless）
 artlet --apk app.apk --data-dir ./run1
 
-# 在另一个终端查询状态、读取 UI 树、触发交互并截图
+# 在另一个终端查询状态、读取精简 UI 树、生成标注截图并触发条件等待与交互
 artlet ctl --data-dir ./run1 status
-artlet ctl --data-dir ./run1 tree
-artlet ctl --data-dir ./run1 tap --tag compose_increment
+artlet ctl --data-dir ./run1 tree --compact
+artlet ctl --data-dir ./run1 snapshot out.png --annotate --max-dim 1024
+artlet ctl --data-dir ./run1 tap --text "Sign in" --wait-idle
+artlet ctl --data-dir ./run1 text --hint "Search" --clear --ime-action search "artlet"
+artlet ctl --data-dir ./run1 wait-for --text-contains "Results" --timeout-ms 5000
 artlet ctl --data-dir ./run1 scroll --tag compose_list --down
-artlet ctl --data-dir ./run1 wait-idle stable
-artlet ctl --data-dir ./run1 snapshot out.png
+artlet ctl --data-dir ./run1 key back
 artlet ctl --data-dir ./run1 stop
 ```
 

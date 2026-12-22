@@ -1,12 +1,14 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -18,6 +20,7 @@
 
 #include "adb/adb_device_server.hpp"
 #include "agent/control_server.hpp"
+#include "agent/ui_selector.hpp"
 #include "cli/cli_config.hpp"
 #include "shell/shell_host.hpp"
 #include "agent/json.hpp"
@@ -25,6 +28,7 @@
 #include "graphics/frame_telemetry.hpp"
 #include "graphics/framebuffer.hpp"
 #include "graphics/host_vsync.hpp"
+#include "graphics/snapshot_image.hpp"
 #if defined(ARTLET_ENABLE_SDL)
 #include "graphics/sdl_window.hpp"
 #include "audio/pcm.hpp"
@@ -140,22 +144,328 @@ void print_usage() {
     artlet::cli::print_usage(std::cout);
 }
 
+bool parse_i64_strict(const std::string& s, int64_t* out) {
+    if (s.empty() || !out) return false;
+    int64_t v = 0;
+    const char* begin = s.data();
+    const char* end = begin + s.size();
+    auto [ptr, ec] = std::from_chars(begin, end, v);
+    if (ec != std::errc{} || ptr != end) return false;
+    *out = v;
+    return true;
+}
+
+bool parse_double_strict(const std::string& s, double* out) {
+    if (s.empty() || !out) return false;
+    char* end = nullptr;
+    double v = std::strtod(s.c_str(), &end);
+    if (!end || end != s.c_str() + s.size() || !std::isfinite(v)) return false;
+    *out = v;
+    return true;
+}
+
+void split_flag_inline(const std::string& raw,
+                       std::string* out_flag,
+                       std::string* out_val,
+                       bool* out_has_inline) {
+    *out_has_inline = false;
+    out_val->clear();
+    if (raw.rfind("--", 0) == 0) {
+        size_t eq = raw.find('=');
+        if (eq != std::string::npos) {
+            *out_flag = raw.substr(0, eq);
+            *out_val = raw.substr(eq + 1);
+            *out_has_inline = true;
+            return;
+        }
+    }
+    *out_flag = raw;
+}
+
+bool is_idle_mode_name(const std::string& s) {
+    return s == "main" || s == "frame" || s == "ui" || s == "test" || s == "stable";
+}
+
+// Returns 1 if consumed, 0 if unrecognized, -1 on validation error.
+int try_parse_selector_flag(const std::vector<std::string>& pos,
+                            size_t& i,
+                            artlet::json::Value::Object* params,
+                            bool* has_selector,
+                            std::string* err) {
+    std::string flag, inline_val;
+    bool has_inline = false;
+    split_flag_inline(pos[i], &flag, &inline_val, &has_inline);
+
+    auto take_str = [&](std::string* dst) -> bool {
+        if (has_inline) {
+            *dst = inline_val;
+            return true;
+        }
+        if (i + 1 < pos.size()) {
+            *dst = pos[++i];
+            return true;
+        }
+        if (err) *err = flag + " requires a value";
+        return false;
+    };
+
+    if (flag == "--node" || flag == "--node-id") {
+        std::string v;
+        if (!take_str(&v)) return -1;
+        if (v.empty()) { if (err) *err = flag + " must not be empty"; return -1; }
+        (*params)["nodeId"] = v;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--tag") {
+        std::string v;
+        if (!take_str(&v)) return -1;
+        if (v.empty()) { if (err) *err = "--tag must not be empty"; return -1; }
+        (*params)["tag"] = v;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--resource-id" || flag == "--id") {
+        std::string v;
+        if (!take_str(&v)) return -1;
+        if (v.empty()) { if (err) *err = flag + " must not be empty"; return -1; }
+        (*params)["resourceId"] = v;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--text") {
+        std::string v;
+        if (!take_str(&v)) return -1;
+        (*params)["text"] = v;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--text-contains") {
+        std::string v;
+        if (!take_str(&v)) return -1;
+        if (v.empty()) { if (err) *err = "--text-contains must not be empty"; return -1; }
+        (*params)["textContains"] = v;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--desc") {
+        std::string v;
+        if (!take_str(&v)) return -1;
+        (*params)["desc"] = v;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--desc-contains") {
+        std::string v;
+        if (!take_str(&v)) return -1;
+        if (v.empty()) { if (err) *err = "--desc-contains must not be empty"; return -1; }
+        (*params)["descContains"] = v;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--hint") {
+        std::string v;
+        if (!take_str(&v)) return -1;
+        (*params)["hint"] = v;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--hint-contains") {
+        std::string v;
+        if (!take_str(&v)) return -1;
+        if (v.empty()) { if (err) *err = "--hint-contains must not be empty"; return -1; }
+        (*params)["hintContains"] = v;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--role") {
+        std::string v;
+        if (!take_str(&v)) return -1;
+        if (v.empty()) { if (err) *err = "--role must not be empty"; return -1; }
+        (*params)["role"] = v;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--ref") {
+        std::string v;
+        int64_t n = 0;
+        if (!take_str(&v) || !parse_i64_strict(v, &n) ||
+            n < 1 || n > std::numeric_limits<int32_t>::max()) {
+            if (err && err->empty()) *err = "--ref requires a 32-bit integer >= 1";
+            return -1;
+        }
+        (*params)["ref"] = n;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--nth") {
+        std::string v;
+        int64_t n = 0;
+        if (!take_str(&v) || !parse_i64_strict(v, &n) ||
+            n < std::numeric_limits<int32_t>::min() || n > std::numeric_limits<int32_t>::max()) {
+            if (err && err->empty()) *err = "--nth requires a 32-bit integer";
+            return -1;
+        }
+        (*params)["nth"] = n;
+        return 1;
+    }
+    if (flag == "--window") {
+        std::string v;
+        int64_t n = 0;
+        if (!take_str(&v) || !parse_i64_strict(v, &n) ||
+            n < 0 || n > std::numeric_limits<int32_t>::max()) {
+            if (err && err->empty()) *err = "--window requires a non-negative 32-bit integer";
+            return -1;
+        }
+        (*params)["windowIndex"] = n;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--tree-version") {
+        std::string v;
+        int64_t n = 0;
+        if (!take_str(&v) || !parse_i64_strict(v, &n) || n < 0) {
+            if (err && err->empty()) *err = "--tree-version requires a non-negative integer";
+            return -1;
+        }
+        (*params)["treeVersion"] = n;
+        return 1;
+    }
+    if (flag == "--enabled" && !has_inline) {
+        (*params)["enabled"] = true;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--disabled" && !has_inline) {
+        (*params)["enabled"] = false;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--clickable" && !has_inline) {
+        (*params)["clickable"] = true;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--checked" && !has_inline) {
+        (*params)["checked"] = true;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--unchecked" && !has_inline) {
+        (*params)["checked"] = false;
+        *has_selector = true;
+        return 1;
+    }
+    if (flag == "--focused" && !has_inline) {
+        (*params)["focused"] = true;
+        *has_selector = true;
+        return 1;
+    }
+    if ((flag == "--ignore-case" || flag == "-i") && !has_inline) {
+        (*params)["ignoreCase"] = true;
+        return 1;
+    }
+    if (flag == "--unmerged" && !has_inline) {
+        (*params)["unmerged"] = true;
+        return 1;
+    }
+    return 0;
+}
+
+int try_parse_wait_idle_flag(const std::vector<std::string>& pos,
+                             size_t& i,
+                             artlet::json::Value::Object* params,
+                             std::string* err) {
+    std::string flag, inline_val;
+    bool has_inline = false;
+    split_flag_inline(pos[i], &flag, &inline_val, &has_inline);
+
+    if (flag == "--wait-idle") {
+        if (has_inline) {
+            if (!is_idle_mode_name(inline_val)) {
+                if (err) *err = "invalid --wait-idle mode: " + inline_val;
+                return -1;
+            }
+            (*params)["waitIdle"] = inline_val;
+        } else if (i + 1 < pos.size() && is_idle_mode_name(pos[i + 1])) {
+            (*params)["waitIdle"] = pos[++i];
+        } else {
+            (*params)["waitIdle"] = std::string("ui");
+        }
+        return 1;
+    }
+    if (flag == "--wait-idle-timeout" || flag == "--wait-idle-timeout-ms") {
+        std::string v;
+        if (has_inline) {
+            v = inline_val;
+        } else if (i + 1 < pos.size()) {
+            v = pos[++i];
+        } else {
+            if (err) *err = flag + " requires milliseconds";
+            return -1;
+        }
+        int64_t tms = 0;
+        if (!parse_i64_strict(v, &tms) || tms <= 0 || tms > 600000) {
+            if (err) *err = flag + " must be between 1 and 600000 ms";
+            return -1;
+        }
+        (*params)["waitIdleTimeoutMs"] = tms;
+        return 1;
+    }
+    return 0;
+}
+
+bool is_ctl_value_flag(const std::string& arg) {
+    return arg == "--node" || arg == "--node-id" || arg == "--tag" ||
+           arg == "--resource-id" || arg == "--id" || arg == "--text" ||
+           arg == "--text-contains" || arg == "--desc" || arg == "--desc-contains" ||
+           arg == "--hint" || arg == "--hint-contains" || arg == "--role" ||
+           arg == "--ref" || arg == "--nth" || arg == "--window" ||
+           arg == "--tree-version" || arg == "--wait-idle-timeout" ||
+           arg == "--wait-idle-timeout-ms" || arg == "--duration" ||
+           arg == "--duration-ms" || arg == "--distance" || arg == "--ime-action" ||
+           arg == "--activity" || arg == "--timeout" || arg == "--timeout-ms" ||
+           arg == "--interval" || arg == "--interval-ms" ||
+           arg == "--since-tree-version" || arg == "--since-frame" ||
+           arg == "--after-input" || arg == "--max-dim" || arg == "--scale";
+}
+
 int run_ctl(int argc, char** argv) {
     std::filesystem::path data_dir;
     std::vector<std::string> pos;
 
+    bool past_ddash = false;
+    bool expect_flag_value = false;
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--data-dir" && i + 1 < argc) {
-            data_dir = argv[++i];
-        } else if (arg.rfind("--data-dir=", 0) == 0) {
-            data_dir = arg.substr(std::strlen("--data-dir="));
-        } else if (arg == "-h" || arg == "--help") {
-            print_usage();
-            return 0;
-        } else {
+        if (expect_flag_value) {
+            expect_flag_value = false;
             pos.push_back(std::move(arg));
+            continue;
         }
+        if (!past_ddash && arg == "--") {
+            past_ddash = true;
+            pos.push_back(std::move(arg));
+            continue;
+        }
+        if (!past_ddash) {
+            if (arg == "--data-dir" && i + 1 < argc) {
+                data_dir = argv[++i];
+                continue;
+            }
+            if (arg.rfind("--data-dir=", 0) == 0) {
+                data_dir = arg.substr(std::strlen("--data-dir="));
+                continue;
+            }
+            if ((arg == "-h" || arg == "--help") && (pos.empty() || pos[0] != "text")) {
+                print_usage();
+                return 0;
+            }
+            if (is_ctl_value_flag(arg)) {
+                expect_flag_value = true;
+            }
+        }
+        pos.push_back(std::move(arg));
     }
 
     if (pos.empty()) {
@@ -173,6 +483,9 @@ int run_ctl(int argc, char** argv) {
     artlet::json::Value::Object params;
     std::string rpc_method = cmd;
     std::filesystem::path png_out;
+    uint32_t snapshot_max_dim = 0;
+    double snapshot_scale = 0.0;
+    bool snapshot_annotate = false;
 
     if (cmd == "compat") {
         if (pos.size() != 1) {
@@ -182,24 +495,61 @@ int run_ctl(int argc, char** argv) {
     } else if (cmd == "status" || cmd == "stop") {
         // No extra params required.
     } else if (cmd == "tree") {
-        if (pos.size() >= 2 && pos[1] == "--unmerged") {
-            params["unmerged"] = true;
+        for (size_t i = 1; i < pos.size(); ++i) {
+            const std::string& a = pos[i];
+            if (a == "--unmerged") {
+                params["unmerged"] = true;
+            } else if (a == "--compact") {
+                params["compact"] = true;
+            } else if (a == "--interactive") {
+                params["interactiveOnly"] = true;
+            } else if (a == "--annotate") {
+                params["annotate"] = true;
+            } else {
+                std::cerr << "Error: invalid tree argument: " << a << "\n";
+                return 2;
+            }
         }
     } else if (cmd == "advance-clock") {
-        if (pos.size() != 2) {
+        int64_t ms = 0;
+        if (pos.size() != 2 || !parse_i64_strict(pos[1], &ms)) {
             std::cerr << "Error: advance-clock expects `<ms>`.\n";
             return 2;
         }
         rpc_method = "advance_clock";
-        params["deltaMs"] = static_cast<int64_t>(std::stoll(pos[1]));
+        params["deltaMs"] = ms;
     } else if (cmd == "tap") {
-        if (pos.size() == 3 && pos[1] == "--tag") {
-            params["tag"] = pos[2];
-        } else if (pos.size() == 3) {
-            params["x"] = static_cast<int64_t>(std::stoll(pos[1]));
-            params["y"] = static_cast<int64_t>(std::stoll(pos[2]));
+        bool has_selector = false;
+        std::vector<std::string> coords;
+        for (size_t i = 1; i < pos.size(); ++i) {
+            std::string perr;
+            int r = try_parse_selector_flag(pos, i, &params, &has_selector, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            r = try_parse_wait_idle_flag(pos, i, &params, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            if (!pos[i].empty() && pos[i][0] == '-' && pos[i].rfind("--", 0) == 0) {
+                std::cerr << "Error: invalid tap argument: " << pos[i] << "\n";
+                return 2;
+            }
+            coords.push_back(pos[i]);
+        }
+        if (has_selector) {
+            if (!coords.empty()) {
+                std::cerr << "Error: tap cannot combine coordinates with a node selector.\n";
+                return 2;
+            }
+        } else if (coords.size() == 2) {
+            int64_t x = 0, y = 0;
+            if (!parse_i64_strict(coords[0], &x) || !parse_i64_strict(coords[1], &y)) {
+                std::cerr << "Error: tap coordinates must be integers.\n";
+                return 2;
+            }
+            params["x"] = x;
+            params["y"] = y;
         } else {
-            std::cerr << "Error: tap expects `<x> <y>` or `--tag <testTag>`.\n";
+            std::cerr << "Error: tap expects `<x> <y>` or a selector (`--tag`, `--node`, `--text`, `--text-contains`, `--resource-id`, `--desc`, `--hint`, `--role`, `--ref`).\n";
             return 2;
         }
     } else if (cmd == "touch") {
@@ -215,68 +565,136 @@ int run_ctl(int argc, char** argv) {
                 return 2;
             }
         } else if (action == "down" || action == "move" || action == "up") {
-            if (pos.size() != 4) {
+            int64_t x = 0, y = 0;
+            if (pos.size() != 4 || !parse_i64_strict(pos[2], &x) || !parse_i64_strict(pos[3], &y)) {
                 std::cerr << "Error: touch " << action << " expects `<x> <y>`.\n";
                 return 2;
             }
-            params["x"] = static_cast<int64_t>(std::stoll(pos[2]));
-            params["y"] = static_cast<int64_t>(std::stoll(pos[3]));
+            params["x"] = x;
+            params["y"] = y;
         } else {
             std::cerr << "Error: unknown touch action: " << action << " (expected down|move|up|cancel).\n";
             return 2;
         }
     } else if (cmd == "swipe") {
-        if (pos.size() != 5 && pos.size() != 6) {
+        std::vector<std::string> nums;
+        for (size_t i = 1; i < pos.size(); ++i) {
+            std::string perr;
+            int r = try_parse_wait_idle_flag(pos, i, &params, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            nums.push_back(pos[i]);
+        }
+        int64_t x1 = 0, y1 = 0, x2 = 0, y2 = 0, dur = 0;
+        if ((nums.size() != 4 && nums.size() != 5) ||
+            !parse_i64_strict(nums[0], &x1) || !parse_i64_strict(nums[1], &y1) ||
+            !parse_i64_strict(nums[2], &x2) || !parse_i64_strict(nums[3], &y2) ||
+            (nums.size() == 5 && !parse_i64_strict(nums[4], &dur))) {
             std::cerr << "Error: swipe expects `<x1> <y1> <x2> <y2> [duration_ms]`.\n";
             return 2;
         }
-        params["x1"] = static_cast<int64_t>(std::stoll(pos[1]));
-        params["y1"] = static_cast<int64_t>(std::stoll(pos[2]));
-        params["x2"] = static_cast<int64_t>(std::stoll(pos[3]));
-        params["y2"] = static_cast<int64_t>(std::stoll(pos[4]));
-        if (pos.size() == 6) {
-            params["durationMs"] = static_cast<int64_t>(std::stoll(pos[5]));
+        params["x1"] = x1;
+        params["y1"] = y1;
+        params["x2"] = x2;
+        params["y2"] = y2;
+        if (nums.size() == 5) {
+            params["durationMs"] = dur;
         }
     } else if (cmd == "long-press") {
         rpc_method = "long_press";
-        if (pos.size() >= 3 && pos[1] == "--tag" && (pos.size() == 3 || pos.size() == 4)) {
-            params["tag"] = pos[2];
-            if (pos.size() == 4) {
-                params["durationMs"] = static_cast<int64_t>(std::stoll(pos[3]));
+        bool has_selector = false;
+        std::vector<std::string> rest;
+        for (size_t i = 1; i < pos.size(); ++i) {
+            std::string perr;
+            int r = try_parse_selector_flag(pos, i, &params, &has_selector, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            r = try_parse_wait_idle_flag(pos, i, &params, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            std::string flag, inline_val;
+            bool has_inline = false;
+            split_flag_inline(pos[i], &flag, &inline_val, &has_inline);
+            if (flag == "--duration" || flag == "--duration-ms") {
+                std::string v = has_inline ? inline_val : (i + 1 < pos.size() ? pos[++i] : "");
+                int64_t dur = 0;
+                if (!parse_i64_strict(v, &dur) || dur <= 0) {
+                    std::cerr << "Error: --duration requires a positive integer ms.\n";
+                    return 2;
+                }
+                params["durationMs"] = dur;
+                continue;
             }
-        } else if (pos.size() == 3 || pos.size() == 4) {
-            params["x"] = static_cast<int64_t>(std::stoll(pos[1]));
-            params["y"] = static_cast<int64_t>(std::stoll(pos[2]));
-            if (pos.size() == 4) {
-                params["durationMs"] = static_cast<int64_t>(std::stoll(pos[3]));
+            if (!pos[i].empty() && pos[i].rfind("--", 0) == 0) {
+                std::cerr << "Error: invalid long-press argument: " << pos[i] << "\n";
+                return 2;
             }
+            rest.push_back(pos[i]);
+        }
+        if (has_selector) {
+            if (rest.size() == 1) {
+                int64_t dur = 0;
+                if (!parse_i64_strict(rest[0], &dur) || dur <= 0) {
+                    std::cerr << "Error: long-press duration must be a positive integer.\n";
+                    return 2;
+                }
+                params["durationMs"] = dur;
+            } else if (!rest.empty()) {
+                std::cerr << "Error: long-press with a selector accepts at most `[duration_ms]`.\n";
+                return 2;
+            }
+        } else if (rest.size() == 2 || rest.size() == 3) {
+            int64_t x = 0, y = 0, dur = 0;
+            if (!parse_i64_strict(rest[0], &x) || !parse_i64_strict(rest[1], &y) ||
+                (rest.size() == 3 && (!parse_i64_strict(rest[2], &dur) || dur <= 0))) {
+                std::cerr << "Error: long-press expects `<x> <y> [duration_ms]` or a selector.\n";
+                return 2;
+            }
+            params["x"] = x;
+            params["y"] = y;
+            if (rest.size() == 3) params["durationMs"] = dur;
         } else {
-            std::cerr << "Error: long-press expects `<x> <y> [duration_ms]` or `--tag <testTag> [duration_ms]`.\n";
+            std::cerr << "Error: long-press expects `<x> <y> [duration_ms]` or a selector (`--tag`, `--text`, `--node`, `--ref`, ...).\n";
             return 2;
         }
     } else if (cmd == "scroll") {
-        std::string tag;
+        bool has_selector = false;
         std::string direction;
         int64_t distance = 0;
         int64_t duration = 320;
         for (size_t i = 1; i < pos.size(); ++i) {
-            const std::string& a = pos[i];
-            if (a == "--tag" && i + 1 < pos.size()) {
-                tag = pos[++i];
-            } else if (a == "--down" || a == "down") {
+            std::string perr;
+            int r = try_parse_selector_flag(pos, i, &params, &has_selector, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            r = try_parse_wait_idle_flag(pos, i, &params, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            std::string flag, inline_val;
+            bool has_inline = false;
+            split_flag_inline(pos[i], &flag, &inline_val, &has_inline);
+            if (flag == "--down" || flag == "down") {
                 direction = "down";
-            } else if (a == "--up" || a == "up") {
+            } else if (flag == "--up" || flag == "up") {
                 direction = "up";
-            } else if (a == "--left" || a == "left") {
+            } else if (flag == "--left" || flag == "left") {
                 direction = "left";
-            } else if (a == "--right" || a == "right") {
+            } else if (flag == "--right" || flag == "right") {
                 direction = "right";
-            } else if (a == "--distance" && i + 1 < pos.size()) {
-                distance = static_cast<int64_t>(std::stoll(pos[++i]));
-            } else if (a == "--duration" && i + 1 < pos.size()) {
-                duration = static_cast<int64_t>(std::stoll(pos[++i]));
+            } else if (flag == "--distance") {
+                std::string v = has_inline ? inline_val : (i + 1 < pos.size() ? pos[++i] : "");
+                if (!parse_i64_strict(v, &distance) || distance <= 0) {
+                    std::cerr << "Error: --distance requires a positive integer.\n";
+                    return 2;
+                }
+            } else if (flag == "--duration" || flag == "--duration-ms") {
+                std::string v = has_inline ? inline_val : (i + 1 < pos.size() ? pos[++i] : "");
+                if (!parse_i64_strict(v, &duration) || duration <= 0) {
+                    std::cerr << "Error: --duration requires a positive integer.\n";
+                    return 2;
+                }
             } else {
-                std::cerr << "Error: invalid scroll argument: " << a << "\n";
+                std::cerr << "Error: invalid scroll argument: " << pos[i] << "\n";
                 return 2;
             }
         }
@@ -284,27 +702,220 @@ int run_ctl(int argc, char** argv) {
             std::cerr << "Error: scroll requires one of --down, --up, --left, --right.\n";
             return 2;
         }
-        if (!tag.empty()) params["tag"] = tag;
         params["direction"] = direction;
         if (distance > 0) params["distance"] = distance;
         params["durationMs"] = duration;
     } else if (cmd == "key") {
-        if (pos.size() != 2) {
-            std::cerr << "Error: key expects `<android_keycode>`.\n";
-            return 2;
-        }
-        params["keycode"] = static_cast<int64_t>(std::stoll(pos[1]));
-    } else if (cmd == "text") {
-        if (pos.size() < 2) {
-            std::cerr << "Error: text expects `<string>`.\n";
-            return 2;
-        }
-        std::string combined;
+        std::vector<std::string> keys;
         for (size_t i = 1; i < pos.size(); ++i) {
-            if (i > 1) combined.push_back(' ');
-            combined += pos[i];
+            std::string perr;
+            int r = try_parse_wait_idle_flag(pos, i, &params, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            keys.push_back(pos[i]);
         }
-        params["text"] = combined;
+        if (keys.size() != 1) {
+            std::cerr << "Error: key expects `<keycode|name>` (e.g. `back`, `home`, `enter`, `del`, `66`).\n";
+            return 2;
+        }
+        int32_t resolved_key = 0;
+        std::string kerr;
+        if (!artlet::agent::resolve_android_keycode(keys[0], &resolved_key, &kerr)) {
+            std::cerr << "Error: " << kerr << "\n";
+            return 2;
+        }
+        params["keycode"] = static_cast<int64_t>(resolved_key);
+    } else if (cmd == "text") {
+        artlet::json::Value::Object selector_params;
+        bool has_selector = false;
+        bool has_clear = false;
+        bool has_ime = false;
+        bool after_ddash = false;
+        std::vector<std::string> words;
+        for (size_t i = 1; i < pos.size(); ++i) {
+            if (!after_ddash && pos[i] == "--") {
+                after_ddash = true;
+                continue;
+            }
+            if (!after_ddash) {
+                std::string perr;
+                int r = try_parse_selector_flag(pos, i, &selector_params, &has_selector, &perr);
+                if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+                if (r > 0) continue;
+                r = try_parse_wait_idle_flag(pos, i, &params, &perr);
+                if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+                if (r > 0) continue;
+                std::string flag, inline_val;
+                bool has_inline = false;
+                split_flag_inline(pos[i], &flag, &inline_val, &has_inline);
+                if ((flag == "--clear" || flag == "--replace") && !has_inline) {
+                    params["clear"] = true;
+                    has_clear = true;
+                    continue;
+                }
+                if (flag == "--submit" && !has_inline) {
+                    params["submit"] = true;
+                    has_ime = true;
+                    continue;
+                }
+                if (flag == "--ime-action") {
+                    std::string v = has_inline ? inline_val : (i + 1 < pos.size() ? pos[++i] : "");
+                    int32_t act = 0;
+                    std::string ierr;
+                    if (!artlet::agent::resolve_ime_action(v, &act, &ierr)) {
+                        std::cerr << "Error: " << ierr << "\n";
+                        return 2;
+                    }
+                    params["imeAction"] = v;
+                    has_ime = true;
+                    continue;
+                }
+                if (pos[i].rfind("--", 0) == 0) {
+                    std::cerr << "Error: unknown text option: " << pos[i] << " (use `--` before text starting with `--`).\n";
+                    return 2;
+                }
+            }
+            words.push_back(pos[i]);
+        }
+        if (has_selector) {
+            params["selector"] = artlet::json::Value(std::move(selector_params));
+        }
+        if (words.empty() && !has_clear && !has_ime) {
+            std::cerr << "Error: text expects `[selector flags] [--clear] [--submit|--ime-action <act>] <string>`.\n";
+            return 2;
+        }
+        if (!words.empty()) {
+            std::string combined;
+            for (size_t i = 0; i < words.size(); ++i) {
+                if (i > 0) combined.push_back(' ');
+                combined += words[i];
+            }
+            params["text"] = combined;
+        }
+    } else if (cmd == "clear-text") {
+        rpc_method = "clear_text";
+        bool has_selector = false;
+        for (size_t i = 1; i < pos.size(); ++i) {
+            std::string perr;
+            int r = try_parse_selector_flag(pos, i, &params, &has_selector, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            r = try_parse_wait_idle_flag(pos, i, &params, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            std::cerr << "Error: invalid clear-text argument: " << pos[i] << "\n";
+            return 2;
+        }
+    } else if (cmd == "ime-action") {
+        rpc_method = "ime_action";
+        bool has_selector = false;
+        std::string action = "auto";
+        bool action_set = false;
+        for (size_t i = 1; i < pos.size(); ++i) {
+            std::string perr;
+            int r = try_parse_selector_flag(pos, i, &params, &has_selector, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            r = try_parse_wait_idle_flag(pos, i, &params, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            if (!action_set && !pos[i].empty() && pos[i][0] != '-') {
+                action = pos[i];
+                action_set = true;
+                continue;
+            }
+            std::cerr << "Error: invalid ime-action argument: " << pos[i] << "\n";
+            return 2;
+        }
+        int32_t act = 0;
+        std::string ierr;
+        if (!artlet::agent::resolve_ime_action(action, &act, &ierr)) {
+            std::cerr << "Error: " << ierr << "\n";
+            return 2;
+        }
+        params["action"] = action;
+    } else if (cmd == "wait-for") {
+        rpc_method = "wait_for";
+        bool has_selector = false;
+        bool has_activity = false;
+        bool has_change = false;
+        for (size_t i = 1; i < pos.size(); ++i) {
+            std::string perr;
+            int r = try_parse_selector_flag(pos, i, &params, &has_selector, &perr);
+            if (r < 0) { std::cerr << "Error: " << perr << "\n"; return 2; }
+            if (r > 0) continue;
+            std::string flag, inline_val;
+            bool has_inline = false;
+            split_flag_inline(pos[i], &flag, &inline_val, &has_inline);
+            auto take_val = [&](std::string* dst) -> bool {
+                if (has_inline) { *dst = inline_val; return true; }
+                if (i + 1 < pos.size()) { *dst = pos[++i]; return true; }
+                return false;
+            };
+            if (flag == "--gone" && !has_inline) {
+                params["gone"] = true;
+            } else if (flag == "--change" && !has_inline) {
+                params["change"] = true;
+                has_change = true;
+            } else if (flag == "--activity") {
+                std::string v;
+                if (!take_val(&v) || v.empty()) {
+                    std::cerr << "Error: --activity requires an Activity class name or substring.\n";
+                    return 2;
+                }
+                params["activity"] = v;
+                has_activity = true;
+            } else if (flag == "--timeout-ms" || flag == "--timeout") {
+                std::string v;
+                int64_t tms = 0;
+                if (!take_val(&v) || !parse_i64_strict(v, &tms) || tms <= 0 || tms > 600000) {
+                    std::cerr << "Error: wait-for timeout must be between 1 and 600000 ms.\n";
+                    return 2;
+                }
+                params["timeoutMs"] = tms;
+            } else if (flag == "--interval-ms" || flag == "--interval") {
+                std::string v;
+                int64_t ims = 0;
+                if (!take_val(&v) || !parse_i64_strict(v, &ims) || ims < 16 || ims > 5000) {
+                    std::cerr << "Error: --interval-ms must be between 16 and 5000 ms.\n";
+                    return 2;
+                }
+                params["intervalMs"] = ims;
+            } else if (flag == "--since-tree-version") {
+                std::string v;
+                int64_t ver = 0;
+                if (!take_val(&v) || !parse_i64_strict(v, &ver) || ver < 0) {
+                    std::cerr << "Error: --since-tree-version must be a non-negative integer.\n";
+                    return 2;
+                }
+                params["sinceTreeVersion"] = ver;
+                params["change"] = true;
+                has_change = true;
+            } else if (flag == "--since-frame") {
+                std::string v;
+                int64_t fid = 0;
+                if (!take_val(&v) || !parse_i64_strict(v, &fid) || fid < 0) {
+                    std::cerr << "Error: --since-frame must be a non-negative integer.\n";
+                    return 2;
+                }
+                params["sinceFrameId"] = fid;
+                params["change"] = true;
+                has_change = true;
+            } else if (flag == "--include-tree" && !has_inline) {
+                params["includeTree"] = true;
+            } else if (flag == "--compact" && !has_inline) {
+                params["compact"] = true;
+            } else if (flag == "--interactive" && !has_inline) {
+                params["interactiveOnly"] = true;
+            } else {
+                std::cerr << "Error: invalid wait-for argument: " << pos[i] << "\n";
+                return 2;
+            }
+        }
+        if (!has_selector && !has_activity && !has_change) {
+            std::cerr << "Error: wait-for requires a selector (`--text`, `--text-contains`, `--tag`, `--node`, `--role`, ...), `--activity <name>`, or `--change`.\n";
+            return 2;
+        }
     } else if (cmd == "resize") {
         if (pos.size() != 3 && pos.size() != 4) {
             std::cerr << "Error: resize expects `<width> <height> [dpi]`.\n";
@@ -418,12 +1029,52 @@ int run_ctl(int argc, char** argv) {
         }
         params["mode"] = mode;
     } else if (cmd == "snapshot") {
-        if (pos.size() < 2) {
+        params["includeImage"] = true;
+        for (size_t i = 1; i < pos.size(); ++i) {
+            std::string flag, inline_val;
+            bool has_inline = false;
+            split_flag_inline(pos[i], &flag, &inline_val, &has_inline);
+            auto take_val = [&](std::string* dst) -> bool {
+                if (has_inline) { *dst = inline_val; return true; }
+                if (i + 1 < pos.size()) { *dst = pos[++i]; return true; }
+                return false;
+            };
+            if (flag == "--unmerged" && !has_inline) {
+                params["unmerged"] = true;
+            } else if (flag == "--compact" && !has_inline) {
+                params["compact"] = true;
+            } else if (flag == "--interactive" && !has_inline) {
+                params["interactiveOnly"] = true;
+            } else if (flag == "--annotate" && !has_inline) {
+                params["annotate"] = true;
+                snapshot_annotate = true;
+            } else if (flag == "--max-dim") {
+                std::string v;
+                int64_t md = 0;
+                if (!take_val(&v) || !parse_i64_strict(v, &md) || md < 128 || md > 4096) {
+                    std::cerr << "Error: --max-dim must be an integer from 128 to 4096.\n";
+                    return 2;
+                }
+                snapshot_max_dim = static_cast<uint32_t>(md);
+            } else if (flag == "--scale") {
+                std::string v;
+                double sc = 0.0;
+                if (!take_val(&v) || !parse_double_strict(v, &sc) || sc < 0.1 || sc > 1.0) {
+                    std::cerr << "Error: --scale must be a number from 0.1 to 1.0.\n";
+                    return 2;
+                }
+                snapshot_scale = sc;
+            } else if (!pos[i].empty() && pos[i][0] != '-' && png_out.empty()) {
+                png_out = pos[i];
+            } else {
+                std::cerr << "Error: invalid snapshot argument: " << pos[i] << "\n";
+                return 2;
+            }
+        }
+        if (png_out.empty()) {
             std::cerr << "Error: snapshot requires `<out.png>`.\n";
             return 2;
         }
-        png_out = pos[1];
-        params["includeImage"] = true;
     } else if (cmd == "frame-stats") {
         rpc_method = "frame_stats";
         for (size_t i = 1; i < pos.size(); ++i) {
@@ -455,7 +1106,7 @@ int run_ctl(int argc, char** argv) {
         return 1;
     }
 
-    const auto& result = resp.payload.get("result");
+    artlet::json::Value result = resp.payload.get("result");
     if (cmd == "snapshot") {
         if (resp.attached_fd < 0 || !result.has("image")) {
             std::cerr << "Error: snapshot response did not include shared-memory framebuffer\n";
@@ -474,15 +1125,65 @@ int run_ctl(int argc, char** argv) {
             ::close(resp.attached_fd);
             return 1;
         }
-        if (!artlet::gfx::write_png_rgba(png_out, w, h, stride, shm.data(), &err)) {
-            std::cerr << "Error writing PNG: " << err << "\n";
-            return 1;
+
+        uint32_t out_w = w;
+        uint32_t out_h = h;
+        artlet::gfx::compute_scaled_dimensions(w, h, snapshot_max_dim, snapshot_scale, &out_w, &out_h);
+        const bool needs_transform = (out_w != w || out_h != h || snapshot_annotate);
+
+        if (!needs_transform) {
+            if (!artlet::gfx::write_png_rgba(png_out, w, h, stride, shm.data(), &err)) {
+                std::cerr << "Error writing PNG: " << err << "\n";
+                return 1;
+            }
+        } else {
+            std::vector<uint8_t> rgba;
+            if (!artlet::gfx::downscale_rgba_area(shm.data(), w, h, stride, out_w, out_h, &rgba)) {
+                std::cerr << "Error scaling snapshot image\n";
+                return 1;
+            }
+            if (snapshot_annotate && result.has("annotations") && result.get("annotations").is_array()) {
+                std::vector<artlet::gfx::SomDrawBox> boxes;
+                const auto& anns = result.get("annotations").as_array();
+                boxes.reserve(anns.size());
+                for (const auto& item : anns) {
+                    if (!item.is_object() || !item.has("bounds") || !item.get("bounds").is_array()) continue;
+                    const auto& b = item.get("bounds").as_array();
+                    if (b.size() != 4) continue;
+                    artlet::gfx::SomDrawBox box;
+                    box.ref = static_cast<int32_t>(item.get("ref").as_int(0));
+                    box.left = static_cast<int32_t>(b[0].as_int(0));
+                    box.top = static_cast<int32_t>(b[1].as_int(0));
+                    box.right = static_cast<int32_t>(b[2].as_int(0));
+                    box.bottom = static_cast<int32_t>(b[3].as_int(0));
+                    boxes.push_back(box);
+                }
+                artlet::gfx::draw_som_overlay(rgba.data(), out_w, out_h, out_w * 4u, w, h, boxes);
+            }
+            if (!artlet::gfx::write_png_rgba(png_out, out_w, out_h, out_w * 4u, rgba.data(), &err)) {
+                std::cerr << "Error writing PNG: " << err << "\n";
+                return 1;
+            }
+            if (result.is_object() && result.has("image") && result.get("image").is_object()) {
+                auto& img_obj = result.as_object()["image"].as_object();
+                img_obj["sourceWidth"] = static_cast<uint64_t>(w);
+                img_obj["sourceHeight"] = static_cast<uint64_t>(h);
+                img_obj["width"] = static_cast<uint64_t>(out_w);
+                img_obj["height"] = static_cast<uint64_t>(out_h);
+                img_obj["stride"] = static_cast<uint64_t>(out_w * 4u);
+                img_obj["byteSize"] = static_cast<uint64_t>(rgba.size());
+                img_obj["scale"] = (w > 0) ? (static_cast<double>(out_w) / static_cast<double>(w)) : 1.0;
+                if (snapshot_annotate) img_obj["annotated"] = true;
+            }
         }
     } else if (resp.attached_fd >= 0) {
         ::close(resp.attached_fd);
     }
 
     std::cout << result.dump() << "\n";
+    if (cmd == "wait-for" && !result.get("matched").as_bool(false)) {
+        return 1;
+    }
     return 0;
 }
 

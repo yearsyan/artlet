@@ -788,6 +788,98 @@ public final class ArtletBootstrap {
         return dispatchInputAndCommit(inputSeq, root -> root.dispatchText(text, inputSeq));
     }
 
+    public static String dispatchClearText(final long inputSeq) {
+        Handler handler = sMainHandler;
+        if (handler == null || sStopping.get()) {
+            return "not_running";
+        }
+        final GestureLatch latch = new GestureLatch(inputSeq);
+        final boolean[] ok = new boolean[]{false};
+        final String[] result = new String[]{"timeout"};
+        final long errSeqBefore = sRuntimeErrorSeq.get();
+        handler.post(() -> {
+            try {
+                flushPendingScroll();
+                HostViewRoot root = getActiveViewRoot();
+                if (root == null) {
+                    result[0] = "no_active_window";
+                    recordCompletedInputSeq(inputSeq);
+                    ackAwaitingInputSeqs();
+                    latch.countDown();
+                    return;
+                }
+                if (!root.dispatchClearText(inputSeq)) {
+                    result[0] = "clear_failed_or_unsupported";
+                    recordCompletedInputSeq(inputSeq);
+                    ackAwaitingInputSeqs();
+                    latch.countDown();
+                    return;
+                }
+                result[0] = "ok";
+                latch.delivered();
+                finishGestureAndCommit(handler, inputSeq, errSeqBefore, ok, latch, 3);
+                return;
+            } catch (Throwable t) {
+                result[0] = "exception: " + t;
+                reportUncaughtError("dispatchClearText", t);
+            }
+            latch.countDown();
+        });
+        if (!latch.awaitCommit(0)) {
+            return "timeout";
+        }
+        if (!"ok".equals(result[0])) {
+            return result[0];
+        }
+        return ok[0] ? "ok" : "commit_failed";
+    }
+
+    public static String dispatchImeAction(final int actionId, final long inputSeq) {
+        Handler handler = sMainHandler;
+        if (handler == null || sStopping.get()) {
+            return "not_running";
+        }
+        final GestureLatch latch = new GestureLatch(inputSeq);
+        final boolean[] ok = new boolean[]{false};
+        final String[] result = new String[]{"timeout"};
+        final long errSeqBefore = sRuntimeErrorSeq.get();
+        handler.post(() -> {
+            try {
+                flushPendingScroll();
+                HostViewRoot root = getActiveViewRoot();
+                if (root == null) {
+                    result[0] = "no_active_window";
+                    recordCompletedInputSeq(inputSeq);
+                    ackAwaitingInputSeqs();
+                    latch.countDown();
+                    return;
+                }
+                if (!root.dispatchImeAction(actionId, inputSeq)) {
+                    result[0] = "no_focused_editor_or_unsupported";
+                    recordCompletedInputSeq(inputSeq);
+                    ackAwaitingInputSeqs();
+                    latch.countDown();
+                    return;
+                }
+                result[0] = "ok";
+                latch.delivered();
+                finishGestureAndCommit(handler, inputSeq, errSeqBefore, ok, latch, 3);
+                return;
+            } catch (Throwable t) {
+                result[0] = "exception: " + t;
+                reportUncaughtError("dispatchImeAction", t);
+            }
+            latch.countDown();
+        });
+        if (!latch.awaitCommit(0)) {
+            return "timeout";
+        }
+        if (!"ok".equals(result[0])) {
+            return result[0];
+        }
+        return ok[0] ? "ok" : "commit_failed";
+    }
+
     /**
      * Interactive desktop (SDL3) input dispatch: delivers input on the Android main Looper and
      * schedules a real Choreographer/VSync traversal instead of synchronously pumping synthetic
@@ -1367,8 +1459,13 @@ public final class ArtletBootstrap {
 
     /** Capture semantics in the same traversal that commits the requested pixels. */
     public static boolean captureSnapshot(boolean unmerged) {
+        return captureSnapshot(unmerged, 5000);
+    }
+
+    public static boolean captureSnapshot(boolean unmerged, int timeoutMs) {
         Handler handler = sMainHandler;
         if (handler == null || sStopping.get()) return false;
+        final long waitMs = Math.max(10L, Math.min(30000L, timeoutMs > 0 ? (long) timeoutMs : 5000L));
         CountDownLatch latch = new CountDownLatch(1);
         boolean[] committed = new boolean[1];
         if (!handler.post(() -> {
@@ -1384,7 +1481,7 @@ public final class ArtletBootstrap {
             }
         })) return false;
         try {
-            return latch.await(5, TimeUnit.SECONDS) && committed[0];
+            return latch.await(waitMs, TimeUnit.MILLISECONDS) && committed[0];
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return false;
