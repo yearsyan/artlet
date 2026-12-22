@@ -83,10 +83,10 @@ index 254295f..464448d 100644
  }
 
 diff --git a/frameworks/base/libs/hwui/jni/Bitmap.cpp b/frameworks/base/libs/hwui/jni/Bitmap.cpp
-index f625d2c..6c1a9c8 100644
+index f625d2c..35f6cc8 100644
 --- a/frameworks/base/libs/hwui/jni/Bitmap.cpp
 +++ b/frameworks/base/libs/hwui/jni/Bitmap.cpp
-@@ -41,13 +41,8 @@
+@@ -41,13 +41,10 @@
  #include <cutils/ashmem.h>
  #endif
  #include "android_nio_utils.h"
@@ -97,12 +97,158 @@ index f625d2c..6c1a9c8 100644
 -#include "perfetto/public/te_macros.h"
 -#include "perfetto/public/track_event.h"
 -#include "trace_categories.h"
++#include "android_os_Parcel.h"
++#include <binder/Parcel.h>
 +// This standalone raster build has no Perfetto producer.
 +#define PERFETTO_TE(...) ((void)0)
 
  #define DEBUG_PARCEL 0
 
-@@ -1324,7 +1319,7 @@ static jboolean Bitmap_sameAs(JNIEnv* env, jobject, jlong bm0Handle, jlong bm1Ha
+@@ -847,6 +844,8 @@ static binder_status_t writeBlob(AParcel* parcel, uint64_t bitmapId, const SkBit
+ static constexpr size_t kMaxColorSpaceSerializedBytes = 80;
+
+ static constexpr auto BadParcelableException = "android/os/BadParcelableException";
++// Darwin has no ashmem. Use Android's inline blob layout even for large images.
++static constexpr int32_t kInlineBlob = 0;
+
+ static bool validateImageInfo(const SkImageInfo& info, int32_t rowBytes) {
+     // TODO: Can we avoid making a SkBitmap for this?
+@@ -855,18 +854,23 @@ static bool validateImageInfo(const SkImageInfo& info, int32_t rowBytes) {
+
+ static jobject Bitmap_createFromParcelImpl(JNIEnv* env, jobject clazz, jobject parcel,
+                                            jlong sourceId, bool skip) {
+-#ifdef __linux__ // Only Linux support parcel
+     if (parcel == NULL) {
+         jniThrowNullPointerException(env, "parcel cannot be null");
+         return NULL;
+     }
+
++#ifdef __linux__
+     ScopedParcel p(env, parcel);
+-
++#else
++    auto* nativeParcel = parcelForJavaObject(env, parcel);
++    if (!nativeParcel) return nullptr;
++    const Parcel& p = *nativeParcel;
++#endif
+     const bool isMutable = p.readInt32();
+     const SkColorType colorType = static_cast<SkColorType>(p.readInt32());
+     const SkAlphaType alphaType = static_cast<SkAlphaType>(p.readInt32());
+     sk_sp<SkColorSpace> colorSpace;
++#ifdef __linux__
+     const auto optColorSpaceData = p.readData();
+     if (optColorSpaceData) {
+         const auto& colorSpaceData = *optColorSpaceData;
+@@ -879,12 +883,22 @@ static jobject Bitmap_createFromParcelImpl(JNIEnv* env, jobject clazz, jobject p
+             colorSpace = SkColorSpace::Deserialize(colorSpaceData->data(), colorSpaceData->size());
+         }
+     }
++#else
++    const int32_t colorSize = p.readInt32();
++    const void* colorData = colorSize > 0 ? p.readInplace(colorSize) : nullptr;
++    if (colorSize < -1 || (colorSize > 0 && !colorData)) {
++        jniThrowException(env, BadParcelableException, "Bad bitmap color space");
++        return nullptr;
++    }
++    if (!skip && colorData) colorSpace = SkColorSpace::Deserialize(colorData, colorSize);
++#endif
+     const int32_t width = p.readInt32();
+     const int32_t height = p.readInt32();
+     const int32_t rowBytes = p.readInt32();
+     const int32_t density = p.readInt32();
+     const int64_t parcel_id = p.readInt64();
+
++#ifdef __linux__
+     if (skip) {
+         binder_status_t error = readBlob(
+                 p.get(), [](std::unique_ptr<int8_t[]> ptr, int32_t size) { return STATUS_OK; },
+@@ -897,6 +911,20 @@ static jobject Bitmap_createFromParcelImpl(JNIEnv* env, jobject clazz, jobject p
+         return NULL;
+     }
+
++#else
++    const int32_t type = p.readInt32();
++    const int32_t size = p.readInt32();
++    const void* pixels = size > 0 ? p.readInplace(size) : nullptr;
++    if (type != kInlineBlob || !pixels) {
++        jniThrowException(env, BadParcelableException, "Invalid inline bitmap blob");
++        return nullptr;
++    }
++    if (skip) return nullptr;
++    if (width <= 0 || height <= 0 || static_cast<uint32_t>(alphaType) > kLastEnum_SkAlphaType) {
++        jniThrowException(env, BadParcelableException, "Invalid bitmap dimensions or alpha type");
++        return nullptr;
++    }
++#endif
+     if (sourceId != UNDEFINED_SOURCE_ID) {
+         traceSliceBeginWithGlobalTerminatingFlow("Bitmap_createFromParcel", sourceId, rowBytes,
+                                                  width, height, density, -1, false, -1, parcel_id);
+@@ -929,6 +957,7 @@ static jobject Bitmap_createFromParcelImpl(JNIEnv* env, jobject clazz, jobject p
+         return NULL;
+     }
+     sk_sp<Bitmap> nativeBitmap;
++#ifdef __linux__
+     binder_status_t error = readBlob(
+             p.get(),
+             // In place callback
+@@ -983,7 +1012,17 @@ static jobject Bitmap_createFromParcelImpl(JNIEnv* env, jobject clazz, jobject p
+                              error);
+         return nullptr;
+     }
+-    if (error == STATUS_NO_MEMORY || !nativeBitmap) {
++#else
++    // SkBitmap::computeByteSize excludes padding after the final row.
++    if (static_cast<size_t>(size) != imageInfo.computeByteSize(rowBytes) ||
++        static_cast<size_t>(size) > allocationSize) {
++        jniThrowException(env, BadParcelableException, "Invalid bitmap pixel count");
++        return nullptr;
++    }
++    nativeBitmap = Bitmap::allocateHeapBitmap(allocationSize, imageInfo, rowBytes);
++    if (nativeBitmap) memcpy(nativeBitmap->pixels(), pixels, size);
++#endif
++    if (!nativeBitmap) {
+         jniThrowRuntimeException(env, "Could not allocate bitmap data.");
+         return nullptr;
+     }
+@@ -991,10 +1030,6 @@ static jobject Bitmap_createFromParcelImpl(JNIEnv* env, jobject clazz, jobject p
+     traceSliceEnd();
+     return createBitmap(env, nativeBitmap.release(), getPremulBitmapCreateFlags(isMutable), nullptr,
+                         nullptr, density);
+-#else
+-    jniThrowRuntimeException(env, "Cannot use parcels outside of Linux");
+-    return NULL;
+-#endif
+ }
+
+ static jobject Bitmap_createFromParcel(JNIEnv* env, jobject clazz, jobject parcel,
+@@ -1102,8 +1137,24 @@ static jboolean Bitmap_writeToParcel(JNIEnv* env, jobject, jlong bitmapHandle, j
+     traceSliceEnd();
+     return JNI_TRUE;
+ #else
+-    doThrowRE(env, "Cannot use parcels outside of Linux");
+-    return JNI_FALSE;
++    auto* p = parcelForJavaObject(env, parcel);
++    if (!p) return JNI_FALSE;
++    SkBitmap bitmap;
++    reinterpret_cast<BitmapWrapper*>(bitmapHandle)->getSkBitmap(&bitmap);
++    const auto color = bitmap.colorSpace() ? bitmap.colorSpace()->serialize() : nullptr;
++    const size_t size = bitmap.computeByteSize();
++    if (!bitmap.getPixels() || !size || size > INT32_MAX || bitmap.rowBytes() > INT32_MAX ||
++        p->writeInt32(!bitmap.isImmutable()) || p->writeInt32(bitmap.colorType()) ||
++        p->writeInt32(bitmap.alphaType()) ||
++        p->writeByteArray(color ? color->size() : 0, color ? color->bytes() : nullptr) ||
++        p->writeInt32(bitmap.width()) || p->writeInt32(bitmap.height()) ||
++        p->writeInt32(bitmap.rowBytes()) || p->writeInt32(density) ||
++        p->writeInt64(getParcelId()) || p->writeInt32(kInlineBlob) ||
++        p->writeByteArray(size, static_cast<const uint8_t*>(bitmap.getPixels()))) {
++        doThrowRE(env, "Could not write inline bitmap to parcel.");
++        return JNI_FALSE;
++    }
++    return JNI_TRUE;
+ #endif
+ }
+
+@@ -1324,7 +1375,7 @@ static jboolean Bitmap_sameAs(JNIEnv* env, jobject, jlong bm0Handle, jlong bm1Ha
  static void Bitmap_prepareToDraw(JNIEnv* env, jobject, jlong bitmapPtr) {
      LocalScopedBitmap bitmapHandle(bitmapPtr);
      if (!bitmapHandle.valid()) return;

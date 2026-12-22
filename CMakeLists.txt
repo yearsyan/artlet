@@ -247,8 +247,10 @@ if(ARTLET_ENABLE_SDL)
     target_link_libraries(artlet PRIVATE ${ARTLET_SDL_TARGET})
     if(APPLE)
         enable_language(OBJCXX)
-        set_source_files_properties(src/graphics/host_vsync_darwin.mm src/graphics/metal_presenter.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-        target_sources(artlet PRIVATE src/graphics/host_vsync_darwin.mm src/graphics/metal_presenter.mm)
+        set_source_files_properties(src/graphics/host_vsync_darwin.mm src/graphics/metal_presenter.mm
+            src/platform/darwin_scroll.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_sources(artlet PRIVATE src/graphics/host_vsync_darwin.mm src/graphics/metal_presenter.mm
+            src/platform/darwin_scroll.mm)
         target_link_libraries(artlet PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreVideo")
         set_target_properties(artlet PROPERTIES OBJCXX_STANDARD 20)
     elseif(UNIX AND NOT APPLE)
@@ -260,7 +262,7 @@ if(ARTLET_ENABLE_SDL)
         # No automation code or extra input channel is linked into the CLI.
         add_executable(artlet-sdl-test EXCLUDE_FROM_ALL src/cli/main.cpp src/cli/prepare_macos.cpp
             src/audio/sdl_audio.cpp src/graphics/sdl_window.cpp src/graphics/host_vsync_darwin.mm
-            src/graphics/metal_presenter.mm tests/darwin_sdl_driver.mm)
+            src/graphics/metal_presenter.mm src/platform/darwin_scroll.mm tests/darwin_sdl_driver.mm)
         target_compile_definitions(artlet-sdl-test PRIVATE ARTLET_ENABLE_SDL=1 ARTLET_SDL_TEST_DRIVER=1)
         target_link_libraries(artlet-sdl-test PRIVATE artlet_core ${ARTLET_SDL_TARGET}
             "-framework Cocoa" "-framework QuartzCore" "-framework CoreVideo")

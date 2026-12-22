@@ -25,6 +25,7 @@
     "framework-location.jar",
     "framework-bluetooth.jar",
     "framework-wifi.jar",
+    "framework-nfc.jar",
     "framework-telecom.jar",
     "org.apache.http.legacy.jar"
   ],

@@ -799,6 +799,7 @@ public final class HostContext extends ContextWrapper {
                 || Context.SHORTCUT_SERVICE.equals(name) || Context.MEDIA_ROUTER_SERVICE.equals(name)
                 || Context.MEDIA_SESSION_SERVICE.equals(name) || Context.NSD_SERVICE.equals(name)
                 || Context.BATTERY_SERVICE.equals(name) || Context.USB_SERVICE.equals(name)
+                || Context.NFC_SERVICE.equals(name)
                 || Context.RESTRICTIONS_SERVICE.equals(name) || HostDeviceServices.VOICE.equals(name)) {
             synchronized (mDeviceServices) {
                 Object service = mDeviceServices.get(name);
@@ -1154,6 +1155,7 @@ public final class HostContext extends ContextWrapper {
         if (serviceClass == android.telephony.SubscriptionManager.class) return Context.TELEPHONY_SUBSCRIPTION_SERVICE;
         if (serviceClass != null) {
             String cn = serviceClass.getName();
+            if ("android.nfc.NfcManager".equals(cn)) return Context.NFC_SERVICE;
             if ("android.telephony.TelephonyRegistryManager".equals(cn)) return "telephony_registry";
             if ("android.os.DeviceIdleManager".equals(cn)) return "deviceidle";
             if ("android.os.PowerExemptionManager".equals(cn)) return "power_exemption";

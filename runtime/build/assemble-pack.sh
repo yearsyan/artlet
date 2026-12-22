@@ -148,6 +148,7 @@ if (( ANDROID_API_LEVEL >= 37 )); then
     copy_boot_jar "$SOONG_INTERMEDIATES/frameworks/base/location/framework-location.impl/android_common/aligned/framework-location.jar"
     copy_boot_jar "$MODULES/Bluetooth/framework/framework-bluetooth.impl/android_common/aligned/framework-bluetooth.jar"
     copy_boot_jar "$MODULES/Wifi/framework/framework-wifi.impl/android_common/aligned/framework-wifi.jar"
+    copy_boot_jar "$MODULES/Nfc/framework/framework-nfc.impl/android_common/aligned/framework-nfc.jar"
     copy_boot_jar "$MODULES/Telephony/telecom/framework/framework-telecom.impl/android_common/aligned/framework-telecom.jar"
     copy_boot_jar "$SOONG_INTERMEDIATES/external/apache-http/org.apache.http.legacy.impl/android_common/aligned/org.apache.http.legacy.jar"
 fi

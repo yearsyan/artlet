@@ -82,7 +82,7 @@ class DarwinPackTest(unittest.TestCase):
         for name in (
             "framework-connectivity-t", "framework-profiling", "framework-mediaprovider",
             "framework-graphics", "framework-tethering", "framework-location",
-            "framework-bluetooth", "framework-wifi",
+            "framework-bluetooth", "framework-wifi", "framework-nfc",
             "framework-telecom", "org.apache.http.legacy",
         ):
             rel = f"bootclasspath/{name}.jar"

@@ -300,7 +300,9 @@ int64_t futex(const uint64_t* args) {
         std::mutex mu;
         std::unordered_map<uint64_t, std::list<Waiter>> queues;
     };
-    static std::array<FutexShard, kFutexShards> shards;
+    // Guest waiters can still be waking during host exit handlers. Their mutexes
+    // and condition variables must remain valid for the lifetime of the process.
+    static auto& shards = *new std::array<FutexShard, kFutexShards>;
 
     const auto addr = args[0];
     if (!addr || (addr & 3)) return -EINVAL;

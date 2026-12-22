@@ -17,6 +17,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.DisplayMetrics;
+import android.view.Choreographer;
 
 import dalvik.system.PathClassLoader;
 
@@ -452,6 +453,7 @@ public final class ArtletBootstrap {
         } finally {
             sStopping.set(true);
             try {
+                flushPendingScroll();
                 HostVsyncScheduler.shutdown();
                 HostServiceRegistry.setActivityManagerBridge(null);
                 ArtletProcess proc = sProcess;
@@ -863,6 +865,7 @@ public final class ArtletBootstrap {
                     latch.countDown();
                     return;
                 }
+                if (idx[0] == 0) flushPendingScroll();
                 HostViewRoot root = getActiveViewRoot();
                 int cur = idx[0];
                 if (cur == 0) {
@@ -969,94 +972,85 @@ public final class ArtletBootstrap {
         }
     }
 
-    /**
-     * Dispatches native Android SOURCE_MOUSE ACTION_SCROLL first; if the active View hierarchy
-     * does not handle generic scroll events (mobile-only custom views), falls back cleanly to
-     * an interactive touch swipe centered at (x, y).
-     */
-    public static boolean dispatchInteractiveScroll(final int x,
-                                                    final int y,
-                                                    final float hScroll,
-                                                    final float vScroll,
-                                                    final int metaState,
-                                                    final long inputSeq) {
-        final Handler handler = sMainHandler;
-        if (handler == null || sStopping.get()) {
-            return false;
+    // Main-Looper only. Keep the samples for one frame together, including their exact
+    // sequence numbers: other input producers can allocate sequences between wheel events.
+    private static PendingScroll sPendingScroll;
+
+    private static final class PendingScroll implements Choreographer.FrameCallback {
+        final HostViewRoot root;
+        final long generation;
+        final int x, y, meta;
+        final ArrayList<Long> sequences = new ArrayList<>();
+        float dx, dy;
+
+        PendingScroll(HostViewRoot root, int x, int y, int meta) {
+            this.root = root;
+            this.generation = root.getRootGeneration();
+            this.x = x;
+            this.y = y;
+            this.meta = meta;
         }
-        final CountDownLatch latch = new CountDownLatch(1);
-        final boolean[] handled = new boolean[]{false};
-        final boolean[] ok = new boolean[]{false};
-        final int[] dims = new int[]{DeviceState.DEFAULT_WIDTH_PX, DeviceState.DEFAULT_HEIGHT_PX};
-        final long errSeqBefore = sRuntimeErrorSeq.get();
-        handler.post(() -> {
+
+        boolean matches(HostViewRoot target, int px, int py, int modifiers) {
+            return root == target && generation == root.getRootGeneration()
+                    && x == px && y == py && meta == modifiers;
+        }
+
+        @Override public void doFrame(long frameTimeNanos) {
+            if (sPendingScroll == this) deliver();
+        }
+
+        void deliver() {
+            sPendingScroll = null;
+            long last = sequences.get(sequences.size() - 1);
             try {
-                HostViewRoot root = getActiveViewRoot();
-                if (root != null && root.isActive()) {
-                    ArtletProcess proc = sProcess;
-                    if (proc != null) {
-                        dims[0] = Math.max(1, proc.deviceState.widthPx);
-                        dims[1] = Math.max(1, proc.deviceState.heightPx);
-                    }
-                    handled[0] = root.dispatchScrollEvent(x, y, hScroll, vScroll, metaState, inputSeq);
-                    if (handled[0]) {
-                        recordCompletedInputSeq(inputSeq);
-                        if (HostVsyncScheduler.isControlledClock()) {
-                            finishGestureAndCommit(handler, inputSeq, errSeqBefore, ok, latch, 2);
-                            return;
-                        }
-                        scheduleOrAckInteractiveInput(getActiveViewRoot(), inputSeq);
-                        ok[0] = (sRuntimeErrorSeq.get() == errSeqBefore);
-                    } else {
-                        ok[0] = (sRuntimeErrorSeq.get() == errSeqBefore);
-                    }
-                } else {
-                    handled[0] = true;
-                    recordCompletedInputSeq(inputSeq);
-                    ackAwaitingInputSeqs();
-                    ok[0] = (sRuntimeErrorSeq.get() == errSeqBefore);
+                if (!sStopping.get() && root == getActiveViewRoot() && root.isActive()
+                        && generation == root.getRootGeneration() && !HostVsyncScheduler.isPaused()) {
+                    root.dispatchScrollPixels(x, y, dx, dy, meta, last);
                 }
             } catch (Throwable t) {
                 reportUncaughtError("dispatchInteractiveScroll", t);
             } finally {
-                if (latch.getCount() > 0) {
-                    latch.countDown();
-                }
+                for (long seq : sequences) recordCompletedInputSeq(seq);
+                if (sStopping.get() || HostVsyncScheduler.isPaused()) ackAwaitingInputSeqs();
+                else scheduleOrAckInteractiveInput(getActiveViewRoot(), last);
             }
-        });
-        boolean awaited;
-        try {
-            awaited = latch.await(5, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
         }
-        if (!awaited || !ok[0]) {
-            return false;
+    }
+
+    private static void flushPendingScroll() {
+        PendingScroll pending = sPendingScroll;
+        if (pending == null) return;
+        Choreographer.getInstance().removeFrameCallback(pending);
+        pending.deliver();
+    }
+
+    public static boolean dispatchInteractiveScroll(int x, int y, float dx, float dy,
+                                                     int metaState, long inputSeq) {
+        if (HostVsyncScheduler.isControlledClock()) {
+            return dispatchInputAndCommit(inputSeq,
+                    root -> root.dispatchScrollPixels(x, y, dx, dy, metaState, inputSeq));
         }
-        if (handled[0]) {
-            return true;
-        }
-        // Fallback for views that ignore ACTION_SCROLL: convert wheel delta into a touch swipe.
-        final int halfSpan = 110;
-        int x1 = x, y1 = y, x2 = x, y2 = y;
-        if (Math.abs(vScroll) >= Math.abs(hScroll) && Math.abs(vScroll) > 0.01f) {
-            int dir = (vScroll < 0.0f) ? -1 : 1;
-            y1 = Math.max(0, Math.min(dims[1] - 1, y - dir * halfSpan));
-            y2 = Math.max(0, Math.min(dims[1] - 1, y + dir * halfSpan));
-        } else if (Math.abs(hScroll) > 0.01f) {
-            // Android AXIS_HSCROLL > 0 scrolls right (reveals right content -> finger drags left).
-            int dir = (hScroll > 0.0f) ? -1 : 1;
-            x1 = Math.max(0, Math.min(dims[0] - 1, x - dir * halfSpan));
-            x2 = Math.max(0, Math.min(dims[0] - 1, x + dir * halfSpan));
-        } else {
-            handler.post(() -> {
+        Handler handler = sMainHandler;
+        if (handler == null || sStopping.get()) return false;
+        return handler.post(() -> {
+            if (sPendingScroll != null && !sPendingScroll.matches(getActiveViewRoot(), x, y, metaState)) {
+                flushPendingScroll();
+            }
+            HostViewRoot root = getActiveViewRoot();
+            if (root == null || !root.isActive() || sStopping.get() || HostVsyncScheduler.isPaused()) {
                 recordCompletedInputSeq(inputSeq);
                 ackAwaitingInputSeqs();
-            });
-            return true;
-        }
-        return dispatchInteractiveSwipe(x1, y1, x2, y2, 160, inputSeq);
+                return;
+            }
+            if (sPendingScroll == null) {
+                sPendingScroll = new PendingScroll(root, x, y, metaState);
+                Choreographer.getInstance().postFrameCallback(sPendingScroll);
+            }
+            sPendingScroll.dx += dx;
+            sPendingScroll.dy += dy;
+            sPendingScroll.sequences.add(inputSeq);
+        });
     }
 
     public static boolean dispatchInteractiveMouseButton(final int action,
@@ -1122,6 +1116,7 @@ public final class ArtletBootstrap {
                     latch.countDown();
                     return;
                 }
+                if (idx[0] == 0) flushPendingScroll();
                 HostViewRoot root = getActiveViewRoot();
                 int cur = idx[0];
                 if (cur == 0) {
@@ -1255,6 +1250,8 @@ public final class ArtletBootstrap {
 
     public static void setDisplayPaused(final boolean paused) {
         HostVsyncScheduler.setPaused(paused);
+        Handler handler = sMainHandler;
+        if (paused && handler != null) handler.post(ArtletBootstrap::flushPendingScroll);
     }
 
     public static void dispatchTrimMemory(final int level) {
@@ -1675,6 +1672,7 @@ public final class ArtletBootstrap {
         final long errSeqBefore = sRuntimeErrorSeq.get();
         handler.post(() -> {
             try {
+                flushPendingScroll();
                 HostViewRoot root = getActiveViewRoot();
                 if (root != null) {
                     action.run(root);
@@ -1703,6 +1701,7 @@ public final class ArtletBootstrap {
         final long errSeqBefore = sRuntimeErrorSeq.get();
         handler.post(() -> {
             try {
+                flushPendingScroll();
                 HostViewRoot root = getActiveViewRoot();
                 if (root != null) {
                     action.run(root);
@@ -1747,6 +1746,7 @@ public final class ArtletBootstrap {
         final long errSeqBefore = sRuntimeErrorSeq.get();
         handler.post(() -> {
             try {
+                flushPendingScroll();
                 ArtletProcess cur = sProcess;
                 if (cur != null && !sStopping.get()) {
                     if (inputSeq > 0L) {
@@ -1828,6 +1828,7 @@ public final class ArtletBootstrap {
         if (handler != null && looper != null) {
             handler.post(() -> {
                 try {
+                    flushPendingScroll();
                     // Detach MessageQueue FD listener on the main Looper BEFORE looper.quit()
                     // so legacy MessageQueue never dereferences a disposed native mPtr.
                     HostVsyncScheduler.shutdown();

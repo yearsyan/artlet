@@ -2,6 +2,7 @@
 #include "graphics/sdl_window.hpp"
 #if defined(__APPLE__)
 #include "graphics/metal_presenter.hpp"
+#include "platform/darwin_scroll.hpp"
 #elif defined(__linux__)
 #include "graphics/gl_presenter.hpp"
 #endif
@@ -116,12 +117,10 @@ public:
                 back.meta = cmd.meta;
                 return;
             }
-            if (cmd.kind == InputCmd::Kind::Scroll && back.kind == InputCmd::Kind::Scroll) {
-                back.x1 = cmd.x1;
-                back.y1 = cmd.y1;
+            if (cmd.kind == InputCmd::Kind::Scroll && back.kind == InputCmd::Kind::Scroll &&
+                back.x1 == cmd.x1 && back.y1 == cmd.y1 && back.meta == cmd.meta) {
                 back.f1 += cmd.f1;
                 back.f2 += cmd.f2;
-                back.meta = cmd.meta;
                 back.received_ns = cmd.received_ns;
                 return;
             }
@@ -615,8 +614,12 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
     SDL_RaiseWindow(window);
 #endif
     AsyncInputDispatcher dispatcher(backend);
-    const Uint32 frame_ready_event = SDL_RegisterEvents(2);
+    const Uint32 frame_ready_event = SDL_RegisterEvents(3);
     const Uint32 desktop_ui_event = (frame_ready_event != 0) ? (frame_ready_event + 1) : 0;
+    const Uint32 precise_scroll_event = frame_ready_event ? frame_ready_event + 2 : 0;
+#if defined(__APPLE__)
+    pal::DarwinScrollMonitor scroll_monitor(window, precise_scroll_event);
+#endif
     std::atomic<bool> wake_pending{false};
     std::atomic<bool> push_failed{false};
     std::atomic<bool> desktop_ui_wake_pending{false};
@@ -1577,6 +1580,9 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                 }
             }
         }
+#if defined(__APPLE__)
+        wait_ms = scroll_monitor.limit_wait_ms(wait_ms);
+#endif
         immediate_check = false;
 
         SDL_Event ev;
@@ -1596,7 +1602,15 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                     saw_other_event = true;
                     const int64_t ev_recv_ns =
                         (diag || debug_hotkey_enabled) ? pal::host_monotonic_ns() : 0;
-                    switch (ev.type) {
+#if defined(__APPLE__)
+                    if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_KEY_DOWN ||
+                        ev.type == SDL_EVENT_WINDOW_FOCUS_LOST || ev.type == SDL_EVENT_WINDOW_HIDDEN ||
+                        ev.type == SDL_EVENT_WINDOW_MINIMIZED || ev.type == SDL_EVENT_WINDOW_RESIZED) {
+                        scroll_monitor.cancel();
+                    }
+#endif
+                    const bool precise = precise_scroll_event && ev.type == precise_scroll_event;
+                    switch (precise ? static_cast<Uint32>(SDL_EVENT_MOUSE_WHEEL) : ev.type) {
                         case SDL_EVENT_QUIT:
                         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                             quit = true;
@@ -1844,9 +1858,8 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                         }
 
                         case SDL_EVENT_MOUSE_WHEEL: {
-                            // Wheel deltas are scroll units. Transform only the cursor position.
                             float x, y;
-                            if (dragging || pinching ||
+                            if (window_minimized || dragging || pinching ||
                                 !SDL_RenderCoordinatesFromWindow(renderer, ev.wheel.mouse_x,
                                                                  ev.wheel.mouse_y, &x, &y) ||
                                 !inside(x, y)) {
@@ -1854,12 +1867,10 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                             }
                             const int32_t mx = clamp_coord(x, fb_w);
                             const int32_t my = clamp_coord(y, fb_h);
-                            // SDL3's wheel x/y already incorporate the host OS's natural scrolling
-                            // preference on macOS/Wayland (matching Android AXIS_HSCROLL/AXIS_VSCROLL
-                            // and desktop browsers). Do not undo SDL_MOUSEWHEEL_FLIPPED here.
+                            // Both sources already respect the OS natural scrolling preference.
                             const float wx = ev.wheel.x;
                             const float wy = ev.wheel.y;
-                            if (std::abs(wx) <= 0.001f && std::abs(wy) <= 0.001f) break;
+                            if (!std::isfinite(wx) || !std::isfinite(wy) || (wx == 0 && wy == 0)) break;
                             if (debug_hotkey_enabled) {
                                 debug_overlay.record_input_event(ev_recv_ns);
                             }
@@ -1879,8 +1890,17 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                                 cmd.kind = InputCmd::Kind::Scroll;
                                 cmd.x1 = mx;
                                 cmd.y1 = my;
-                                cmd.f1 = wx;
-                                cmd.f2 = wy;
+                                // Convert the vector with the same transform as the cursor.
+                                // Subtracting the origin cancels any letterbox offset. Precise
+                                // devices already supply points, SDL wheels supply fractional ticks.
+                                constexpr float kPointsPerTick = 40.0f;
+                                const float unit = precise ? 1.0f : kPointsPerTick;
+                                float end_x, end_y;
+                                if (!SDL_RenderCoordinatesFromWindow(renderer, ev.wheel.mouse_x + wx * unit,
+                                                                     ev.wheel.mouse_y + wy * unit,
+                                                                     &end_x, &end_y)) break;
+                                cmd.f1 = end_x - x;
+                                cmd.f2 = end_y - y;
                                 cmd.meta = meta;
                                 cmd.received_ns = ev_recv_ns;
                                 dispatcher.enqueue(std::move(cmd));
@@ -1974,6 +1994,12 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                 ++drained;
             } while (!quit && drained < kMaxEventsPerTurn && SDL_PollEvent(&ev));
         }
+#if defined(__APPLE__)
+        if (scroll_monitor.has_pending_fling()) {
+            if (quit || window_minimized || dragging || pinching) scroll_monitor.cancel();
+            else scroll_monitor.pump(HostVsyncEngine::instance().frame_interval_ns());
+        }
+#endif
         if (diag) {
             if (saw_frame_event) {
                 tel.record_sdl_wakeup(SdlWakeReason::FrameCommit);

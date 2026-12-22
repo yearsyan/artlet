@@ -802,7 +802,10 @@ int main(int argc, char** argv) {
         if (!window_ok || !window->run(
                 *backend,
                 [&]() {
-                    return g_sigint_received.load(std::memory_order_acquire) || server.stop_requested();
+                    // A dead main looper can no longer service a window, even if ART
+                    // still has worker threads. Keep headless diagnostics available.
+                    return g_sigint_received.load(std::memory_order_acquire) ||
+                           server.stop_requested() || !backend->is_running();
                 },
                 &sdl_err)) {
             std::cerr << "SDL3 window error: " << sdl_err

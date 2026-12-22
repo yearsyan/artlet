@@ -41,6 +41,7 @@ public:
     void stop() override;
     void set_standalone_process(bool standalone) { standalone_process_ = standalone; }
     bool is_standalone_process() const { return standalone_process_; }
+    bool is_running() const { return running_.load(std::memory_order_acquire); }
     bool cli_stopping() const { return cli_stopping_.load(); }
     void set_compat_mode(const std::string& mode) { compat_mode_ = mode; }
     void set_webview(const std::string& engine, const std::filesystem::path& plugins) {
@@ -297,7 +298,7 @@ private:
     std::string host_clipboard_text_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
-    bool running_ = false;
+    std::atomic<bool> running_{false};
     bool standalone_process_ = false;
     std::atomic<bool> cli_stopping_{false};
     bool startup_done_ = false;
