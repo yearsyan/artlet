@@ -4,6 +4,7 @@
 #include <functional>
 #include <string>
 
+#include "graphics/debug_overlay.hpp"
 #include "runtime/backend.hpp"
 
 struct SDL_Window;
@@ -15,7 +16,11 @@ struct SdlWindowOptions {
     std::string title = "Artlet";
     uint32_t display_width = runtime::kDefaultDisplayWidth;
     uint32_t display_height = runtime::kDefaultDisplayHeight;
+    uint32_t display_dpi = runtime::kDefaultDisplayDpi;
     bool freeform = true;
+    DebugOverlayMode debug_info = DebugOverlayMode::Off;
+    uint64_t memory_limit_bytes = 0;
+    std::string guest_backend;
 };
 
 // Owned by the CLI thread. On Linux the window can be prepared while ART

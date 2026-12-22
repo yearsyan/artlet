@@ -164,6 +164,69 @@ public:
     uint32_t blur_w = 0;
     uint32_t blur_h = 0;
 
+    id<MTLTexture> overlay_ring[3] = {nil, nil, nil};
+    id<MTLTexture> overlay_tex = nil;
+    uint32_t overlay_slot = 0;
+    uint32_t overlay_w = 0;
+    uint32_t overlay_h = 0;
+    uint64_t overlay_revision = 0;
+
+    void set_overlay(const DebugOverlayBitmap& overlay) override {
+        @autoreleasepool {
+            if (!overlay.valid()) {
+                overlay_tex = nil;
+                overlay_w = 0;
+                overlay_h = 0;
+                overlay_revision = 0;
+                return;
+            }
+            if (overlay.revision == overlay_revision && overlay_tex &&
+                overlay_w == overlay.width && overlay_h == overlay.height) {
+                return;
+            }
+            overlay_slot = (overlay_slot + 1u) % 3u;
+            id<MTLTexture> slot_tex = overlay_ring[overlay_slot];
+            if (!slot_tex || slot_tex.width != overlay.width || slot_tex.height != overlay.height) {
+                auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                             width:overlay.width
+                                                                            height:overlay.height
+                                                                         mipmapped:NO];
+                td.storageMode = MTLStorageModeShared;
+                td.usage = MTLTextureUsageShaderRead;
+                slot_tex = [layer.device newTextureWithDescriptor:td];
+                overlay_ring[overlay_slot] = slot_tex;
+            }
+            if (!slot_tex) return;
+            [slot_tex replaceRegion:MTLRegionMake2D(0, 0, overlay.width, overlay.height)
+                        mipmapLevel:0
+                          withBytes:overlay.rgba
+                        bytesPerRow:overlay.width * 4u];
+            overlay_tex = slot_tex;
+            overlay_w = overlay.width;
+            overlay_h = overlay.height;
+            overlay_revision = overlay.revision;
+        }
+    }
+
+    void encode_overlay(id<MTLRenderCommandEncoder> encoder, uint32_t dw, uint32_t dh) {
+        if (!overlay_tex || overlay_w == 0 || overlay_h == 0 || dw == 0 || dh == 0) return;
+        const double margin = std::clamp(std::floor(std::min(dw, dh) / 48.0), 8.0, 20.0);
+        const double max_w = std::max(1.0, static_cast<double>(dw) - 2.0 * margin);
+        const double max_h = std::max(1.0, static_cast<double>(dh) - 2.0 * margin);
+        double draw_w = static_cast<double>(overlay_w);
+        double draw_h = static_cast<double>(overlay_h);
+        if (draw_w > max_w || draw_h > max_h) {
+            const double fit = std::min(max_w / draw_w, max_h / draw_h);
+            draw_w = std::max(1.0, std::floor(draw_w * fit));
+            draw_h = std::max(1.0, std::floor(draw_h * fit));
+        }
+        const MTLViewport vp = {margin, margin, draw_w, draw_h, 0, 1};
+        [encoder setViewport:vp];
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setFragmentTexture:overlay_tex atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+
     bool finalize_and_capture(id<MTLCommandBuffer> commands,
                               id<CAMetalDrawable> drawable,
                               const std::shared_ptr<const MetalFrame>& lease,
@@ -247,6 +310,9 @@ public:
             [encoder setRenderPipelineState:pipeline];
             [encoder setFragmentTexture:source atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            encode_overlay(encoder,
+                           static_cast<uint32_t>(drawable.texture.width),
+                           static_cast<uint32_t>(drawable.texture.height));
             [encoder endEncoding];
 
             return finalize_and_capture(commands, drawable, frame, capture);
@@ -520,6 +586,7 @@ public:
                 }
             }
 
+            encode_overlay(encoder, dw, dh);
             [encoder endEncoding];
             return finalize_and_capture(commands, drawable, lease, capture);
         }

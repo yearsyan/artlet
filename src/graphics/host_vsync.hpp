@@ -213,6 +213,7 @@ public:
     double effective_refresh_hz() const;
     double display_refresh_hz() const;
     int64_t frame_interval_ns() const;
+    uint32_t max_fps_cap() const;
     VsyncSourceKind source_kind() const;
 
 private:

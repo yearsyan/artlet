@@ -89,6 +89,7 @@ set_target_properties(artlet_gfx PROPERTIES
 add_library(artlet_core STATIC
     ${ARTLET_PAL}
     src/platform/memory_watchdog.cpp
+    src/graphics/debug_overlay.cpp
     src/graphics/framebuffer.cpp
     src/graphics/frame_telemetry.cpp
     src/graphics/host_vsync.cpp
@@ -250,9 +251,9 @@ if(ARTLET_ENABLE_SDL)
     if(APPLE AND ARTLET_BUILD_TESTS)
         # The test executable accepts process-local AppKit events via stdin.
         # No automation code or extra input channel is linked into the CLI.
-        add_executable(artlet-sdl-test EXCLUDE_FROM_ALL src/cli/main.cpp src/audio/sdl_audio.cpp
-            src/graphics/sdl_window.cpp src/graphics/host_vsync_darwin.mm src/graphics/metal_presenter.mm
-            tests/darwin_sdl_driver.mm)
+        add_executable(artlet-sdl-test EXCLUDE_FROM_ALL src/cli/main.cpp src/cli/prepare_macos.cpp
+            src/audio/sdl_audio.cpp src/graphics/sdl_window.cpp src/graphics/host_vsync_darwin.mm
+            src/graphics/metal_presenter.mm tests/darwin_sdl_driver.mm)
         target_compile_definitions(artlet-sdl-test PRIVATE ARTLET_ENABLE_SDL=1 ARTLET_SDL_TEST_DRIVER=1)
         target_link_libraries(artlet-sdl-test PRIVATE artlet_core ${ARTLET_SDL_TARGET}
             "-framework Cocoa" "-framework QuartzCore" "-framework CoreVideo")

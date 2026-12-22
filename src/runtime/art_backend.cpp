@@ -774,6 +774,45 @@ json::Value ArtRuntimeBackend::status_json() const {
     return json::Value(std::move(obj));
 }
 
+bool ArtRuntimeBackend::debug_snapshot(RuntimeDebugSnapshot* out) const {
+    if (!out) return false;
+    RuntimeDebugSnapshot snap{};
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        snap.display_width = display_width_;
+        snap.display_height = display_height_;
+        snap.display_dpi = display_dpi_;
+        snap.freeform_mode = freeform_mode_;
+        snap.controlled_clock = (clock_.mode() == ARTLET_CLOCK_CONTROLLED);
+        snap.network_online = network_online_;
+        snap.network_latency_ms = network_latency_ms_;
+        snap.package_name = package_name_;
+        snap.activity_name = activity_name_;
+        snap.renderer_selected = graphics_telemetry_.selected;
+        snap.active_window_renderer = active_window_renderer_;
+        snap.gl_renderer = graphics_telemetry_.gl_renderer;
+        snap.sync_dropped_frames = sync_dropped_frames_;
+    }
+    HwuiStats hw{};
+    hwui_bridge_.get_stats(&hw);
+    if (hw.gl_renderer[0] != '\0') {
+        snap.gl_renderer = hw.gl_renderer;
+    }
+    snap.hw_dropped_frames = hw.dropped_frames;
+    snap.readback_ms_p50 = hw.readback_ms_p50;
+    snap.live_gpu_surfaces = art::live_gpu_surface_count();
+    {
+        const auto egl_st = gfx::HostEglLayer::instance().stats();
+        const auto surf_st = gfx::HostSurfaceRegistry::instance().stats();
+        const auto st_st = gfx::HostSurfaceTextureRegistry::instance().stats();
+        snap.live_egl_contexts = egl_st.live_contexts;
+        snap.live_child_surfaces = surf_st.live_child_surfaces;
+        snap.live_surface_textures = st_st.live_surface_textures;
+    }
+    *out = std::move(snap);
+    return true;
+}
+
 json::Value ArtRuntimeBackend::frame_stats_json(bool reset, bool include_samples) {
     auto& tel = gfx::FrameTelemetry::instance();
     if (reset) {

@@ -462,6 +462,12 @@ bool parse_run_args(int argc,
         }
         opts.vsync_diag = b;
     }
+    if (auto v = env("ARTLET_DEBUG_INFO")) {
+        if (!gfx::parse_debug_overlay_mode(*v, &opts.debug_info)) {
+            return fail("invalid ARTLET_DEBUG_INFO value '" + *v +
+                        "' (expected compact, full, or off).");
+        }
+    }
     if (auto v = env("ARTLET_VIRTUAL_STATUS_BAR")) {
         bool b = false;
         if (parse_bool_flag(*v, &b)) opts.virtual_status_bar = b;
@@ -598,6 +604,30 @@ bool parse_run_args(int argc,
             }
         } else if (arg == "--vsync-diag") {
             opts.vsync_diag = true;
+        } else if (arg == "--debug-info") {
+            if (has_inline_val) {
+                if (!gfx::parse_debug_overlay_mode(val, &opts.debug_info)) {
+                    return fail("invalid --debug-info value '" + val +
+                                "' (expected compact, full, or off).");
+                }
+            } else {
+                // Bare `--debug-info` defaults to compact; consume a following token only when
+                // it is an explicit mode keyword so `artlet --debug-info app.apk` still works.
+                bool consumed_mode = false;
+                if (i + 1 < argc) {
+                    const std::string next_low = to_lower_ascii(argv[i + 1]);
+                    if (next_low == "compact" || next_low == "basic" || next_low == "mini" ||
+                        next_low == "short" || next_low == "full" || next_low == "detail" ||
+                        next_low == "detailed" || next_low == "verbose" || next_low == "off") {
+                        gfx::parse_debug_overlay_mode(next_low, &opts.debug_info);
+                        ++i;
+                        consumed_mode = true;
+                    }
+                }
+                if (!consumed_mode) {
+                    opts.debug_info = gfx::DebugOverlayMode::Compact;
+                }
+            }
         } else if (arg == "--max-memory") {
             if (!take_val(tmp, "--max-memory")) return false;
             if (!parse_memory_limit(tmp, &opts.max_memory_bytes)) {
@@ -793,6 +823,7 @@ void print_usage(std::ostream& out) {
         << "  --compat <trace|counts|off>  APK compatibility log (default: trace, saves artlet-compat.json)\n"
         << "  --max-memory <size|off>      Process OOM watchdog limit, e.g. 2G, 4096M, off (default: auto, env ARTLET_MAX_MEMORY)\n"
         << "  --vsync-diag                 Enable frame scheduling telemetry (env ARTLET_VSYNC_DIAG=1)\n"
+        << "  --debug-info[=<compact|full|off>]  Show top-left debug HUD overlay; enables F3 toggle and Shift+F3 mode switch (env ARTLET_DEBUG_INFO)\n"
         << "  -V, --version                Print build and ABI version info\n"
         << "  -h, --help                   Show this help message\n"
         << "\n"
@@ -917,7 +948,7 @@ int run_doctor(int argc, char** argv, const BuildInfo& info) {
         "ARTLET_STATE_HOME",       "ARTLET_VIRTUAL_STATUS_BAR","ARTLET_VIRTUAL_NAV_BAR",
         "ARTLET_STATUS_BAR_DP",    "ARTLET_NAV_BAR_DP",       "ARTLET_ANGLE_BACKEND",
         "ARTLET_RESIZE_BLUR",      "ARTLET_FRAMEWORK_JAR",    "ARTLET_FRAMEWORK_DEX",
-        "ARTLET_MAX_MEMORY",
+        "ARTLET_MAX_MEMORY",       "ARTLET_DEBUG_INFO",
     };
     bool any_env = false;
     for (const char* name : kKnownEnvs) {
