@@ -16,7 +16,7 @@ namespace artlet::cli {
 using EnvGetter = std::function<std::optional<std::string>(const char*)>;
 
 struct BuildInfo {
-    std::string version = "0.1.9";
+    std::string version = "0.1.10";
     bool sdl_enabled = false;
     bool arm64_translation = false;
     bool hw_video = false;
