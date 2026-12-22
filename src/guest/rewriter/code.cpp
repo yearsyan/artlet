@@ -389,21 +389,28 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
             edge(out, pc, Exit::Syscall);
             return finish(pc + 4);
         }
-        if ((op & 0xffffffe0) == 0xd53bd040) {
+        const auto sysreg = op & 0xffffffe0;
+        if (sysreg == 0xd53bd040) {
             edge(out, pc, Exit::ThreadPointer, op);
             return finish(pc + 4);
         }
-        if ((op & 0xffffffe0) == 0xd53b0020) { // MRS Xt, CTR_EL0 (traps in EL0 on Darwin)
+        constexpr uint32_t kReadCtr = 0xd53b0020;    // MRS Xt, CTR_EL0
+        constexpr uint32_t kReadDczid = 0xd53b00e0;  // MRS Xt, DCZID_EL0
+        if (sysreg == kReadCtr || sysreg == kReadDczid) {
             // RES1=1, DIC=1, IDC=1, CWG=4 (64B), ERG=4 (64B), DminLine=4 (64B),
             // L1Ip=PIPT (3), IminLine=4 (64B).
             constexpr uint64_t kCtrEl0 = 0xb444c004ull;
+            // DZP=1, BS=4 (64B). The rewriter does not implement DC ZVA,
+            // so guest memset routines must use their ordinary store path.
+            constexpr uint64_t kDczidEl0 = 0x14;
+            const uint64_t value = sysreg == kReadCtr ? kCtrEl0 : kDczidEl0;
             const unsigned rt = op & 31;
             if (rt == 18) {
                 edge(out, pc, Exit::Address);
-                quad(out, kCtrEl0);
+                quad(out, value);
                 return finish(pc + 4);
             }
-            if (rt != 31) constant(out, rt, kCtrEl0);
+            if (rt != 31) constant(out, rt, value);
             continue;
         }
         if ((op & 0xffffffe0) == 0xd50b7b20 || // DC CVAU, Xt
@@ -461,7 +468,6 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
         const bool barrier = decoded->id == ARM64_INS_CLREX ||
                              decoded->id == ARM64_INS_DMB || decoded->id == ARM64_INS_DSB ||
                              decoded->id == ARM64_INS_ISB;
-        const auto sysreg = op & 0xffffffe0;
         const bool flags = sysreg == 0xd53b4200 || sysreg == 0xd51b4200 ||
                            sysreg == 0xd53b4400 || sysreg == 0xd51b4400 ||
                            sysreg == 0xd53b4420 || sysreg == 0xd51b4420;
