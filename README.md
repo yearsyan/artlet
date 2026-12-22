@@ -29,6 +29,8 @@ Install the latest prebuilt CLI and matching Runtime Pack from GitHub Releases (
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash
+# Optional: also install the prebuilt CEF WebView plugin (or pass --webview-only later)
+curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash -s -- --with-webview
 
 # Launch an APK in a desktop window (add --headless for CI or headless hosts)
 artlet --apk app.apk --data-dir ./run1
@@ -45,7 +47,7 @@ artlet ctl --data-dir ./run1 key back
 artlet ctl --data-dir ./run1 stop
 ```
 
-The installer places `runtime/` next to `artlet` (`~/.local/share/artlet/runtime`), which `artlet` discovers automatically. To use a custom Runtime Pack directory instead, pass `--runtime-pack <dir>` or set `ARTLET_RUNTIME_PACK`.
+The installer reads the release's static `release-manifest.json` (no GitHub API rate limit) and places `runtime/` (and optionally `plugins/webview-cef/`) next to `artlet` under `~/.local/share/artlet`, which `artlet` discovers automatically. Re-running the installer incrementally updates only components whose version or SHA-256 changed. To use a custom Runtime Pack directory instead, pass `--runtime-pack <dir>` or set `ARTLET_RUNTIME_PACK`.
 
 ## Building from Source
 

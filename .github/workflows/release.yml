@@ -54,6 +54,7 @@ jobs:
             bash -n "$script"
           done
           python3 -B runtime/tests/test_darwin_pack.py
+          python3 scripts/generate_release_manifest.py --validate-only
 
   build-linux:
     name: Build Linux x86_64 (Ubuntu 22.04, SDL3 + Dynarmic)
@@ -333,26 +334,39 @@ jobs:
           retention-days: 14
 
   release:
-    name: Assemble Checksums & Publish Draft Release
+    name: Assemble Checksums, Manifest & Publish Draft Release
     needs: [preflight, build-linux, build-macos]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt and release-manifest.json
+        env:
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           (cd dist && sha256sum artlet-*.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
+          python3 scripts/generate_release_manifest.py \
+            --repo "${GH_REPO}" \
+            --tag "${RELEASE_TAG}" \
+            --dist-dir dist \
+            --output dist/release-manifest.json
+          cat dist/release-manifest.json
 
-      - name: Upload checksums artifact
+      - name: Upload checksums and manifest artifacts
         uses: actions/upload-artifact@v4
         with:
           name: artlet-checksums
-          path: dist/SHA256SUMS.txt
+          path: |
+            dist/SHA256SUMS.txt
+            dist/release-manifest.json
           if-no-files-found: error
           retention-days: 14
 
@@ -365,10 +379,10 @@ jobs:
         run: |
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" \
-              dist/artlet-*.tar.gz dist/SHA256SUMS.txt --clobber
+              dist/artlet-*.tar.gz dist/SHA256SUMS.txt dist/release-manifest.json --clobber
           else
             gh release create "${RELEASE_TAG}" \
-              dist/artlet-*.tar.gz dist/SHA256SUMS.txt \
+              dist/artlet-*.tar.gz dist/SHA256SUMS.txt dist/release-manifest.json \
               --draft \
               --title "Artlet ${RELEASE_TAG}" \
               --generate-notes
