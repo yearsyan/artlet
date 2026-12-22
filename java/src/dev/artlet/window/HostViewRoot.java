@@ -32,6 +32,7 @@ import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.EditText;
+import android.widget.TextView;
 
 import dev.artlet.bootstrap.NativeBridge;
 import dev.artlet.inspection.ViewTreeInspector;
@@ -177,6 +178,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     private boolean mImeDeleteConsumed = false;
     private View mImeFocusedView = null;
     private InputConnection mImeConnection = null;
+    private EditorInfo mImeEditorInfo = null;
     private boolean mImeComposingActive = false;
     private final int[] mLastImeRect = new int[]{-1, -1, -1, -1};
 
@@ -585,12 +587,21 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
 
     private void appendTreeLayers(List<ViewTreeInspector.WindowLayer> layers) {
         if (mDecorView != null) {
+            int mainFlags = mMainWindow.params != null ? mMainWindow.params.flags : 0;
+            boolean mainTouchable = (mainFlags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0;
+            boolean mainModal = mainTouchable && (mainFlags & (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)) == 0;
             layers.add(new ViewTreeInspector.WindowLayer(
-                    mDecorView, mMainWindow.left, mMainWindow.top, layers.size()));
+                    mDecorView, mMainWindow.left, mMainWindow.top, layers.size(), mainTouchable, mainModal));
         }
         for (WindowFrame ov : mOverlays) {
             if (ov.rootView != null && ov.rootView.getVisibility() == View.VISIBLE) {
-                layers.add(new ViewTreeInspector.WindowLayer(ov.rootView, ov.left, ov.top, layers.size()));
+                int flags = ov.params != null ? ov.params.flags : 0;
+                boolean touchable = (flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0;
+                boolean modal = touchable && (flags & (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)) == 0;
+                layers.add(new ViewTreeInspector.WindowLayer(
+                        ov.rootView, ov.left, ov.top, layers.size(), touchable, modal));
             }
         }
     }
@@ -915,7 +926,8 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
                         List<ViewTreeInspector.WindowLayer> layers = new ArrayList<>(appLayerCount);
                         for (int i = 0; i < appLayerCount; i++) {
                             HostWindowScene.Layer layer = scene.layers.get(i);
-                            layers.add(new ViewTreeInspector.WindowLayer(layer.view, layer.left, layer.top, i));
+                            layers.add(new ViewTreeInspector.WindowLayer(
+                                    layer.view, layer.left, layer.top, i, layer.touchable, layer.modal));
                         }
                         String json = ViewTreeInspector.dumpTreeJson(layers, treeMode == TreeMode.UNMERGED);
                         if (diag) {
@@ -2195,10 +2207,12 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
             InputConnection ic = host.onCreateInputConnection(ei);
             mImeFocusedView = host;
             mImeConnection = ic;
+            mImeEditorInfo = ic != null ? ei : null;
             return ic;
         } catch (Throwable ignored) {
             mImeFocusedView = null;
             mImeConnection = null;
+            mImeEditorInfo = null;
             return null;
         }
     }
@@ -2224,6 +2238,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         InputConnection old = mImeConnection;
         mImeFocusedView = null;
         mImeConnection = null;
+        mImeEditorInfo = null;
         mImeComposingActive = false;
         if (old != null) {
             try {
@@ -2418,6 +2433,161 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         }
         reportFocusedImeRect(focused);
         mDirty = true;
+    }
+
+    public boolean dispatchClearText(long inputSeq) {
+        if (inputSeq > mPendingInputSeq) {
+            mPendingInputSeq = inputSeq;
+        }
+        if (!mActive || mDecorView == null) {
+            return false;
+        }
+        View target = mFocusedWindow != null ? mFocusedWindow.rootView : mDecorView;
+        if (target == null) return false;
+        View focused = target.findFocus();
+        if (focused == null || !focused.isEnabled()) {
+            return false;
+        }
+        if (!(focused instanceof EditText) && !focused.onCheckIsTextEditor()) {
+            return false;
+        }
+        mImeComposingActive = false;
+        if (focused instanceof EditText) {
+            EditText et = (EditText) focused;
+            Editable ed = et.getText();
+            if (ed != null) {
+                BaseInputConnection.removeComposingSpans(ed);
+                ed.clear();
+            } else {
+                et.setText("");
+            }
+            Editable after = et.getText();
+            if (after != null && after.length() > 0) {
+                return false;
+            }
+            reportFocusedImeRect(focused);
+            mDirty = true;
+            return true;
+        }
+        InputConnection ic = obtainInputConnection(focused);
+        if (ic == null) {
+            return false;
+        }
+        ic.finishComposingText();
+        boolean cleared = false;
+        if (ic.performContextMenuAction(android.R.id.selectAll)) {
+            cleared = ic.commitText("", 1);
+        }
+        if (!cleared) {
+            final int kChunk = 16384;
+            final int kMaxPasses = 64;
+            for (int pass = 0; pass < kMaxPasses; pass++) {
+                CharSequence sel = ic.getSelectedText(0);
+                CharSequence before = ic.getTextBeforeCursor(kChunk, 0);
+                CharSequence after = ic.getTextAfterCursor(kChunk, 0);
+                if (sel == null && before == null && after == null) {
+                    return false;
+                }
+                int selLen = sel != null ? sel.length() : 0;
+                int beforeLen = before != null ? before.length() : 0;
+                int afterLen = after != null ? after.length() : 0;
+                if (selLen == 0 && beforeLen == 0 && afterLen == 0) {
+                    cleared = true;
+                    break;
+                }
+                if (selLen > 0) {
+                    if (!ic.commitText("", 1)) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (!ic.deleteSurroundingText(beforeLen, afterLen)) {
+                    return false;
+                }
+                // Guard against an InputConnection returning true without mutating its buffer.
+                if (beforeLen < kChunk && afterLen < kChunk) {
+                    CharSequence selAfter = ic.getSelectedText(0);
+                    CharSequence beforeAfter = ic.getTextBeforeCursor(kChunk, 0);
+                    CharSequence afterAfter = ic.getTextAfterCursor(kChunk, 0);
+                    int remSel = selAfter != null ? selAfter.length() : 0;
+                    int remBefore = beforeAfter != null ? beforeAfter.length() : 0;
+                    int remAfter = afterAfter != null ? afterAfter.length() : 0;
+                    if (remSel == 0 && remBefore == 0 && remAfter == 0) {
+                        cleared = true;
+                        break;
+                    }
+                    if (remBefore >= beforeLen && remAfter >= afterLen) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if (!cleared) {
+            return false;
+        }
+        reportFocusedImeRect(focused);
+        mDirty = true;
+        return true;
+    }
+
+    public boolean dispatchImeAction(int actionId, long inputSeq) {
+        if (inputSeq > mPendingInputSeq) {
+            mPendingInputSeq = inputSeq;
+        }
+        if (!mActive || mDecorView == null) {
+            return false;
+        }
+        View target = mFocusedWindow != null ? mFocusedWindow.rootView : mDecorView;
+        if (target == null) return false;
+        View focused = target.findFocus();
+        if (focused == null || !focused.isEnabled()) {
+            return false;
+        }
+        if (!(focused instanceof EditText) && !focused.onCheckIsTextEditor()) {
+            return false;
+        }
+        InputConnection ic = obtainInputConnection(focused);
+
+        int resolvedAction = actionId;
+        if (resolvedAction == EditorInfo.IME_ACTION_UNSPECIFIED) {
+            if (mImeEditorInfo != null) {
+                int opt = mImeEditorInfo.imeOptions & EditorInfo.IME_MASK_ACTION;
+                if (opt != EditorInfo.IME_ACTION_UNSPECIFIED && opt != EditorInfo.IME_ACTION_NONE) {
+                    resolvedAction = opt;
+                }
+            }
+            if (resolvedAction == EditorInfo.IME_ACTION_UNSPECIFIED && focused instanceof TextView) {
+                int opt = ((TextView) focused).getImeOptions() & EditorInfo.IME_MASK_ACTION;
+                if (opt != EditorInfo.IME_ACTION_UNSPECIFIED && opt != EditorInfo.IME_ACTION_NONE) {
+                    resolvedAction = opt;
+                }
+            }
+            if (resolvedAction == EditorInfo.IME_ACTION_UNSPECIFIED) {
+                resolvedAction = EditorInfo.IME_ACTION_DONE;
+            }
+        }
+
+        boolean handled = false;
+        if (ic != null) {
+            ic.finishComposingText();
+            handled = ic.performEditorAction(resolvedAction);
+        } else if (focused instanceof TextView) {
+            ((TextView) focused).onEditorAction(resolvedAction);
+            handled = true;
+        }
+        if (!handled && (resolvedAction == EditorInfo.IME_ACTION_DONE
+                || resolvedAction == EditorInfo.IME_ACTION_GO
+                || resolvedAction == EditorInfo.IME_ACTION_SEARCH
+                || resolvedAction == EditorInfo.IME_ACTION_SEND)) {
+            dispatchKey(KeyEvent.KEYCODE_ENTER, inputSeq);
+            return true;
+        }
+        if (!handled) {
+            return false;
+        }
+        reportFocusedImeRect(focused);
+        mDirty = true;
+        return true;
     }
 
     private Object createAttachInfoForRoot(View rootView, WindowFrame frame) throws Exception {

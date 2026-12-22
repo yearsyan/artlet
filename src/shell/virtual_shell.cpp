@@ -1620,19 +1620,35 @@ int VirtualShellEngine::invoke_builtin(const std::vector<std::string>& argv,
             << "<hierarchy rotation=\"0\">";
         for (size_t idx = 0; idx < nodes.size(); ++idx) {
             const auto& n = nodes[idx];
-            bool clickable = std::find(n.actions.begin(), n.actions.end(), "click") != n.actions.end();
-            bool scrollable = std::find(n.actions.begin(), n.actions.end(), "scroll") != n.actions.end();
+            bool clickable = n.clickable ||
+                             std::find(n.actions.begin(), n.actions.end(), "click") != n.actions.end();
+            bool long_clickable = n.long_clickable ||
+                                  std::find(n.actions.begin(), n.actions.end(), "long_click") != n.actions.end();
+            bool scrollable = n.scrollable ||
+                              std::find(n.actions.begin(), n.actions.end(), "scroll") != n.actions.end();
+            const std::string& res_id = !n.resource_id.empty()
+                                            ? n.resource_id
+                                            : (!n.test_tag.empty() ? n.test_tag : n.node_id);
+            const std::string& cls_name = !n.class_name.empty()
+                                              ? n.class_name
+                                              : (n.role.empty() ? "android.view.View" : n.role);
+            const std::string& desc = !n.content_desc.empty() ? n.content_desc : n.test_tag;
             xml << "<node index=\"" << idx << "\" text=\"" << xml_escape(n.text)
-                << "\" resource-id=\"" << xml_escape(n.test_tag.empty() ? n.node_id : n.test_tag)
-                << "\" class=\"" << xml_escape(n.role.empty() ? "android.view.View" : n.role)
+                << "\" resource-id=\"" << xml_escape(res_id)
+                << "\" class=\"" << xml_escape(cls_name)
                 << "\" package=\"" << xml_escape(pkg)
-                << "\" content-desc=\"" << xml_escape(n.test_tag)
-                << "\" checkable=\"false\" checked=\"false\" clickable=\""
-                << (clickable ? "true" : "false") << "\" enabled=\""
-                << (n.enabled ? "true" : "false") << "\" focusable=\"false\" focused=\"false\" "
-                << "scrollable=\"" << (scrollable ? "true" : "false")
-                << "\" long-clickable=\"false\" password=\"false\" selected=\"false\" bounds=\"["
-                << n.left << "," << n.top << "][" << n.right << "," << n.bottom << "]\" />";
+                << "\" content-desc=\"" << xml_escape(desc)
+                << "\" checkable=\"" << (n.checkable ? "true" : "false")
+                << "\" checked=\"" << (n.checked ? "true" : "false")
+                << "\" clickable=\"" << (clickable ? "true" : "false")
+                << "\" enabled=\"" << (n.enabled ? "true" : "false")
+                << "\" focusable=\"" << (n.focusable ? "true" : "false")
+                << "\" focused=\"" << (n.focused ? "true" : "false")
+                << "\" scrollable=\"" << (scrollable ? "true" : "false")
+                << "\" long-clickable=\"" << (long_clickable ? "true" : "false")
+                << "\" password=\"" << (n.password ? "true" : "false")
+                << "\" selected=\"" << (n.selected ? "true" : "false")
+                << "\" bounds=\"[" << n.left << "," << n.top << "][" << n.right << "," << n.bottom << "]\" />";
         }
         xml << "</hierarchy>\n";
         const std::string xml_str = xml.str();

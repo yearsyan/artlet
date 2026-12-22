@@ -25,6 +25,8 @@ final class HostWindowScene {
         final int top;
         final int dim;
         final int alpha;
+        final boolean touchable;
+        final boolean modal;
         final List<HostChildLayer> children;
         final HostRenderer renderer;
         RenderNode node;
@@ -38,6 +40,10 @@ final class HostWindowScene {
             this.top = top;
             this.children = children;
             this.renderer = renderer;
+            int flags = attrs != null ? attrs.flags : 0;
+            this.touchable = (flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0;
+            this.modal = this.touchable && (flags & (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)) == 0;
             dim = attrs != null && (attrs.flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0
                     ? toAlpha(attrs.dimAmount) : 0;
             alpha = attrs != null ? toAlpha(attrs.alpha) : 255;

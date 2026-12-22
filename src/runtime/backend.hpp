@@ -27,6 +27,29 @@ struct UiNode {
     int32_t bottom = 0;
     bool enabled = true;
     std::vector<std::string> actions;
+    // Extended accessibility and widget semantics (default-initialized for compatibility).
+    std::string parent_id;
+    std::string resource_id;
+    std::string content_desc;
+    std::string hint;
+    std::string class_name;
+    int32_t window_index = 0;
+    bool clickable = false;
+    bool long_clickable = false;
+    bool scrollable = false;
+    bool focusable = false;
+    bool focused = false;
+    bool editable = false;
+    bool checkable = false;
+    bool checked = false;
+    bool selected = false;
+    bool password = false;
+    bool window_touchable = true;
+    bool window_modal = false;
+};
+
+struct TreeJsonOptions {
+    bool compact = false;
 };
 
 enum class TouchAction : int32_t {
@@ -78,6 +101,7 @@ struct DisplayResizeResult {
 struct SnapshotResult {
     artlet_frame_metadata_t meta{};
     std::vector<UiNode> nodes;
+    std::string activity_name;
     pal::SharedMemory shm_owner;  // Immutable sealed memfd copy owned by this snapshot
     int shm_fd = -1;              // == shm_owner.fd()
 };
@@ -143,6 +167,15 @@ public:
                                      std::string* error) = 0;
     virtual artlet_status_t key(int32_t keycode, uint64_t* out_input_seq, std::string* error) = 0;
     virtual artlet_status_t text(const std::string& text, uint64_t* out_input_seq, std::string* error) = 0;
+    virtual artlet_status_t clear_text(uint64_t* out_input_seq, std::string* error) {
+        (void)out_input_seq;
+        if (error) *error = "clear_text not supported by this backend";
+        return ARTLET_ERR_UNSUPPORTED;
+    }
+    virtual artlet_status_t ime_action(int32_t action_id, uint64_t* out_input_seq, std::string* error) {
+        (void)action_id;
+        return key(66, out_input_seq, error);
+    }
     // Interactive desktop (SDL3) input dispatch: schedules real VSync traversals instead of
     // synchronously pumping synthetic VSync cycles per mouse/key event.
     virtual artlet_status_t touch_interactive(TouchAction action,
@@ -345,6 +378,14 @@ public:
     virtual artlet_status_t snapshot(SnapshotResult* out_snapshot,
                                        std::string* error,
                                        bool include_pixels = true, bool unmerged = false) = 0;
+    virtual artlet_status_t snapshot_with_timeout(SnapshotResult* out_snapshot,
+                                                    std::string* error,
+                                                    bool include_pixels,
+                                                    bool unmerged,
+                                                    uint32_t timeout_ms) {
+        (void)timeout_ms;
+        return snapshot(out_snapshot, error, include_pixels, unmerged);
+    }
     // Prefer retaining immutable storage for SDL. A backend without a
     // shareable frame writes out_rgba instead. Returns false if unchanged.
     virtual bool copy_frame_if_newer(uint64_t last_frame_id,
@@ -388,6 +429,8 @@ public:
     }
 };
 
+json::Value node_to_json(const UiNode& node, const TreeJsonOptions& options = {});
 json::Value nodes_to_json(const std::vector<UiNode>& nodes);
+json::Value nodes_to_json(const std::vector<UiNode>& nodes, const TreeJsonOptions& options);
 
 }  // namespace artlet::runtime

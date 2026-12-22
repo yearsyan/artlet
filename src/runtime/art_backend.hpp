@@ -90,6 +90,8 @@ public:
                              std::string* error) override;
     artlet_status_t key(int32_t keycode, uint64_t* out_input_seq, std::string* error) override;
     artlet_status_t text(const std::string& text, uint64_t* out_input_seq, std::string* error) override;
+    artlet_status_t clear_text(uint64_t* out_input_seq, std::string* error) override;
+    artlet_status_t ime_action(int32_t action_id, uint64_t* out_input_seq, std::string* error) override;
     artlet_status_t touch_interactive(TouchAction action,
                                       int32_t x,
                                       int32_t y,
@@ -195,6 +197,11 @@ public:
     artlet_status_t snapshot(SnapshotResult* out_snapshot,
                                std::string* error,
                                bool include_pixels = true, bool unmerged = false) override;
+    artlet_status_t snapshot_with_timeout(SnapshotResult* out_snapshot,
+                                            std::string* error,
+                                            bool include_pixels,
+                                            bool unmerged,
+                                            uint32_t timeout_ms) override;
     bool copy_frame_if_newer(uint64_t last_frame_id,
                              uint64_t* out_frame_id,
                              uint32_t* out_width,
