@@ -17,6 +17,7 @@ namespace artlet::resource_limits {
 namespace {
 constexpr auto inf = UINT64_MAX;
 constexpr unsigned nofile = 7;
+constexpr unsigned rlimit_nice = 13;
 struct Resource {
     const char* name;
     const char* unit;
@@ -38,7 +39,8 @@ constexpr Resource resources[] = {
     {"Max file locks", "locks", {inf, inf}},
     {"Max pending signals", "signals", {32768, 32768}},
     {"Max msgqueue size", "bytes", {819200, 819200}},
-    {"Max nice priority", "", {0, 0}},
+    // Android init sets RLIMIT_NICE to 40, allowing nice values down to -20.
+    {"Max nice priority", "", {40, 40}},
     {"Max realtime priority", "", {0, 0}},
     {"Max realtime timeout", "us", {inf, inf}},
 };
@@ -52,6 +54,7 @@ std::mutex mu;
 auto values = defaults;
 std::atomic<uint64_t> descriptors{defaults[nofile].soft};
 std::atomic<uint64_t> max_file{inf};
+std::atomic<uint64_t> nice_limit{defaults[rlimit_nice].soft};
 
 std::string number(uint64_t n) {
     return n == inf ? "unlimited" : std::to_string(n);
@@ -63,6 +66,7 @@ void reset() {
     values = defaults;
     max_file.store(inf);
     descriptors.store(values[nofile].soft);
+    nice_limit.store(values[rlimit_nice].soft);
 }
 
 long update(int pid, int key, const Limit* next, Limit* prior) {
@@ -77,6 +81,7 @@ long update(int pid, int key, const Limit* next, Limit* prior) {
         values[key] = request;
         if (key == nofile) descriptors.store(request.soft);
         if (key == 1) max_file.store(request.soft);
+        if (key == rlimit_nice) nice_limit.store(request.soft);
     }
     if (prior) *prior = old;
     return 0;
@@ -98,6 +103,11 @@ std::string describe() {
 
 uint64_t open_max() {
     return descriptors.load(std::memory_order_relaxed);
+}
+
+int minimum_nice() {
+    // Linux encodes the highest permitted priority as 20 - RLIMIT_NICE.
+    return 20 - static_cast<int>(nice_limit.load(std::memory_order_relaxed));
 }
 
 // Preflight destructive opens and blocking FIFO opens when a guest lowered

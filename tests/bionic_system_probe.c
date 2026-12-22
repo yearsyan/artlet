@@ -128,7 +128,7 @@ static const char* scheduling(JNIEnv* env) {
     CHECK(svc(SYS_setpriority, PRIO_PROCESS, 0, 3) == 0);
     CHECK(getpriority(PRIO_PROCESS, 0) == 3);
 #endif
-    CHECK(setpriority(PRIO_PROCESS, 0, -20) == -1 && errno == EACCES);
+    CHECK(!setpriority(PRIO_PROCESS, 0, -20) && getpriority(PRIO_PROCESS, 0) == -20);
     CHECK(!setpriority(PRIO_PROCESS, 0, original));
     CHECK(getpriority(99, 0) == -1 && errno == EINVAL);
 

@@ -16,6 +16,7 @@ long update(int pid, int key, const Limit* next, Limit* prior);
 std::string describe();
 void reset();
 uint64_t open_max();
+int minimum_nice();
 bool can_open();
 int accept_fd(int fd);
 int duplicate(int fd);
