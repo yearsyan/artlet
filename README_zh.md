@@ -86,6 +86,7 @@ artlet/
 ├── CMakeLists.txt
 ├── docs/
 │   ├── ARCHITECTURE.md      # 进程模型、Host ART 生命周期与 VFS 边界
+│   ├── CLI.md               # CLI 参数、artlet ctl 子命令与环境变量参考
 │   ├── COMPATIBILITY.md     # NDK .so、Framework JNI 与系统服务支持情况
 │   ├── MEDIA.md             # 硬件 AVC/HEVC 视频与压缩音频解码
 │   └── WEBVIEW.md           # 可选 CEF WebView 插件
@@ -112,6 +113,7 @@ artlet/
 ## 更多文档（英文）
 
 - [架构与安全边界 (ARCHITECTURE.md)](docs/ARCHITECTURE.md)
+- [CLI 参数与环境变量参考 (CLI.md)](docs/CLI.md)
 - [兼容性矩阵 (COMPATIBILITY.md)](docs/COMPATIBILITY.md)
 - [硬件视频与音频解码 (MEDIA.md)](docs/MEDIA.md)
 - [可选 CEF WebView 插件 (WEBVIEW.md)](docs/WEBVIEW.md)

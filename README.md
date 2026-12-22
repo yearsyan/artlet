@@ -86,6 +86,7 @@ artlet/
 ├── CMakeLists.txt
 ├── docs/
 │   ├── ARCHITECTURE.md      # Process model, Host ART lifecycle & VFS boundaries
+│   ├── CLI.md               # CLI options, artlet ctl subcommands & environment variables
 │   ├── COMPATIBILITY.md     # NDK .so, Framework JNI & System Service coverage
 │   ├── MEDIA.md             # Hardware AVC/HEVC video & compressed audio decoding
 │   └── WEBVIEW.md           # Optional CEF WebView plugin
@@ -112,6 +113,7 @@ artlet/
 ## Documentation
 
 - [Architecture & Security Boundary](docs/ARCHITECTURE.md)
+- [CLI & Environment Variable Reference](docs/CLI.md)
 - [Compatibility Matrix](docs/COMPATIBILITY.md)
 - [Hardware Video & Audio Codecs](docs/MEDIA.md)
 - [Optional CEF WebView Plugin](docs/WEBVIEW.md)
