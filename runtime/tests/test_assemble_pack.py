@@ -122,6 +122,7 @@ def test_assemble_pack():
             "bootclasspath/framework-location.jar",
             "bootclasspath/framework-bluetooth.jar",
             "bootclasspath/framework-wifi.jar",
+            "bootclasspath/framework-nfc.jar",
             "bootclasspath/framework-telecom.jar",
             "bootclasspath/org.apache.http.legacy.jar",
         ):

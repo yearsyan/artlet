@@ -41,6 +41,7 @@ public final class HostDeviceServices {
     private static final Map<BatteryManager, Boolean> batteries = new WeakHashMap<>();
     private static final Map<Object, Integer> listeners = new ConcurrentHashMap<>();
     private static IBinder stats, properties, voice, mediaSession;
+    private static Class<?> nfcManagerClass;
 
     private HostDeviceServices() {}
 
@@ -63,6 +64,7 @@ public final class HostDeviceServices {
                     return HostServiceRegistry.UNHANDLED;
                 });
         initMediaServiceManager();
+        initNfcServiceManager();
         mediaSession = HostServiceRegistry.registerLocalAidlService(Context.MEDIA_SESSION_SERVICE,
                 MEDIA_SESSION_AIDL, (p, m, a) -> {
                     switch (m.getName()) {
@@ -197,6 +199,9 @@ public final class HostDeviceServices {
                     return construct(KeyguardManager.class, new Class<?>[]{Context.class}, context);
                 case Context.INPUT_SERVICE:
                     return construct(InputManager.class, new Class<?>[]{Context.class}, context);
+                case Context.NFC_SERVICE:
+                    return nfcManagerClass == null ? null :
+                            construct(nfcManagerClass, new Class<?>[]{Context.class}, context);
                 case Context.USB_SERVICE:
                     return HostServiceRegistry.createManager(context, service, UsbManager.class,
                             "android.hardware.usb.IUsbManager");
@@ -220,6 +225,24 @@ public final class HostDeviceServices {
         } catch (ClassNotFoundException e) {
             throw new IllegalStateException("Missing framework service " + service, e);
         }
+    }
+
+    private static void initNfcServiceManager() throws ReflectiveOperationException {
+        Class<?> initializer;
+        try {
+            initializer = Class.forName("android.nfc.NfcFrameworkInitializer");
+        } catch (ClassNotFoundException e) {
+            // Older Runtime Packs do not include framework-nfc.jar.
+            return;
+        }
+        // Android checks the service registerer even on devices without NFC.
+        // Leave the "nfc" binder absent so getDefaultAdapter(Context) returns null.
+        if (initializer.getMethod("getNfcServiceManager").invoke(null) == null) {
+            Class<?> manager = Class.forName("android.nfc.NfcServiceManager");
+            initializer.getMethod("setNfcServiceManager", manager)
+                    .invoke(null, manager.getConstructor().newInstance());
+        }
+        nfcManagerClass = Class.forName("android.nfc.NfcManager");
     }
 
     private static void initMediaServiceManager() {
