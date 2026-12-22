@@ -264,7 +264,7 @@ jobs:
   build-macos:
     name: Build macOS ARM64 (Apple Silicon, SDL3 + Rewriter)
     needs: preflight
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
