@@ -1,5 +1,6 @@
 #include "guest/abi/arm64_signal.hpp"
 #include "guest/abi/bionic_callbacks.hpp"
+#include "guest/abi/guest_tls.hpp"
 #include "guest/libdl.hpp"
 #include "guest/abi/arm64_c11_threads.hpp"
 #include "guest/rewriter/platform.hpp"
@@ -124,6 +125,11 @@ void destroy_guest_tls_table(void* arg) {
     auto* table = static_cast<GuestTlsTable*>(arg);
     if (!table) return;
     tl_guest_tls_table = table;
+    // Java-created workers can enter guest code without finish_native_routine().
+    // C++ thread_local destructors need the emutls storage owned by pthread keys.
+    // Darwin may run this key before the registry's own destructor.
+    auto& tls = GuestTlsRegistry::instance();
+    tls.run_thread_atexit();
     for (int pass = 0; pass < PTHREAD_DESTRUCTOR_ITERATIONS; ++pass) {
         bool ran = false;
         for (unsigned k = 0; k < kMaxGuestTlsKeys; ++k) {
@@ -146,6 +152,8 @@ void destroy_guest_tls_table(void* arg) {
             }
         }
         if (!ran) break;
+        // Key destructors can initialize new C++ thread_locals.
+        tls.run_thread_atexit();
     }
     tl_guest_tls_table = nullptr;
     delete table;
