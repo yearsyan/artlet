@@ -116,6 +116,7 @@ public final class HostServiceRegistry {
         HostLocationService.clear();
         HostBluetoothService.clear();
         HostDeviceServices.clear();
+        HostCompatServices.clear();
         HostProcessState.finish();
         VirtualDeviceConfig.clear();
         HostContentResolver.shutdownBuiltinProviders();
@@ -588,6 +589,7 @@ public final class HostServiceRegistry {
         VirtualDeviceConfig.install(state);
         HostProcessState.start(state);
         HostDeviceServices.install();
+        HostCompatServices.install();
         registerLocalAidlService(android.content.Context.SHORTCUT_SERVICE,
                 HostShortcutService.INTERFACE, new HostShortcutService(state));
         registerLocalAidlService("package", "android.content.pm.IPackageManager", HostPackageBinder::invoke);

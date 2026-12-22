@@ -279,6 +279,67 @@ bool register_incremental_manager(JNIEnv* env, std::string* error) {
     return true;
 }
 
+// PerformanceHintManager reports unsupported (-1 ns preferred rate, null hint sessions)
+// so games and rendering engines degrade cleanly without an ADPF power HAL.
+jlong perf_hint_acquire_manager(JNIEnv*, jclass) { return 1; }
+jlong perf_hint_preferred_rate(JNIEnv*, jclass, jlong) { return -1; }
+jlong perf_hint_create_session(JNIEnv*, jclass, jlong, jintArray, jlong) { return 0; }
+void perf_hint_close_session(JNIEnv*, jclass, jlong) {}
+void perf_hint_update_target(JNIEnv*, jclass, jlong, jlong) {}
+void perf_hint_report_duration1(JNIEnv*, jclass, jlong, jlong) {}
+void perf_hint_report_duration4(JNIEnv*, jclass, jlong, jlong, jlong, jlong, jlong) {}
+void perf_hint_send_hint(JNIEnv*, jclass, jlong, jint) {}
+void perf_hint_set_threads(JNIEnv*, jclass, jlong, jintArray) {}
+jintArray perf_hint_get_threads(JNIEnv* env, jclass, jlong) { return env->NewIntArray(0); }
+void perf_hint_set_power_eff(JNIEnv*, jclass, jlong, jboolean) {}
+
+bool register_performance_hint_manager(JNIEnv* env, std::string* error) {
+    jclass cls = env->FindClass("android/os/PerformanceHintManager");
+    if (!cls) {
+        env->ExceptionClear();
+        return true;
+    }
+    const JNINativeMethod candidates[] = {
+        make_jni_method("nativeAcquireManager", "()J",
+                        reinterpret_cast<void*>(&perf_hint_acquire_manager)),
+        make_jni_method("nativeGetPreferredUpdateRateNanos", "(J)J",
+                        reinterpret_cast<void*>(&perf_hint_preferred_rate)),
+        make_jni_method("nativeCreateSession", "(J[IJ)J",
+                        reinterpret_cast<void*>(&perf_hint_create_session)),
+        make_jni_method("nativeCloseSession", "(J)V",
+                        reinterpret_cast<void*>(&perf_hint_close_session)),
+        make_jni_method("nativeUpdateTargetWorkDuration", "(JJ)V",
+                        reinterpret_cast<void*>(&perf_hint_update_target)),
+        make_jni_method("nativeReportActualWorkDuration", "(JJ)V",
+                        reinterpret_cast<void*>(&perf_hint_report_duration1)),
+        make_jni_method("nativeReportActualWorkDuration", "(JJJJJ)V",
+                        reinterpret_cast<void*>(&perf_hint_report_duration4)),
+        make_jni_method("nativeSendHint", "(JI)V",
+                        reinterpret_cast<void*>(&perf_hint_send_hint)),
+        make_jni_method("nativeSetThreads", "(J[I)V",
+                        reinterpret_cast<void*>(&perf_hint_set_threads)),
+        make_jni_method("nativeGetThreadIds", "(J)[I",
+                        reinterpret_cast<void*>(&perf_hint_get_threads)),
+        make_jni_method("nativeSetPreferPowerEfficiency", "(JZ)V",
+                        reinterpret_cast<void*>(&perf_hint_set_power_eff)),
+    };
+    std::vector<JNINativeMethod> present;
+    for (const auto& m : candidates) {
+        if (env->GetStaticMethodID(cls, m.name, m.signature) != nullptr) {
+            present.push_back(m);
+        } else {
+            env->ExceptionClear();
+        }
+    }
+    if (!present.empty() &&
+        env->RegisterNatives(cls, present.data(), static_cast<jint>(present.size())) != JNI_OK) {
+        env->ExceptionClear();
+        if (error) *error = "failed to register PerformanceHintManager host stubs";
+        return false;
+    }
+    return true;
+}
+
 jstring activity_get_dl_warning(JNIEnv*, jobject) {
     return nullptr;
 }
@@ -1976,6 +2037,7 @@ bool register_host_natives(JNIEnv* env,
     bool ok = register_android_os_trace_stubs(env, error) &&
               register_display_event_receiver_stubs(env, error) &&
               register_incremental_manager(env, error) &&
+              register_performance_hint_manager(env, error) &&
               register_activity_host_stubs(env, error) &&
               register_process_host_stubs(env, error) &&
               capabilities::register_media(env, error) &&

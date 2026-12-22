@@ -35,6 +35,7 @@ import dev.artlet.services.HostContentResolver;
 import dev.artlet.services.HostJobScheduler;
 import dev.artlet.services.HostPackageManager;
 import dev.artlet.services.HostServiceRegistry;
+import dev.artlet.services.HostCompatServices;
 import dev.artlet.services.HostDeviceServices;
 import dev.artlet.services.HostSharedPreferences;
 import dev.artlet.services.HostStorageServices;
@@ -808,6 +809,18 @@ public final class HostContext extends ContextWrapper {
                 return service;
             }
         }
+        if (HostCompatServices.supports(name)) {
+            synchronized (mDeviceServices) {
+                Object service = mDeviceServices.get(name);
+                if (service == null) {
+                    service = HostCompatServices.create(this, name);
+                    if (service != null) {
+                        mDeviceServices.put(name, service);
+                    }
+                }
+                return service;
+            }
+        }
         if (Context.LAYOUT_INFLATER_SERVICE.equals(name)) {
             if (mLayoutInflater == null) {
                 mLayoutInflater = new HostLayoutInflater(this);
@@ -1107,6 +1120,8 @@ public final class HostContext extends ContextWrapper {
         if (serviceClass == android.os.BatteryManager.class) return Context.BATTERY_SERVICE;
         if (serviceClass != null && "android.app.voiceinteraction.VoiceInteractionManager".equals(
                 serviceClass.getName())) return HostDeviceServices.VOICE;
+        String compatService = HostCompatServices.serviceNameFor(serviceClass);
+        if (compatService != null) return compatService;
         if (serviceClass == LayoutInflater.class) return Context.LAYOUT_INFLATER_SERVICE;
         if (serviceClass == WindowManager.class) return Context.WINDOW_SERVICE;
         if (serviceClass == android.hardware.display.DisplayManager.class) return Context.DISPLAY_SERVICE;
