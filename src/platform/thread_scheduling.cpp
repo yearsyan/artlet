@@ -1,4 +1,5 @@
 #include "platform/thread_scheduling.hpp"
+#include "platform/resource_limits.hpp"
 #include "platform/virtual_files.hpp"
 
 #include <algorithm>
@@ -67,6 +68,19 @@ struct ThreadState {
     uint64_t peer_revision = 0;
     CpuMask affinity;  // Empty means all online CPUs.
     std::optional<std::string> name;
+
+    int set_nice(int value) {
+        // A lowered RLIMIT_NICE only restricts subsequent priority increases.
+        if (value >= resource_limits::minimum_nice()) {
+            nice.store(value, std::memory_order_relaxed);
+            return 0;
+        }
+        int current = nice.load(std::memory_order_relaxed);
+        do {
+            if (value < current) return EACCES;
+        } while (!nice.compare_exchange_weak(current, value, std::memory_order_relaxed));
+        return 0;
+    }
 
     bool peer_empty() const {
         return nice.load(std::memory_order_relaxed) == 0 && affinity.empty() && !name;
@@ -283,14 +297,11 @@ int get_thread_name(int tid, std::string& name) {
 
 int set_thread_nice(int tid, int nice) {
     if (nice < -20 || nice > 19) return EINVAL;
-    // Match Android app scheduling policy (allows THREAD_PRIORITY_VIDEO=-10,
-    // THREAD_PRIORITY_AUDIO=-16, THREAD_PRIORITY_URGENT_AUDIO=-19; rejects -20).
-    if (nice < -19) return EACCES;
     bool self = false;
     int error = detail::resolve(tid, self);
     if (!error && self) {
         if (auto* reg = try_self_registration(tid)) {
-            reg->state->nice.store(nice, std::memory_order_relaxed);
+            if (int err = reg->state->set_nice(nice)) return err;
 #ifdef __APPLE__
             detail::update_self_qos(nice);
 #endif
@@ -298,12 +309,13 @@ int set_thread_nice(int tid, int nice) {
         }
     }
     int rc = with_thread_locked(tid, true, [&](ThreadState& state, bool) {
-        state.nice.store(nice, std::memory_order_relaxed);
+        error = state.set_nice(nice);
     });
+    if (rc) return rc;
 #ifdef __APPLE__
-    if (!rc && self) detail::update_self_qos(nice);
+    if (!error && self) detail::update_self_qos(nice);
 #endif
-    return rc;
+    return error;
 }
 
 int get_affinity(int tid, CpuMask& mask) {

@@ -287,6 +287,19 @@ void install_unaligned_sp_sigbus_handler() {
 alignas(16) thread_local uintptr_t slots[32]{};
 thread_local bool slots_initialized = false;
 
+// TLS_SLOT_THREAD_ID points at Bionic's writable pthread_internal_t. Clearing
+// cached_pid through a Darwin pthread_t would overwrite the upper half of a
+// link in libpthread's thread list. Keep the LP64 prefix and private storage
+// for the rest of the Android 17 descriptor separate from host bookkeeping.
+struct alignas(16) BionicThread {
+    uintptr_t next, prev;
+    int32_t tid;
+    uint32_t cached_pid;
+    std::byte reserved[1024 - 24];
+};
+static_assert(offsetof(BionicThread, tid) == 16 && offsetof(BionicThread, cached_pid) == 20);
+thread_local BionicThread guest_thread{};
+
 // Android's process-private WAIT / WAKE and their bitset variants. Test and enqueue under
 // the same address-sharded lock. A timeout slice is also a safe point for guest signals.
 int64_t futex(const uint64_t* args) {
@@ -1461,8 +1474,12 @@ Rewriter::~Rewriter() = default;
 
 uintptr_t Rewriter::thread_pointer() {
     if (!slots_initialized) {
+        uint64_t tid = 0;
+        pthread_threadid_np(nullptr, &tid);
+        guest_thread.tid = static_cast<int32_t>(tid);
+        guest_thread.cached_pid = static_cast<uint32_t>(getpid());
         slots[8] = reinterpret_cast<uintptr_t>(&slots[8]);       // TLS_SLOT_SELF (TPIDR_EL0 + 0)
-        slots[9] = reinterpret_cast<uintptr_t>(pthread_self());  // TLS_SLOT_THREAD_ID (TPIDR_EL0 + 8)
+        slots[9] = reinterpret_cast<uintptr_t>(&guest_thread);   // TLS_SLOT_THREAD_ID (TPIDR_EL0 + 8)
         arc4random_buf(&slots[13], sizeof(slots[13]));           // TLS_SLOT_STACK_GUARD (TPIDR_EL0 + 40)
         slots_initialized = true;
     }

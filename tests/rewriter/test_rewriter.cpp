@@ -363,11 +363,11 @@ int main() {
         guest_errno = 0;
         CHECK(call_imp("getpriority", {0, tid}) == -1 && guest_errno == 0);
         CHECK(jit.linux_syscall(141, priority) == 21);
-        CHECK(call_imp("setpriority", {0, 0, uint64_t(-20)}) == -1 && guest_errno == 13);
+        CHECK(call_imp("setpriority", {0, 0, uint64_t(-20)}) == 0);
         CHECK(call_imp("setpriority", {0, 1, 3}) == -1 && guest_errno == 1);
         CHECK(call_imp("getpriority", {0, uint64_t(-1)}) == -1 && guest_errno == 3);
         CHECK(call_imp("getpriority", {99, 0}) == -1 && guest_errno == 22);
-        CHECK(jit.linux_syscall(141, priority) == 21 && guest_errno == 22);
+        CHECK(jit.linux_syscall(141, priority) == 40 && guest_errno == 22);
         CHECK(call_imp("setpriority", {0, 0, 0}) == 0);
         CHECK(jit.linux_syscall(141, priority) == 20);
 
