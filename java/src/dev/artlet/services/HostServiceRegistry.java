@@ -531,7 +531,7 @@ public final class HostServiceRegistry {
                     }
                     if ("getEnabledAccessibilityServiceList".equals(name)
                             || "getInstalledAccessibilityServiceList".equals(name)) {
-                        return java.util.Collections.emptyList();
+                        return HostCompatServices.emptyOrUnhandled(method);
                     }
                     return UNHANDLED;
                 });

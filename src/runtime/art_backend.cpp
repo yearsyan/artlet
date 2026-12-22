@@ -656,7 +656,7 @@ json::Value ArtRuntimeBackend::status_json() const {
     json::Value::Object obj;
     obj["backend"] = name();
     obj["mode"] = "apk";
-    obj["running"] = running_;
+    obj["running"] = is_running();
     obj["logicalUid"] = logical_uid_;
     obj["aospTag"] = manifest_.aosp_tag;
     obj["androidApiLevel"] = manifest_.android_api_level;

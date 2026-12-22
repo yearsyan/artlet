@@ -848,7 +848,7 @@ public final class HostCompatServices {
         return HostServiceRegistry.defaultValueFor(rt);
     }
 
-    private static Object emptyOrUnhandled(Method method) {
+    static Object emptyOrUnhandled(Method method) {
         Class<?> rt = method.getReturnType();
         if (rt == List.class) return Collections.emptyList();
         if (rt == Map.class) return Collections.emptyMap();
