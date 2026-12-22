@@ -357,6 +357,81 @@ public final class VirtualDeviceConfig {
         int chargeUah() { return capacityMah * level * 10; }
     }
 
+    public static final class CameraEntry {
+        public final String id;          // "0" (back) or "1" (front)
+        public final int numericId;      // 0 or 1
+        public final boolean front;
+        public final boolean enabled;
+        public final boolean hasImage;
+        public final int width;
+        public final int height;
+        public final int orientation;
+        public final int fps;
+
+        CameraEntry(int numericId, boolean front, boolean enabled, boolean hasImage,
+                    int width, int height, int orientation, int fps) {
+            this.numericId = numericId;
+            this.id = Integer.toString(numericId);
+            this.front = front;
+            this.enabled = enabled;
+            this.hasImage = hasImage;
+            this.width = width;
+            this.height = height;
+            this.orientation = orientation;
+            this.fps = fps;
+        }
+
+        static CameraEntry disabled(int numericId, boolean front) {
+            return new CameraEntry(numericId, front, false, false, 1280, 960,
+                    front ? 270 : 90, 30);
+        }
+
+        public boolean geometryEquals(CameraEntry other) {
+            return other != null
+                    && this.enabled == other.enabled
+                    && this.width == other.width
+                    && this.height == other.height
+                    && this.orientation == other.orientation
+                    && this.fps == other.fps;
+        }
+    }
+
+    public static final class CamerasConfig {
+        public final CameraEntry back;
+        public final CameraEntry front;
+        public final long generation;
+
+        CamerasConfig(CameraEntry back, CameraEntry front, long generation) {
+            this.back = back;
+            this.front = front;
+            this.generation = generation;
+        }
+
+        static CamerasConfig emptyDefault() {
+            return new CamerasConfig(
+                    CameraEntry.disabled(0, false),
+                    CameraEntry.disabled(1, true),
+                    0L);
+        }
+
+        public boolean hasBack() { return back != null && back.enabled; }
+        public boolean hasFront() { return front != null && front.enabled; }
+        public boolean hasAny() { return hasBack() || hasFront(); }
+
+        public List<CameraEntry> enabledCameras() {
+            List<CameraEntry> out = new ArrayList<>(2);
+            if (hasBack()) out.add(back);
+            if (hasFront()) out.add(front);
+            return Collections.unmodifiableList(out);
+        }
+
+        public CameraEntry getById(String cameraId) {
+            if ("0".equals(cameraId)) return hasBack() ? back : null;
+            if ("1".equals(cameraId)) return hasFront() ? front : null;
+            return null;
+        }
+    }
+
     public static final class Snapshot {
         public final String sourcePath;
         public final DeviceIdentity device;
@@ -365,16 +440,19 @@ public final class VirtualDeviceConfig {
         public final LocationConfig location;
         public final BluetoothConfig bluetooth;
         public final PowerConfig power;
+        public final CamerasConfig cameras;
         public final boolean keyguardLocked, keyguardSecure, usbHostSupported;
 
         Snapshot(String sourcePath, DeviceIdentity device, DisplayConfig display,
-                 WifiConfig wifi, LocationConfig location, BluetoothConfig bluetooth, JSONObject root) {
+                 WifiConfig wifi, LocationConfig location, BluetoothConfig bluetooth,
+                 CamerasConfig cameras, JSONObject root) {
             this.sourcePath = sourcePath;
             this.device = device;
             this.display = display;
             this.wifi = wifi;
             this.location = location;
             this.bluetooth = bluetooth;
+            this.cameras = cameras != null ? cameras : CamerasConfig.emptyDefault();
             this.power = new PowerConfig(root.optJSONObject("power"), display.batteryPercent);
             JSONObject keyguard = root.optJSONObject("keyguard");
             keyguardLocked = keyguard != null && keyguard.optBoolean("locked", false);
@@ -390,7 +468,9 @@ public final class VirtualDeviceConfig {
                     DisplayConfig.emptyDefault(),
                     WifiConfig.emptyDefault(),
                     LocationConfig.emptyDefault(),
-                    BluetoothConfig.emptyDefault(), new JSONObject());
+                    BluetoothConfig.emptyDefault(),
+                    CamerasConfig.emptyDefault(),
+                    new JSONObject());
         }
     }
 
@@ -400,6 +480,8 @@ public final class VirtualDeviceConfig {
 
     private static volatile File sDataDir;
     private static volatile Snapshot sCurrent = Snapshot.defaults();
+    private static final java.util.concurrent.atomic.AtomicLong sCameraGeneration =
+            new java.util.concurrent.atomic.AtomicLong(1L);
     private static final CopyOnWriteArrayList<ReloadListener> sListeners = new CopyOnWriteArrayList<>();
 
     private VirtualDeviceConfig() {}
@@ -407,7 +489,7 @@ public final class VirtualDeviceConfig {
     public static void install(DeviceState state) {
         sDataDir = state != null ? state.containerDir : null;
         sListeners.clear();
-        Snapshot loaded = loadFromDisk(sDataDir);
+        Snapshot loaded = loadFromDisk(sDataDir, false);
         sCurrent = loaded;
         applyIdentitySettings(loaded);
     }
@@ -435,27 +517,41 @@ public final class VirtualDeviceConfig {
     }
 
     public static String reload() {
-        Snapshot next = loadFromDisk(sDataDir);
+        // 1. Parse and validate the Java snapshot first before staging native state.
+        Snapshot next = loadFromDisk(sDataDir, true);
+        // 2. Stage native camera config + decode changed static images into a new
+        //    generation without mutating live camera slots until main-loop commit.
+        long stagedCamGen = HostCameraService.stageAndDecodeReload(next.cameras, true);
         // The control thread may race an onReceive that reads both the sticky intent
-        // and the manager. Publish between main-loop callbacks, then invalidate caches
-        // and schedule all notifications before reporting success to the caller.
+        // and the manager. Publish between main-loop callbacks, then commit native
+        // camera state, invalidate caches, and schedule notifications atomically.
         Looper main = Looper.getMainLooper();
-        if (main == null || Looper.myLooper() == main) return applyReload(next);
-        FutureTask<String> task = new FutureTask<>(() -> applyReload(next));
-        if (!new Handler(main).post(task)) throw new IllegalStateException("Main looper stopped");
+        if (main == null || Looper.myLooper() == main) {
+            return applyReload(next, stagedCamGen);
+        }
+        FutureTask<String> task = new FutureTask<>(() -> applyReload(next, stagedCamGen));
+        if (!new Handler(main).post(task)) {
+            HostCameraService.abortStagedReload(stagedCamGen);
+            throw new IllegalStateException("Main looper stopped");
+        }
         try {
             return task.get(5, TimeUnit.SECONDS);
         } catch (InterruptedException interrupted) {
             task.cancel(false);
+            HostCameraService.abortStagedReload(stagedCamGen);
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Device reload interrupted", interrupted);
         } catch (TimeoutException | ExecutionException error) {
             task.cancel(false);
+            HostCameraService.abortStagedReload(stagedCamGen);
             throw new IllegalStateException("Device reload failed", error);
         }
     }
 
-    private static String applyReload(Snapshot next) {
+    private static String applyReload(Snapshot next, long stagedCamGen) {
+        // Commit native camera state right before publishing sCurrent so live Java
+        // and native camera views switch together and stay consistent on failure.
+        HostCameraService.commitStagedReload(stagedCamGen);
         Snapshot prev = sCurrent;
         sCurrent = next;
         applyIdentitySettings(next);
@@ -472,7 +568,10 @@ public final class VirtualDeviceConfig {
                 + ";virtualBar=" + (next.display.virtualStatusBar ? "on" : "off")
                 + ";wifi=" + (next.wifi.enabled ? (next.wifi.connected ? "connected" : "enabled") : "off")
                 + ";location=" + (next.location.hasFix ? "fix" : "empty")
-                + ";bluetooth=" + (next.bluetooth.enabled ? "on" : "off");
+                + ";bluetooth=" + (next.bluetooth.enabled ? "on" : "off")
+                + ";cameras=" + (next.cameras.hasBack() ? "back" : "")
+                + (next.cameras.hasBack() && next.cameras.hasFront() ? "+" : "")
+                + (next.cameras.hasFront() ? "front" : (!next.cameras.hasBack() ? "none" : ""));
     }
 
     private static void applyIdentitySettings(Snapshot snap) {
@@ -503,7 +602,7 @@ public final class VirtualDeviceConfig {
         return null;
     }
 
-    private static Snapshot loadFromDisk(File dataDir) {
+    private static Snapshot loadFromDisk(File dataDir, boolean strictCamera) {
         File file = resolveConfigFile(dataDir);
         if (file == null || !file.isFile()) {
             return Snapshot.defaults();
@@ -522,11 +621,58 @@ public final class VirtualDeviceConfig {
             WifiConfig wifi = parseWifi(root.optJSONObject("wifi"));
             LocationConfig loc = parseLocation(root.optJSONObject("location"));
             BluetoothConfig bt = parseBluetooth(root.optJSONObject("bluetooth"));
-            return new Snapshot(file.getAbsolutePath(), dev, disp, wifi, loc, bt, root);
+            CamerasConfig cams = parseCameras(root.optJSONObject("cameras"), strictCamera);
+            return new Snapshot(file.getAbsolutePath(), dev, disp, wifi, loc, bt, cams, root);
         } catch (Throwable t) {
+            if (strictCamera) {
+                throw new IllegalStateException("Failed to parse " + file + ": " + t.getMessage(), t);
+            }
             System.err.println("[Artlet][DeviceConfig] Failed to parse " + file + ": " + t);
             return Snapshot.defaults();
         }
+    }
+
+    private static CamerasConfig parseCameras(JSONObject obj, boolean strict) {
+        if (obj == null) {
+            return CamerasConfig.emptyDefault();
+        }
+        CameraEntry back = parseCameraEntry(obj.optJSONObject("back"), 0, false, strict);
+        CameraEntry front = parseCameraEntry(obj.optJSONObject("front"), 1, true, strict);
+        return new CamerasConfig(back, front, sCameraGeneration.incrementAndGet());
+    }
+
+    private static CameraEntry parseCameraEntry(JSONObject obj, int numericId, boolean front, boolean strict) {
+        if (obj == null) {
+            return CameraEntry.disabled(numericId, front);
+        }
+        boolean enabled = obj.optBoolean("enabled", false);
+        int defaultOri = front ? 270 : 90;
+        int width = obj.optInt("width", 1280);
+        int height = obj.optInt("height", 960);
+        int orientation = obj.optInt("orientation", defaultOri);
+        int fps = obj.optInt("fps", 30);
+
+        if (width < 640 || width > 3840 || (width & 1) != 0) {
+            if (strict) throw new IllegalArgumentException("camera width out of range: " + width);
+            width = 1280;
+        }
+        if (height < 480 || height > 2160 || (height & 1) != 0) {
+            if (strict) throw new IllegalArgumentException("camera height out of range: " + height);
+            height = 960;
+        }
+        if (orientation != 0 && orientation != 90 && orientation != 180 && orientation != 270) {
+            if (strict) throw new IllegalArgumentException("camera orientation invalid: " + orientation);
+            orientation = defaultOri;
+        }
+        if (fps != 15 && fps != 24 && fps != 30) {
+            if (strict) throw new IllegalArgumentException("camera fps invalid: " + fps);
+            fps = 30;
+        }
+        // Do not retain raw host image paths in guest-visible Java snapshots;
+        // host C++ CameraSourceRegistry owns path resolution and O_NOFOLLOW loading.
+        String imageRaw = obj.optString("image", "").trim();
+        boolean hasImage = enabled && !imageRaw.isEmpty();
+        return new CameraEntry(numericId, front, enabled, hasImage, width, height, orientation, fps);
     }
 
     private static DeviceIdentity parseDevice(JSONObject obj) {

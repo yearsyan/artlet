@@ -115,6 +115,7 @@ public final class HostServiceRegistry {
         HostWifiService.clear();
         HostLocationService.clear();
         HostBluetoothService.clear();
+        HostCameraService.clear();
         HostDeviceServices.clear();
         HostCompatServices.clear();
         HostProcessState.finish();
@@ -599,6 +600,7 @@ public final class HostServiceRegistry {
         HostWifiService.install(state);
         HostLocationService.install(state);
         HostBluetoothService.install(state);
+        HostCameraService.install(state);
         HostAudioService.publishVolumes();
         registerLocalAidlService("audio", "android.media.IAudioService", HostAudioService::invoke);
         registerLocalAidlService(android.content.Context.MEDIA_ROUTER_SERVICE,

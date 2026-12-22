@@ -1,5 +1,12 @@
 #include "runtime/capability_jni.hpp"
 
+#include "runtime/camera/camera_frame_router.hpp"
+#include "runtime/camera/camera_frame_source.hpp"
+#include "runtime/camera/camera_metadata.hpp"
+#include "runtime/media/image_reader_queue.hpp"
+
+#include <algorithm>
+
 namespace artlet::runtime::art::capabilities {
 namespace {
 
@@ -125,6 +132,98 @@ jint public_format(JNIEnv*, jclass, jint hal, jint space) {
     }
 }
 
+// Coherent CameraProfile / CamcorderProfile metadata so Android 17
+// MandatoryStreamCombination.Builder and CameraX query plausible recording bounds.
+constexpr jint kJpegQualities[3] = {70, 85, 95};
+
+jint camera_profile_num_levels(JNIEnv*, jclass, jint camera_id) {
+    return (camera_id >= 0 && camera_id <= 1) ? 3 : 0;
+}
+
+jint camera_profile_quality_level(JNIEnv*, jclass, jint camera_id, jint index) {
+    if (camera_id < 0 || camera_id > 1 || index < 0 || index >= 3) return 0;
+    return kJpegQualities[index];
+}
+
+struct CamcorderPreset {
+    int32_t width;
+    int32_t height;
+    int32_t bitrate;
+};
+
+bool resolve_camcorder_preset(int32_t camera_id, int32_t quality, CamcorderPreset* out, int32_t* out_fps) {
+    const auto cfg = camera::CameraSourceRegistry::instance().slot_config(camera_id);
+    if (!cfg.enabled) return false;
+    if (out_fps) *out_fps = cfg.fps > 0 ? cfg.fps : 30;
+    // Standard CamcorderProfile.QUALITY_* constants:
+    // LOW=0, HIGH=1, QCIF=2, CIF=3, 480P=4, 720P=5, 1080P=6, QVGA=7, VGA=9 (or 480P)
+    switch (quality) {
+        case 0:  // QUALITY_LOW
+            *out = {std::min(640, cfg.width), std::min(480, cfg.height), 1500000};
+            return true;
+        case 1:  // QUALITY_HIGH
+            if (cfg.width >= 1920 && cfg.height >= 1080) {
+                *out = {1920, 1080, 12000000};
+            } else if (cfg.width >= 1280 && cfg.height >= 720) {
+                *out = {1280, 720, 6000000};
+            } else {
+                *out = {std::min(640, cfg.width), std::min(480, cfg.height), 2500000};
+            }
+            return true;
+        case 4:  // QUALITY_480P
+            if (cfg.width < 640 || cfg.height < 480) return false;
+            *out = {640, 480, 2500000};
+            return true;
+        case 5:  // QUALITY_720P
+            if (cfg.width < 1280 || cfg.height < 720) return false;
+            *out = {1280, 720, 6000000};
+            return true;
+        case 6:  // QUALITY_1080P
+            if (cfg.width < 1920 || cfg.height < 1080) return false;
+            *out = {1920, 1080, 12000000};
+            return true;
+        case 7:  // QUALITY_QVGA
+            *out = {320, 240, 600000};
+            return true;
+        default:
+            return false;
+    }
+}
+
+jboolean camcorder_has_profile(JNIEnv*, jclass, jint camera_id, jint quality) {
+    CamcorderPreset preset{};
+    return resolve_camcorder_preset(camera_id, quality, &preset, nullptr) ? JNI_TRUE : JNI_FALSE;
+}
+
+jobject camcorder_get_profile(JNIEnv* env, jclass cls, jint camera_id, jint quality) {
+    CamcorderPreset preset{};
+    int32_t fps = 30;
+    if (!resolve_camcorder_preset(camera_id, quality, &preset, &fps)) {
+        return nullptr;
+    }
+    jmethodID ctor = env->GetMethodID(cls, "<init>", "(IIIIIIIIIIII)V");
+    if (!ctor || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    // duration=60, quality, fileFormat=MPEG_4(2), videoCodec=H264(2), videoBitRate,
+    // videoFrameRate, videoFrameWidth, videoFrameHeight, audioCodec=AAC(3),
+    // audioBitRate=128000, audioSampleRate=48000, audioChannels=1
+    return env->NewObject(cls, ctor,
+                          static_cast<jint>(60),
+                          quality,
+                          static_cast<jint>(2),
+                          static_cast<jint>(2),
+                          static_cast<jint>(preset.bitrate),
+                          static_cast<jint>(fps),
+                          static_cast<jint>(preset.width),
+                          static_cast<jint>(preset.height),
+                          static_cast<jint>(3),
+                          static_cast<jint>(128000),
+                          static_cast<jint>(48000),
+                          static_cast<jint>(1));
+}
+
 }  // namespace
 
 bool register_media(JNIEnv* env, std::string* error) {
@@ -181,21 +280,24 @@ bool register_media(JNIEnv* env, std::string* error) {
     if (!install(env, error, "android/hardware/Camera", Camera)) return false;
 
     const JNINativeMethod CameraProfile[] = {
-        method("native_get_image_encoding_quality_level", "(II)I", empty<jint, jint, jint>),
-        method("native_get_num_image_encoding_quality_levels", "(I)I", empty<jint, jint>),
+        method("native_get_image_encoding_quality_level", "(II)I", camera_profile_quality_level),
+        method("native_get_num_image_encoding_quality_levels", "(I)I", camera_profile_num_levels),
         method("native_init", "()V", idle<>),
     };
     if (!install(env, error, "android/media/CameraProfile", CameraProfile)) return false;
 
     const JNINativeMethod CamcorderProfile[] = {
         method("native_get_camcorder_profile", "(II)Landroid/media/CamcorderProfile;",
-               empty<jobject, jint, jint>),
+               camcorder_get_profile),
         method("native_get_camcorder_profiles", "(IIZ)Landroid/media/EncoderProfiles;",
                empty<jobject, jint, jint, jboolean>),
-        method("native_has_camcorder_profile", "(II)Z", empty<jboolean, jint, jint>),
+        method("native_has_camcorder_profile", "(II)Z", camcorder_has_profile),
         method("native_init", "()V", idle<>),
     };
     if (!install(env, error, "android/media/CamcorderProfile", CamcorderProfile)) return false;
+
+    if (!camera::register_camera_metadata_jni(env, error)) return false;
+    if (!camera::register_camera_surface_and_device_jni(env, error)) return false;
 
     const JNINativeMethod DngCreator[] = {
         method("nativeClassInit", "()V", idle<>),
@@ -308,17 +410,7 @@ bool register_media(JNIEnv* env, std::string* error) {
                  MediaCodecInfo_VideoCapabilities_VideoCapsNativeImpl))
         return false;
 
-    const JNINativeMethod ImageReader[] = {
-        method("nativeClassInit", "()V", idle<>),
-        method("nativeClose", "()V", idle<>),
-        method("nativeCreateImagePlanes",
-               "(ILandroid/graphics/GraphicBuffer;IIIIII)[Landroid/media/ImageReader$ImagePlane;",
-               unavailable<jobject, jint, jobject, jint, jint, jint, jint, jint, jint>),
-        method("nativeInit", "(Ljava/lang/Object;IIIJII)V",
-               unavailable<void, jobject, jint, jint, jint, jlong, jint, jint>),
-        method("nativeUnlockGraphicBuffer", "(Landroid/graphics/GraphicBuffer;)V", idle<jobject>),
-    };
-    if (!install(env, error, "android/media/ImageReader", ImageReader)) return false;
+    if (!media::register_image_reader_jni(env, error)) return false;
 
     const JNINativeMethod ImageWriter[] = {
         method("nativeClassInit", "()V", idle<>),

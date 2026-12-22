@@ -55,10 +55,14 @@ uint32_t float_rgb_to_argb(float r, float g, float b) {
 
 struct HostSurfaceRegistry::ChildSurfaceEntry {
     uint64_t surface_id = 0;
+    uint64_t generation = 0;
     ChildSurfaceKind kind = ChildSurfaceKind::SurfaceViewLayer;
     uint64_t owner_id = 0;
     int32_t default_width = 1;
     int32_t default_height = 1;
+    int32_t hal_format = 0x22;
+    int32_t dataspace = 0;
+    uint64_t usage = 0x800;
     ChildSurfaceFrameHook hook = nullptr;
     void* hook_userdata = nullptr;
     std::shared_ptr<const FrameSnapshot> latest_frame;
@@ -327,6 +331,13 @@ uint64_t HostSurfaceRegistry::create_child_surface(int32_t width,
     entry->owner_id = owner_id;
     entry->default_width = w;
     entry->default_height = h;
+    entry->hal_format = 0x22;  // IMPLEMENTATION_DEFINED
+    entry->dataspace = 0;
+    entry->usage = (kind == ChildSurfaceKind::SurfaceTextureProducer)
+                       ? 0x100u  // AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
+                       : (kind == ChildSurfaceKind::ImageReaderConsumer
+                              ? 0x3u     // AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
+                              : 0x800u); // AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY
     entry->hook = hook;
     entry->hook_userdata = hook_userdata;
 
@@ -346,6 +357,7 @@ uint64_t HostSurfaceRegistry::create_child_surface(int32_t width,
     entry->surface_id = surf_id;
     {
         std::lock_guard<std::mutex> lock(mu_);
+        entry->generation = next_surface_generation_++;
         child_surfaces_.emplace(surf_id, std::move(entry));
     }
     static startup::First first_child;
@@ -382,6 +394,14 @@ void HostSurfaceRegistry::destroy_child_surface(uint64_t surface_id) {
             entry = std::move(it->second);
             if (entry) entry->destroyed = true;
             child_surfaces_.erase(it);
+        }
+        for (auto pit = native_ptr_to_surface_id_.begin();
+             pit != native_ptr_to_surface_id_.end();) {
+            if (pit->second == surface_id) {
+                pit = native_ptr_to_surface_id_.erase(pit);
+            } else {
+                ++pit;
+            }
         }
     }
     // Destroy ArtletHostSurface while `entry` stays alive so detachAndAbandon() waits for
@@ -475,9 +495,105 @@ int64_t HostSurfaceRegistry::get_native_surface_ptr(uint64_t surface_id,
         std::lock_guard<std::mutex> lock(mu_);
         ops = hwui_ops_;
     }
-    return ops.get_native_surface_ptr_for_id
-               ? ops.get_native_surface_ptr_for_id(surface_id, existing_native_ptr)
-               : 0;
+    const int64_t ptr = ops.get_native_surface_ptr_for_id
+                            ? ops.get_native_surface_ptr_for_id(surface_id, existing_native_ptr)
+                            : 0;
+    if (ptr != 0) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (child_surfaces_.find(surface_id) != child_surfaces_.end()) {
+            native_ptr_to_surface_id_[ptr] = surface_id;
+        }
+    }
+    return ptr;
+}
+
+void HostSurfaceRegistry::set_child_surface_format(uint64_t surface_id,
+                                                   int32_t hal_format,
+                                                   int32_t dataspace,
+                                                   uint64_t usage) {
+    if (surface_id == 0) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = child_surfaces_.find(surface_id);
+    if (it == child_surfaces_.end() || !it->second || it->second->destroyed) return;
+    it->second->hal_format = hal_format;
+    it->second->dataspace = dataspace;
+    it->second->usage = usage;
+}
+
+bool HostSurfaceRegistry::describe_camera_surface(uint64_t surface_id,
+                                                  CameraSurfaceDesc* out) const {
+    if (surface_id == 0 || !out) return false;
+    int32_t host_w = 0;
+    int32_t host_h = 0;
+    bool has_host_size = false;
+    HwuiSurfaceOps ops{};
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        ops = hwui_ops_;
+        auto it = child_surfaces_.find(surface_id);
+        if (it == child_surfaces_.end() || !it->second || it->second->destroyed) {
+            return false;
+        }
+        const auto& e = *it->second;
+        out->surface_id = e.surface_id;
+        out->generation = e.generation;
+        out->kind = e.kind;
+        out->owner_id = e.owner_id;
+        out->width = e.default_width;
+        out->height = e.default_height;
+        out->hal_format = e.hal_format;
+        out->dataspace = e.dataspace;
+        out->usage = e.usage;
+        out->alive = true;
+    }
+    if (out->width <= 0 || out->height <= 0) {
+        if (ops.get_host_surface_size &&
+            ops.get_host_surface_size(surface_id, &host_w, &host_h) != 0 &&
+            host_w > 0 && host_h > 0) {
+            has_host_size = true;
+            out->width = host_w;
+            out->height = host_h;
+        }
+    }
+    (void)has_host_size;
+    return true;
+}
+
+void HostSurfaceRegistry::record_native_surface_ptr(int64_t native_ptr, uint64_t surface_id) {
+    if (native_ptr == 0 || surface_id == 0) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = child_surfaces_.find(surface_id);
+    if (it != child_surfaces_.end() && it->second && !it->second->destroyed) {
+        native_ptr_to_surface_id_[native_ptr] = surface_id;
+    }
+}
+
+bool HostSurfaceRegistry::find_surface_by_native_ptr(int64_t native_ptr,
+                                                     uint64_t* out_surface_id,
+                                                     uint64_t* out_generation) const {
+    if (native_ptr == 0) return false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto pit = native_ptr_to_surface_id_.find(native_ptr);
+        if (pit != native_ptr_to_surface_id_.end()) {
+            auto cit = child_surfaces_.find(pit->second);
+            if (cit != child_surfaces_.end() && cit->second && !cit->second->destroyed) {
+                if (out_surface_id) *out_surface_id = cit->second->surface_id;
+                if (out_generation) *out_generation = cit->second->generation;
+                return true;
+            }
+        }
+    }
+    const uint64_t fallback_sid =
+        find_surface_id_by_window(reinterpret_cast<const void*>(static_cast<uintptr_t>(native_ptr)));
+    if (fallback_sid == 0) return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    auto cit = child_surfaces_.find(fallback_sid);
+    if (cit == child_surfaces_.end() || !cit->second || cit->second->destroyed) return false;
+    native_ptr_to_surface_id_[native_ptr] = fallback_sid;
+    if (out_surface_id) *out_surface_id = cit->second->surface_id;
+    if (out_generation) *out_generation = cit->second->generation;
+    return true;
 }
 
 bool HostSurfaceRegistry::publish_rgba(uint64_t surface_id,
@@ -1364,22 +1480,14 @@ std::vector<CompositedLayer> HostSurfaceRegistry::snapshot_composited_layers(
                     eff_z = node.layer_z;
                     found_z = true;
                 }
-                if (direct) {
-                    if (node.has_crop) {
-                        LayerClip local_crop{double(node.crop_l), double(node.crop_t),
-                                             double(node.crop_r), double(node.crop_b)};
-                        if (has_crop) clip.intersect(local_crop);
-                        else clip = local_crop;
-                        has_crop = true;
-                    }
-                    if (has_crop) clip.transform(node.scale_x, node.scale_y, node.pos_x, node.pos_y);
-                } else if (!has_crop && node.has_crop) {
+                if (node.has_crop) {
+                    LayerClip local_crop{double(node.crop_l), double(node.crop_t),
+                                         double(node.crop_r), double(node.crop_b)};
+                    if (has_crop) clip.intersect(local_crop);
+                    else clip = local_crop;
                     has_crop = true;
-                    cl = node.crop_l;
-                    ct = node.crop_t;
-                    cr = node.crop_r;
-                    cb = node.crop_b;
                 }
+                if (has_crop) clip.transform(node.scale_x, node.scale_y, node.pos_x, node.pos_y);
                 if (corner_radius <= 0.0f && node.corner_radius > 0.0f) {
                     corner_radius = node.corner_radius;
                 }
@@ -1430,7 +1538,7 @@ std::vector<CompositedLayer> HostSurfaceRegistry::snapshot_composited_layers(
             float dst_w = static_cast<float>(std::max<int32_t>(1, base_w)) * std::abs(acc_sx);
             float dst_h = static_cast<float>(std::max<int32_t>(1, base_h)) * std::abs(acc_sy);
 
-            if (direct && has_crop) {
+            if (has_crop) {
                 clip.transform(1, 1, -acc_x, -acc_y);
                 clip.intersect({0, 0, dst_w, dst_h});
                 if (!(clip.l < clip.r && clip.t < clip.b)) continue;
@@ -1507,6 +1615,7 @@ void HostSurfaceRegistry::reset_for_teardown() {
         completing_.clear();
         presented_ = latched_ = 0;
         surface_controls_.clear();
+        native_ptr_to_surface_id_.clear();
         scene_hook_ = nullptr;
         scene_hook_userdata_ = nullptr;
     }

@@ -12,6 +12,19 @@ bool register_video_codecs(JNIEnv* env, std::string* error);
 bool register_media(JNIEnv* env, std::string* error);
 bool register_hardware_buffer(JNIEnv* env, std::string* error);
 
+// Tracks whether NativeAllocationRegistry's dispose() callback already freed `handle`
+// during HardwareBuffer.<init>(long) construction so JNI wrappers never double-release.
+struct ScopedHardwareBufferCtorGuard {
+    ScopedHardwareBufferCtorGuard(void* handle, bool* disposed_flag);
+    ~ScopedHardwareBufferCtorGuard();
+    ScopedHardwareBufferCtorGuard(const ScopedHardwareBufferCtorGuard&) = delete;
+    ScopedHardwareBufferCtorGuard& operator=(const ScopedHardwareBufferCtorGuard&) = delete;
+
+private:
+    void* prev_handle_ = nullptr;
+    bool* prev_flag_ = nullptr;
+};
+
 template <class Fn>
 JNINativeMethod method(const char* name, const char* signature, Fn fn) {
     return {const_cast<char*>(name), const_cast<char*>(signature), reinterpret_cast<void*>(fn)};

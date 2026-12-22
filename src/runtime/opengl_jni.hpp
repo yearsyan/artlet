@@ -6,6 +6,7 @@
 namespace artlet::runtime::art {
 
 void* native_window_from_java(JNIEnv* env, jobject surface);
+uint64_t surface_id_from_java_surface(JNIEnv* env, jobject surface);
 void set_opengl_native_window_ops(void* (*from_surface)(JNIEnv*, jobject),
                                   void (*release)(void*));
 

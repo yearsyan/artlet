@@ -4,7 +4,11 @@
 #include "platform/system_properties.hpp"
 #include "platform/thread_scheduling.hpp"
 #include "runtime/art_jni.hpp"
+#include "runtime/camera/camera_frame_router.hpp"
+#include "runtime/camera/camera_frame_source.hpp"
+#include "runtime/camera/camera_metadata.hpp"
 #include "runtime/capability_jni.hpp"
+#include "runtime/media/image_reader_queue.hpp"
 
 #include "graphics/file_dialog.hpp"
 #include "graphics/frame_telemetry.hpp"
@@ -2022,6 +2026,207 @@ bool register_binder_identity_natives(JNIEnv* env) {
     return true;
 }
 
+// ---- Private Camera2 JNI bindings (registered on HostCameraService & HostCameraDevice) ----
+
+void set_string_out_arg(JNIEnv* env, jobjectArray out_err, const std::string& msg) {
+    if (!env || !out_err || env->GetArrayLength(out_err) < 1) return;
+    jstring jmsg = env->NewStringUTF(msg.c_str());
+    if (jmsg) {
+        env->SetObjectArrayElement(out_err, 0, jmsg);
+        env->DeleteLocalRef(jmsg);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+jlong cam_svc_stage_reload(JNIEnv* env, jclass, jobjectArray out_err) {
+    std::string err;
+    const uint64_t gen = camera::CameraSourceRegistry::instance().stage_reload(&err);
+    if (gen == 0) {
+        set_string_out_arg(env, out_err, err.empty() ? "invalid camera configuration" : err);
+        return 0;
+    }
+    return static_cast<jlong>(gen);
+}
+
+jbyteArray cam_svc_read_staged_image_bytes(JNIEnv* env, jclass, jlong gen, jint camera_id) {
+    if (gen <= 0) return nullptr;
+    auto bytes = camera::CameraSourceRegistry::instance().read_staged_image_bytes(
+        static_cast<uint64_t>(gen), camera_id);
+    if (bytes.empty()) return nullptr;
+    jbyteArray out = env->NewByteArray(static_cast<jsize>(bytes.size()));
+    if (!out) return nullptr;
+    env->SetByteArrayRegion(out, 0, static_cast<jsize>(bytes.size()),
+                            reinterpret_cast<const jbyte*>(bytes.data()));
+    return out;
+}
+
+jboolean cam_svc_set_staged_decoded_frame(JNIEnv* env,
+                                          jclass,
+                                          jlong gen,
+                                          jint camera_id,
+                                          jbyteArray rgba_arr,
+                                          jint width,
+                                          jint height) {
+    if (gen <= 0 || !rgba_arr || width <= 0 || height <= 0) return JNI_FALSE;
+    const jsize len = env->GetArrayLength(rgba_arr);
+    if (len <= 0) return JNI_FALSE;
+    std::vector<uint8_t> rgba(static_cast<size_t>(len));
+    env->GetByteArrayRegion(rgba_arr, 0, len, reinterpret_cast<jbyte*>(rgba.data()));
+    if (env->ExceptionCheck()) return JNI_FALSE;
+    return camera::CameraSourceRegistry::instance().set_staged_decoded_rgba(
+               static_cast<uint64_t>(gen), camera_id, std::move(rgba), width, height)
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
+jboolean cam_svc_commit_staged_reload(JNIEnv* env, jclass, jlong gen, jobjectArray out_err) {
+    if (gen <= 0) {
+        set_string_out_arg(env, out_err, "invalid camera reload generation");
+        return JNI_FALSE;
+    }
+    std::string err;
+    if (camera::CameraSourceRegistry::instance().commit_staged_reload(
+            static_cast<uint64_t>(gen), &err)) {
+        return JNI_TRUE;
+    }
+    set_string_out_arg(env, out_err, err.empty() ? "camera commit failed" : err);
+    return JNI_FALSE;
+}
+
+void cam_svc_abort_staged_reload(JNIEnv*, jclass, jlong gen) {
+    if (gen > 0) {
+        camera::CameraSourceRegistry::instance().abort_staged_reload(static_cast<uint64_t>(gen));
+    }
+}
+
+void cam_svc_set_session_open(JNIEnv*, jclass, jint camera_id, jboolean open) {
+    camera::CameraSourceRegistry::instance().set_session_open(camera_id, open == JNI_TRUE);
+}
+
+jlong cam_dev_resolve_surface(JNIEnv* env, jclass, jobject surface, jintArray out_info5) {
+    int32_t info[5]{};
+    const uint64_t sid = camera::resolve_camera_surface_info(env, surface, info);
+    if (sid != 0 && out_info5 && env->GetArrayLength(out_info5) >= 5) {
+        jint jinfo[5] = {info[0], info[1], info[2], info[3], info[4]};
+        env->SetIntArrayRegion(out_info5, 0, 5, jinfo);
+    }
+    return static_cast<jlong>(sid);
+}
+
+jint cam_dev_deliver_frame(JNIEnv* env,
+                           jclass,
+                           jint camera_id,
+                           jobject surface,
+                           jint target_w,
+                           jint target_h,
+                           jint crop_l,
+                           jint crop_t,
+                           jint crop_r,
+                           jint crop_b,
+                           jint sensor_w,
+                           jint sensor_h,
+                           jlong timestamp_ns) {
+    return static_cast<jint>(camera::deliver_camera_frame_to_surface(
+        env, surface, camera_id, target_w, target_h,
+        crop_l, crop_t, crop_r, crop_b, sensor_w, sensor_h,
+        static_cast<int64_t>(timestamp_ns)));
+}
+
+jbyteArray cam_dev_copy_cropped_rgba(JNIEnv* env,
+                                     jclass,
+                                     jint camera_id,
+                                     jint dst_w,
+                                     jint dst_h,
+                                     jint crop_l,
+                                     jint crop_t,
+                                     jint crop_r,
+                                     jint crop_b,
+                                     jint sensor_w,
+                                     jint sensor_h) {
+    std::vector<uint8_t> rgba;
+    if (!camera::copy_camera_cropped_rgba(camera_id, dst_w, dst_h,
+                                          crop_l, crop_t, crop_r, crop_b,
+                                          sensor_w, sensor_h, &rgba) ||
+        rgba.empty()) {
+        return nullptr;
+    }
+    jbyteArray out = env->NewByteArray(static_cast<jsize>(rgba.size()));
+    if (!out) return nullptr;
+    env->SetByteArrayRegion(out, 0, static_cast<jsize>(rgba.size()),
+                            reinterpret_cast<const jbyte*>(rgba.data()));
+    return out;
+}
+
+jboolean cam_dev_deliver_jpeg(JNIEnv* env,
+                              jclass,
+                              jobject surface,
+                              jbyteArray jpeg_arr,
+                              jint width,
+                              jint height,
+                              jlong timestamp_ns) {
+    if (!surface || !jpeg_arr || width <= 0 || height <= 0) return JNI_FALSE;
+    const jsize len = env->GetArrayLength(jpeg_arr);
+    if (len <= 0) return JNI_FALSE;
+    std::vector<uint8_t> bytes(static_cast<size_t>(len));
+    env->GetByteArrayRegion(jpeg_arr, 0, len, reinterpret_cast<jbyte*>(bytes.data()));
+    if (env->ExceptionCheck()) return JNI_FALSE;
+    return camera::deliver_camera_jpeg_to_surface(
+               env, surface, bytes.data(), bytes.size(),
+               width, height, static_cast<int64_t>(timestamp_ns))
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
+void register_camera_host_service_natives(JNIEnv* env) {
+    if (jclass cls = env->FindClass("dev/artlet/services/HostCameraService")) {
+        const JNINativeMethod kSvcMethods[] = {
+            make_jni_method("nativeStageCameraReload", "([Ljava/lang/String;)J",
+                            reinterpret_cast<void*>(&cam_svc_stage_reload)),
+            make_jni_method("nativeReadStagedCameraImageBytes", "(JI)[B",
+                            reinterpret_cast<void*>(&cam_svc_read_staged_image_bytes)),
+            make_jni_method("nativeSetStagedCameraDecodedFrame", "(JI[BII)Z",
+                            reinterpret_cast<void*>(&cam_svc_set_staged_decoded_frame)),
+            make_jni_method("nativeCommitStagedCameraReload", "(J[Ljava/lang/String;)Z",
+                            reinterpret_cast<void*>(&cam_svc_commit_staged_reload)),
+            make_jni_method("nativeAbortStagedCameraReload", "(J)V",
+                            reinterpret_cast<void*>(&cam_svc_abort_staged_reload)),
+            make_jni_method("nativeSetCameraSessionOpen", "(IZ)V",
+                            reinterpret_cast<void*>(&cam_svc_set_session_open)),
+        };
+        if (env->RegisterNatives(cls, kSvcMethods, static_cast<jint>(std::size(kSvcMethods))) !=
+                JNI_OK &&
+            env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(cls);
+    } else if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+
+    if (jclass cls = env->FindClass("dev/artlet/services/camera/HostCameraDevice")) {
+        const JNINativeMethod kDevMethods[] = {
+            make_jni_method("nativeResolveCameraSurface", "(Landroid/view/Surface;[I)J",
+                            reinterpret_cast<void*>(&cam_dev_resolve_surface)),
+            make_jni_method("nativeDeliverCameraFrame", "(ILandroid/view/Surface;IIIIIIIIJ)I",
+                            reinterpret_cast<void*>(&cam_dev_deliver_frame)),
+            make_jni_method("nativeCopyCameraCroppedRgba", "(IIIIIIIII)[B",
+                            reinterpret_cast<void*>(&cam_dev_copy_cropped_rgba)),
+            make_jni_method("nativeDeliverCameraJpeg", "(Landroid/view/Surface;[BIIJ)Z",
+                            reinterpret_cast<void*>(&cam_dev_deliver_jpeg)),
+        };
+        if (env->RegisterNatives(cls, kDevMethods, static_cast<jint>(std::size(kDevMethods))) !=
+                JNI_OK &&
+            env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(cls);
+    } else if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+}
+
 }  // namespace
 
 void set_android_log_buf_write_fn(AndroidLogBufWriteFn fn) {
@@ -2190,6 +2395,8 @@ bool register_native_bridge(JNIEnv* env, ArtRuntimeBackend* backend, std::string
         return false;
     }
 
+    register_camera_host_service_natives(env);
+
 #if defined(__APPLE__)
     if (!install_darwin_os(env)) {
         if (env->ExceptionCheck()) {
@@ -2240,6 +2447,9 @@ jint destroy_vm(JavaVM* vm) {
     // DEX entry points and failed launches may never reach HostShutdown.
     wake_file_observer(-1);
 #endif
+    media::shutdown_image_reader_jni(vm);
+    camera::shutdown_camera_metadata_jni();
+    camera::CameraSourceRegistry::instance().reset();
     shutdown_opengl_natives(vm);
     shutdown_surface_and_texture_natives(vm);
     {

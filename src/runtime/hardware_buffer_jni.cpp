@@ -30,7 +30,15 @@ jlong create(JNIEnv*, jclass, jint w, jint h, jint format, jint layers, jlong us
     return reinterpret_cast<jlong>(buffer);
 }
 
-void dispose(void* handle) { hb::release(static_cast<hb::Buffer*>(handle)); }
+thread_local void* g_ctor_tracked_handle = nullptr;
+thread_local bool* g_ctor_disposed_flag = nullptr;
+
+void dispose(void* handle) {
+    if (handle && handle == g_ctor_tracked_handle && g_ctor_disposed_flag) {
+        *g_ctor_disposed_flag = true;
+    }
+    hb::release(static_cast<hb::Buffer*>(handle));
+}
 jlong finalizer(JNIEnv*, jclass) { return reinterpret_cast<jlong>(&dispose); }
 // These two methods are @CriticalNative in HardwareBuffer.java.
 jlong estimate(jlong handle) { return hb::size(ptr(handle)); }
@@ -105,6 +113,17 @@ void unsupported(JNIEnv* env) {
 }
 
 }  // namespace
+
+ScopedHardwareBufferCtorGuard::ScopedHardwareBufferCtorGuard(void* handle, bool* disposed_flag)
+    : prev_handle_(g_ctor_tracked_handle), prev_flag_(g_ctor_disposed_flag) {
+    g_ctor_tracked_handle = handle;
+    g_ctor_disposed_flag = disposed_flag;
+}
+
+ScopedHardwareBufferCtorGuard::~ScopedHardwareBufferCtorGuard() {
+    g_ctor_tracked_handle = prev_handle_;
+    g_ctor_disposed_flag = prev_flag_;
+}
 
 bool register_hardware_buffer(JNIEnv* env, std::string* error) {
     const JNINativeMethod methods[] = {
