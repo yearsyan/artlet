@@ -180,7 +180,7 @@ final class CefEngine implements WebEngine, Channel.Listener, View.OnAttachState
 
     @Override public boolean load(Request r) {
         if (closed) return false;
-        boolean custom = r.kind == Kind.POST || !r.headers.isEmpty();
+        boolean custom = r.kind == Kind.POST || WebResources.hasHeaders(r.headers);
         if (custom && !web(r.url)) return false;
         String address = r.url;
         String inline = null;

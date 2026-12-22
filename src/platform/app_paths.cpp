@@ -83,12 +83,12 @@ std::string base_path(int base) {
 // Do not follow host links below a mount, including dangling links on create.
 // Checking weakly_canonical alone misses that case. Validate the link count of
 // regular files as well, since a preexisting hard link can alias outside data.
-bool inspect(const std::string& path, size_t start) {
+bool inspect(const std::string& path, size_t start, bool allow_hardlinks = false) {
     for (;;) {
         size_t end = path.find('/', start);
         struct stat st{};
         if (lstat(path.substr(0, end).c_str(), &st)) return errno == ENOENT;
-        if (S_ISLNK(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink > 1)) {
+        if (S_ISLNK(st.st_mode) || (!allow_hardlinks && S_ISREG(st.st_mode) && st.st_nlink > 1)) {
             errno = EACCES;
             return false;
         }
@@ -447,8 +447,11 @@ std::string resolve(int base, const char* name, Intent intent, bool preserve_inp
         return path;
     if (discovering_plugins && intent == Intent::Read && under(path, view.plugins)) {
         auto suffix = std::string_view(path).substr(view.plugins.size());
+        // Trusted host plugin trees are read-only and outside the container.
+        // Allow hardlinks (macOS Chromium CodeSignCloneManager hardlinks the
+        // helper executable while running) while still rejecting symlinks.
         if (suffix.empty() || suffix.starts_with("/webview-"))
-            return inspect(path, view.plugins.size()) ? path : std::string{};
+            return inspect(path, view.plugins.size(), /*allow_hardlinks=*/true) ? path : std::string{};
     }
     if (under(path, "/mnt/obb")) {
         if (intent != Intent::Read) return denied(EROFS);
@@ -538,7 +541,7 @@ std::string readable_file_path(int fd, bool writable) {
     return checked;
 }
 
-static int open_checked(const std::string& path, int flags, mode_t mode) {
+static int open_checked(const std::string& path, int flags, mode_t mode, bool allow_hardlinks = false) {
     // Walk canonical components through directory FDs, so replacing a parent
     // by a symlink during open cannot redirect a write. Delay truncation until
     // we have checked the opened inode.
@@ -575,7 +578,8 @@ static int open_checked(const std::string& path, int flags, mode_t mode) {
             int error = 0;
             if (fstat(next, &st))
                 error = errno;
-            else if (S_ISLNK(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink > 1))
+            else if (S_ISLNK(st.st_mode) ||
+                     (!allow_hardlinks && S_ISREG(st.st_mode) && st.st_nlink > 1))
                 error = EACCES;
             else if (S_ISREG(st.st_mode) && (flags & O_TRUNC)) {
                 if ((flags & O_ACCMODE) == O_RDONLY) {
@@ -645,7 +649,9 @@ int open_host(int base, const char* name, int flags, mode_t mode) {
     auto path = resolve(base, name, write ? Intent::Write : Intent::Read, false,
                         keep ? AT_SYMLINK_NOFOLLOW : 0);
     if (path.empty()) return -1;
-    return open_checked(path, flags, mode);
+    const bool plugin_read =
+        !write && discovering_plugins && !view.plugins.empty() && under(path, view.plugins);
+    return open_checked(path, flags, mode, plugin_read);
 }
 
 static std::string entry(int base, const char* name) {

@@ -61,13 +61,24 @@ final class WebResources {
         return flags;
     }
 
+    static boolean hasHeaders(Map<String, String> entries) {
+        if (entries == null || entries.isEmpty()) return false;
+        for (Map.Entry<String, String> e : entries.entrySet()) {
+            if (e.getKey() != null && e.getValue() != null) return true;
+        }
+        return false;
+    }
+
     private static JSONObject headers(Map<String, String> entries) throws JSONException {
         JSONObject result = new JSONObject();
         if (entries == null) return result;
         int size = 0;
         for (Map.Entry<String, String> e : entries.entrySet()) {
             String name = e.getKey(), value = e.getValue();
-            if (name == null || value == null || !name.matches("[!#$%&'*+.^_\\x60|~0-9A-Za-z-]+")
+            // Android WebView ignores null header keys/values (e.g. {"Referer": null})
+            // instead of aborting the load or response.
+            if (name == null || value == null) continue;
+            if (!name.matches("[!#$%&'*+.^_\\x60|~0-9A-Za-z-]+")
                     || value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0 || value.indexOf('\0') >= 0)
                 throw new IllegalArgumentException("Invalid HTTP header");
             if (name.equalsIgnoreCase("Host") || name.equalsIgnoreCase("Connection")

@@ -118,13 +118,23 @@ public interface WebEngine {
                 String data, String mimeType, String encoding, String historyUrl) {
             this.kind = kind;
             this.url = url;
-            this.headers = headers == null ? Collections.emptyMap()
-                    : Collections.unmodifiableMap(new LinkedHashMap<>(headers));
+            this.headers = sanitizeHeaders(headers);
             this.body = body == null ? null : body.clone();
             this.data = data;
             this.mimeType = mimeType;
             this.encoding = encoding;
             this.historyUrl = historyUrl;
+        }
+
+        private static Map<String, String> sanitizeHeaders(Map<String, String> headers) {
+            if (headers == null || headers.isEmpty()) return Collections.emptyMap();
+            Map<String, String> copy = new LinkedHashMap<>();
+            for (Map.Entry<String, String> entry : headers.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    copy.put(entry.getKey(), entry.getValue());
+                }
+            }
+            return copy.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(copy);
         }
     }
 
