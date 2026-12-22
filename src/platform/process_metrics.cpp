@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <cstdlib>
 #include <string_view>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
+#include <libproc.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #else
@@ -148,6 +150,33 @@ Resident resident(bool detailed) {
     if (!r.pss) r.pss = r.rss;
     if (!r.footprint) r.footprint = r.rss + r.swap;
     return r;
+}
+
+ProcessUsage process_usage() {
+    ProcessUsage u{};
+    struct rusage ru {};
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        const auto to_ns = [](const struct timeval& tv) -> uint64_t {
+            if (tv.tv_sec < 0 || tv.tv_usec < 0) return 0;
+            return static_cast<uint64_t>(tv.tv_sec) * 1'000'000'000ULL +
+                   static_cast<uint64_t>(tv.tv_usec) * 1'000ULL;
+        };
+        u.cpu_time_ns = to_ns(ru.ru_utime) + to_ns(ru.ru_stime);
+    }
+#ifdef __APPLE__
+    struct proc_taskinfo pti {};
+    const int ret = proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &pti, sizeof(pti));
+    if (ret == static_cast<int>(sizeof(pti)) && pti.pti_threadnum > 0) {
+        u.thread_count = static_cast<uint32_t>(pti.pti_threadnum);
+    }
+#else
+    read_fields("/proc/self/status", [&](auto name, int64_t value) {
+        if (name == "Threads" && value > 0) {
+            u.thread_count = static_cast<uint32_t>(value);
+        }
+    });
+#endif
+    return u;
 }
 
 }  // namespace artlet::metrics

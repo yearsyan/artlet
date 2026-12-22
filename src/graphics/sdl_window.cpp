@@ -8,6 +8,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "graphics/debug_overlay.hpp"
 #include "graphics/file_dialog.hpp"
 #include "graphics/frame_commit_hub.hpp"
 #include "graphics/frame_telemetry.hpp"
@@ -15,6 +16,7 @@
 #include "graphics/host_vsync_source.hpp"
 #include "graphics/resize_transition.hpp"
 #include "platform/pal.hpp"
+#include "platform/process_metrics.hpp"
 
 #include <algorithm>
 #include <array>
@@ -941,7 +943,11 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
         }
         push_desktop_ui_wake();
     });
-    backend.set_display_resize_listener([&](uint32_t w, uint32_t h, uint32_t /*dpi*/, bool from_ctl) {
+    std::atomic<uint32_t> live_dpi{options.display_dpi};
+    backend.set_display_resize_listener([&](uint32_t w, uint32_t h, uint32_t dpi, bool from_ctl) {
+        if (dpi > 0) {
+            live_dpi.store(dpi, std::memory_order_release);
+        }
         if (!from_ctl) return;
         {
             std::lock_guard<std::mutex> lock(desktop_ui_mu);
@@ -1065,6 +1071,177 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
         }
     };
 
+    // Host-composited top-left debug HUD overlay (--debug-info).
+    // F3 toggle and Shift+F3 mode switch are strictly gated on debug_hotkey_enabled
+    // so normal launches never intercept F3 from Android apps.
+    const bool debug_hotkey_enabled = (options.debug_info != DebugOverlayMode::Off);
+    bool debug_visible = debug_hotkey_enabled;
+    DebugOverlayMode debug_mode =
+        debug_hotkey_enabled ? options.debug_info : DebugOverlayMode::Compact;
+    DebugOverlay debug_overlay;
+    bool hud_dirty = debug_visible;
+    int64_t last_hud_render_ns = 0;
+    int64_t last_sys_sample_ns = 0;
+    uint64_t prev_cpu_ns = 0;
+    int64_t prev_cpu_wall_ns = 0;
+    double cached_cpu_pct = 0.0;
+    uint32_t cached_threads = 0;
+    uint64_t cached_mem_bytes = 0;
+    runtime::RuntimeDebugSnapshot cached_rt_snap{};
+    bool has_rt_snap = false;
+    std::string active_present_path;
+    SDL_Texture* hud_texture = nullptr;
+    uint32_t hud_tex_w = 0;
+    uint32_t hud_tex_h = 0;
+    uint64_t hud_tex_rev = 0;
+
+    auto refresh_debug_overlay = [&](int64_t now_ns, bool force) {
+        if (!debug_hotkey_enabled) return;
+        if (!debug_visible) {
+            debug_overlay.update(now_ns, debug_mode, false, {}, 1u);
+            last_hud_render_ns = now_ns;
+            hud_dirty = false;
+            return;
+        }
+        if (force || !has_rt_snap || (now_ns - last_sys_sample_ns >= 500'000'000LL)) {
+            const auto res = metrics::resident(/*detailed=*/false);
+            cached_mem_bytes =
+                (res.footprint > 0) ? (static_cast<uint64_t>(res.footprint) * 1024ULL) : 0ULL;
+            const auto usage = metrics::process_usage();
+            cached_threads = usage.thread_count;
+            if (prev_cpu_wall_ns > 0 && now_ns > prev_cpu_wall_ns &&
+                usage.cpu_time_ns >= prev_cpu_ns) {
+                const double wall_ns = static_cast<double>(now_ns - prev_cpu_wall_ns);
+                const double cpu_ns = static_cast<double>(usage.cpu_time_ns - prev_cpu_ns);
+                cached_cpu_pct = std::clamp((cpu_ns / wall_ns) * 100.0, 0.0, 9999.0);
+            }
+            prev_cpu_ns = usage.cpu_time_ns;
+            prev_cpu_wall_ns = now_ns;
+            if (backend.debug_snapshot(&cached_rt_snap)) {
+                has_rt_snap = true;
+                if (cached_rt_snap.display_dpi > 0) {
+                    live_dpi.store(cached_rt_snap.display_dpi, std::memory_order_release);
+                }
+            }
+            last_sys_sample_ns = now_ns;
+        }
+
+        int win_pt_w = 0, win_pt_h = 0;
+        int win_px_w = 0, win_px_h = 0;
+        SDL_GetWindowSize(window, &win_pt_w, &win_pt_h);
+        SDL_GetWindowSizeInPixels(window, &win_px_w, &win_px_h);
+        const double scale_ratio = (win_pt_w > 0 && win_px_w > 0)
+                                       ? static_cast<double>(win_px_w) / static_cast<double>(win_pt_w)
+                                       : 1.0;
+        const uint32_t ui_scale =
+            static_cast<uint32_t>(std::clamp(std::lround(scale_ratio), 1L, 3L));
+
+        DebugOverlayInput in{};
+        in.android_w = fb_w;
+        in.android_h = fb_h;
+        in.dpi = live_dpi.load(std::memory_order_acquire);
+        in.window_pixel_w = static_cast<uint32_t>(std::max(0, win_px_w));
+        in.window_pixel_h = static_cast<uint32_t>(std::max(0, win_px_h));
+        in.window_point_w = static_cast<uint32_t>(std::max(0, win_pt_w));
+        in.window_point_h = static_cast<uint32_t>(std::max(0, win_pt_h));
+        auto& vsync_eng = HostVsyncEngine::instance();
+        in.display_refresh_hz = vsync_eng.display_refresh_hz();
+        in.effective_refresh_hz = vsync_eng.effective_refresh_hz();
+        in.max_fps_cap = vsync_eng.max_fps_cap();
+        in.vsync_source = vsync_eng.source_kind();
+        in.sdl_vsync_actual = actual_vsync;
+        in.freeform_mode = has_rt_snap ? cached_rt_snap.freeform_mode : freeform_mode;
+        in.controlled_clock =
+            has_rt_snap ? cached_rt_snap.controlled_clock : backend.is_controlled_clock();
+        in.network_online = has_rt_snap ? cached_rt_snap.network_online : true;
+        in.network_latency_ms = has_rt_snap ? cached_rt_snap.network_latency_ms : 0;
+        in.mem_footprint_bytes = cached_mem_bytes;
+        in.mem_limit_bytes = options.memory_limit_bytes;
+        in.cpu_percent = cached_cpu_pct;
+        in.thread_count = cached_threads;
+        if (!active_present_path.empty()) {
+            in.present_path = active_present_path;
+        } else if (has_rt_snap && !cached_rt_snap.renderer_selected.empty()) {
+            in.present_path =
+                (cached_rt_snap.renderer_selected == "gpu") ? "GPU" : "CPU (SW)";
+        } else {
+            in.present_path = "SDL";
+        }
+        if (has_rt_snap) {
+            in.gl_renderer = cached_rt_snap.gl_renderer;
+            in.package_name = cached_rt_snap.package_name;
+            in.activity_name = cached_rt_snap.activity_name;
+            in.hw_dropped_frames = cached_rt_snap.hw_dropped_frames;
+            in.sync_dropped_frames = cached_rt_snap.sync_dropped_frames;
+            in.live_gpu_surfaces = cached_rt_snap.live_gpu_surfaces;
+            in.live_child_surfaces = cached_rt_snap.live_child_surfaces;
+            in.live_egl_contexts = cached_rt_snap.live_egl_contexts;
+            in.live_surface_textures = cached_rt_snap.live_surface_textures;
+            in.readback_ms_p50 = cached_rt_snap.readback_ms_p50;
+        }
+        in.guest_backend = options.guest_backend;
+
+        debug_overlay.update(now_ns, debug_mode, true, in, ui_scale);
+        last_hud_render_ns = now_ns;
+        hud_dirty = false;
+    };
+
+    auto draw_sdl_overlay = [&](bool logical_active) {
+        if (!debug_hotkey_enabled) return;
+        const DebugOverlayBitmap bmp = debug_overlay.bitmap();
+        if (!bmp.valid()) return;
+        int out_w = 0, out_h = 0;
+        if (!SDL_GetRenderOutputSize(renderer, &out_w, &out_h) || out_w <= 0 || out_h <= 0) {
+            return;
+        }
+        if (!hud_texture || hud_tex_w != bmp.width || hud_tex_h != bmp.height) {
+            if (hud_texture) {
+                SDL_DestroyTexture(hud_texture);
+                hud_texture = nullptr;
+            }
+            hud_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                                            SDL_TEXTUREACCESS_STREAMING,
+                                            static_cast<int>(bmp.width),
+                                            static_cast<int>(bmp.height));
+            if (!hud_texture) return;
+            SDL_SetTextureScaleMode(hud_texture, SDL_SCALEMODE_LINEAR);
+            SDL_SetTextureBlendMode(hud_texture, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+            hud_tex_w = bmp.width;
+            hud_tex_h = bmp.height;
+            hud_tex_rev = 0;
+        }
+        if (hud_tex_rev != bmp.revision) {
+            if (!SDL_UpdateTexture(hud_texture, nullptr, bmp.rgba,
+                                   static_cast<int>(bmp.width * 4u))) {
+                return;
+            }
+            hud_tex_rev = bmp.revision;
+        }
+        const float margin = static_cast<float>(
+            std::clamp(std::floor(std::min(out_w, out_h) / 48.0), 8.0, 20.0));
+        const float max_w = std::max(1.0f, static_cast<float>(out_w) - 2.0f * margin);
+        const float max_h = std::max(1.0f, static_cast<float>(out_h) - 2.0f * margin);
+        float draw_w = static_cast<float>(bmp.width);
+        float draw_h = static_cast<float>(bmp.height);
+        if (draw_w > max_w || draw_h > max_h) {
+            const float fit = std::min(max_w / draw_w, max_h / draw_h);
+            draw_w = std::max(1.0f, std::floor(draw_w * fit));
+            draw_h = std::max(1.0f, std::floor(draw_h * fit));
+        }
+        if (logical_active) {
+            SDL_SetRenderLogicalPresentation(renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED);
+            SDL_SetRenderViewport(renderer, nullptr);
+            SDL_SetRenderClipRect(renderer, nullptr);
+        }
+        const SDL_FRect dst{margin, margin, draw_w, draw_h};
+        SDL_RenderTexture(renderer, hud_texture, nullptr, &dst);
+        if (logical_active) {
+            SDL_SetRenderLogicalPresentation(renderer, static_cast<int>(fb_w),
+                                             static_cast<int>(fb_h),
+                                             SDL_LOGICAL_PRESENTATION_LETTERBOX);
+        }
+    };
+
     // Perform an immediate first-frame check before entering wait timeout.
     bool immediate_check = true;
     bool in_present = false;
@@ -1109,12 +1286,19 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                 mp.show_new_frame = tr.show_new_frame;
                 mp.blur_alpha = tr.blur_alpha;
                 mp.sharp_alpha = tr.sharp_snapshot_alpha;
+                if (debug_hotkey_enabled) {
+                    metal->set_overlay(debug_overlay.bitmap());
+                }
                 SDL_Surface* captured = nullptr;
                 const bool ok_metal = metal->present_transition(
                     tr.show_new_frame ? shared.metal : nullptr,
                     mp,
                     capture_frame ? &captured : nullptr);
                 if (ok_metal) {
+                    if (active_present_path != "Metal 0-copy") {
+                        active_present_path = "Metal 0-copy";
+                        hud_dirty = true;
+                    }
 #if defined(ARTLET_SDL_TEST_DRIVER)
                     if (capture_frame && captured) capture_window_frame(renderer, captured);
 #else
@@ -1131,8 +1315,15 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                 gp.show_new_frame = tr.show_new_frame;
                 gp.blur_alpha = tr.blur_alpha;
                 gp.sharp_alpha = tr.sharp_snapshot_alpha;
+                if (debug_hotkey_enabled) {
+                    gl_presenter->set_overlay(debug_overlay.bitmap());
+                }
                 if (gl_presenter->present_transition(
                         tr.show_new_frame ? shared.dmabuf : nullptr, gp)) {
+                    if (active_present_path != "EGL DMA-BUF") {
+                        active_present_path = "EGL DMA-BUF";
+                        hud_dirty = true;
+                    }
                     backend.record_dmabuf_present();
                     notify_present_phase();
                     return true;
@@ -1202,6 +1393,9 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                         draw_ok = SDL_RenderFillRect(renderer, nullptr);
                         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
                     }
+                    if (draw_ok) {
+                        draw_sdl_overlay(/*logical_active=*/false);
+                    }
 #if defined(ARTLET_SDL_TEST_DRIVER)
                     if (draw_ok && capture_frame) capture_window_frame(renderer);
 #endif
@@ -1229,6 +1423,9 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                 metal = MetalPresenter::create(renderer);
                 attempted_metal = true;
             }
+            if (debug_hotkey_enabled && metal) {
+                metal->set_overlay(debug_overlay.bitmap());
+            }
 #if defined(ARTLET_SDL_TEST_DRIVER)
             SDL_Surface* captured = nullptr;
             direct = metal && metal->present(shared.metal, capture_frame ? &captured : nullptr);
@@ -1238,6 +1435,10 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
             direct = metal && metal->present(shared.metal, nullptr);
 #endif
             if (direct) {
+                if (active_present_path != "Metal 0-copy") {
+                    active_present_path = "Metal 0-copy";
+                    hud_dirty = true;
+                }
                 backend.record_metal_present();
             } else {
                 const auto* pixels = shared.pixels();
@@ -1255,8 +1456,15 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                 gl_presenter = GlPresenter::create(window, renderer);
                 attempted_gl_presenter = true;
             }
+            if (debug_hotkey_enabled && gl_presenter) {
+                gl_presenter->set_overlay(debug_overlay.bitmap());
+            }
             direct = gl_presenter && gl_presenter->present(shared.dmabuf);
             if (direct) {
+                if (active_present_path != "EGL DMA-BUF") {
+                    active_present_path = "EGL DMA-BUF";
+                    hud_dirty = true;
+                }
                 backend.record_dmabuf_present();
             } else {
                 const auto* pixels = shared.pixels();
@@ -1271,12 +1479,19 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
         (void)capture_frame;
 #endif
         if (!direct) {
+            if (last_frame_id != 0) {
+                active_present_path =
+                    (has_rt_snap && cached_rt_snap.renderer_selected == "gpu")
+                        ? "GPU->SDL copy"
+                        : "CPU (SDL)";
+            }
             SDL_SetRenderDrawColor(renderer, 12, 16, 24, 255);
             if (!SDL_RenderClear(renderer) ||
                 (last_frame_id != 0 && !SDL_RenderTexture(renderer, texture, nullptr, nullptr))) {
                 if (error) *error = std::string("SDL draw failed: ") + SDL_GetError();
                 return false;
             }
+            draw_sdl_overlay(/*logical_active=*/true);
 #if defined(ARTLET_SDL_TEST_DRIVER)
             if (capture_frame) capture_window_frame(renderer);
 #endif
@@ -1379,7 +1594,8 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                     saw_other_event = true;
                 } else {
                     saw_other_event = true;
-                    const int64_t ev_recv_ns = diag ? pal::host_monotonic_ns() : 0;
+                    const int64_t ev_recv_ns =
+                        (diag || debug_hotkey_enabled) ? pal::host_monotonic_ns() : 0;
                     switch (ev.type) {
                         case SDL_EVENT_QUIT:
                         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
@@ -1388,10 +1604,12 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
 
                         case SDL_EVENT_WINDOW_EXPOSED:
                         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+                            if (debug_hotkey_enabled) hud_dirty = true;
                             need_present = true;
                             break;
 
                         case SDL_EVENT_WINDOW_RESIZED:
+                            if (debug_hotkey_enabled) hud_dirty = true;
                             need_present = true;
                             if (!window_minimized && !live_watch_registered) {
                                 schedule_freeform_resize_from_window();
@@ -1403,6 +1621,7 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                             if (native_vsync_source) {
                                 native_vsync_source->on_window_changed(window);
                             }
+                            if (debug_hotkey_enabled) hud_dirty = true;
                             need_present = true;
                             break;
 
@@ -1464,6 +1683,9 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                         case SDL_EVENT_MOUSE_BUTTON_DOWN: {
                             if (!SDL_ConvertEventToRenderCoordinates(renderer, &ev) ||
                                 !inside(ev.button.x, ev.button.y)) break;
+                            if (debug_hotkey_enabled) {
+                                debug_overlay.record_input_event(ev_recv_ns);
+                            }
                             const int32_t cx = clamp_coord(ev.button.x, fb_w);
                             const int32_t cy = clamp_coord(ev.button.y, fb_h);
                             const SDL_Keymod mods = SDL_GetModState();
@@ -1541,6 +1763,9 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                                 cmd.received_ns = ev_recv_ns;
                                 dispatcher.enqueue(std::move(cmd));
                             } else if (dragging) {
+                                if (debug_hotkey_enabled) {
+                                    debug_overlay.record_input_event(ev_recv_ns);
+                                }
                                 InputCmd cmd;
                                 cmd.kind = InputCmd::Kind::TouchMove;
                                 cmd.x1 = clamp_coord(ev.motion.x, fb_w);
@@ -1635,6 +1860,9 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                             const float wx = ev.wheel.x;
                             const float wy = ev.wheel.y;
                             if (std::abs(wx) <= 0.001f && std::abs(wy) <= 0.001f) break;
+                            if (debug_hotkey_enabled) {
+                                debug_overlay.record_input_event(ev_recv_ns);
+                            }
                             const SDL_Keymod mods = SDL_GetModState();
                             const int32_t meta = map_sdl_mod_to_android(mods);
                             if (mods & SDL_KMOD_CTRL) {
@@ -1682,8 +1910,26 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                             break;
 
                         case SDL_EVENT_KEY_DOWN: {
+                            if (debug_hotkey_enabled && ev.key.key == SDLK_F3) {
+                                if (!ev.key.repeat) {
+                                    if (ev.key.mod & SDL_KMOD_SHIFT) {
+                                        debug_mode = (debug_mode == DebugOverlayMode::Compact)
+                                                         ? DebugOverlayMode::Full
+                                                         : DebugOverlayMode::Compact;
+                                        debug_visible = true;
+                                    } else {
+                                        debug_visible = !debug_visible;
+                                    }
+                                    hud_dirty = true;
+                                    need_present = true;
+                                }
+                                break;
+                            }
                             const int32_t android_key = map_sdl_key_to_android(ev.key.key);
                             if (android_key != 0 && !(android_key == 4 && ev.key.repeat)) {
+                                if (debug_hotkey_enabled) {
+                                    debug_overlay.record_input_event(ev_recv_ns);
+                                }
                                 int32_t rep = 0;
                                 if (ev.key.repeat) {
                                     rep = ++key_repeat_counts[ev.key.key];
@@ -1703,6 +1949,9 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                         }
 
                         case SDL_EVENT_KEY_UP: {
+                            if (debug_hotkey_enabled && ev.key.key == SDLK_F3) {
+                                break;
+                            }
                             key_repeat_counts.erase(ev.key.key);
                             const int32_t android_key = map_sdl_key_to_android(ev.key.key);
                             if (android_key != 0) {
@@ -1960,9 +2209,29 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
             }
             if (diag) upload_end_ns = pal::host_monotonic_ns();
             last_frame_id = next_fid;
+            const int64_t commit_obs_ns = pal::host_monotonic_ns();
+            if (debug_hotkey_enabled) {
+                const uint64_t skipped =
+                    (last_presented_frame_id > 0 && last_frame_id > last_presented_frame_id + 1)
+                        ? (last_frame_id - last_presented_frame_id - 1)
+                        : 0;
+                debug_overlay.record_android_frame(commit_obs_ns, last_frame_id, skipped);
+            }
             resize_transition.on_frame_committed(
-                pal::host_monotonic_ns(), fb_w, fb_h, has_pending_freeform_resize);
+                commit_obs_ns, fb_w, fb_h, has_pending_freeform_resize);
             need_present = true;
+        }
+
+        if (debug_hotkey_enabled && !window_minimized) {
+            const int64_t hud_now_ns = pal::host_monotonic_ns();
+            if (hud_dirty) {
+                refresh_debug_overlay(hud_now_ns, /*force=*/true);
+                need_present = true;
+            } else if (debug_visible &&
+                       (hud_now_ns - last_hud_render_ns >= DebugOverlay::kBucketDurationNs)) {
+                refresh_debug_overlay(hud_now_ns, /*force=*/false);
+                need_present = true;
+            }
         }
 
 #if defined(ARTLET_SDL_TEST_DRIVER)
@@ -1996,6 +2265,9 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                 tel.record_sdl_present(sample);
             }
             if (got_new_frame) {
+                if (debug_hotkey_enabled) {
+                    debug_overlay.record_frame_presented(pal::host_monotonic_ns());
+                }
                 last_presented_frame_id = last_frame_id;
             }
             artlet::startup::presented(last_frame_id, !presented);
@@ -2065,6 +2337,7 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
 #elif defined(__linux__)
     gl_presenter.reset();
 #endif
+    if (hud_texture) SDL_DestroyTexture(hud_texture);
     if (texture) SDL_DestroyTexture(texture);
     return ok;
 }

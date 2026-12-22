@@ -665,6 +665,11 @@ int64_t HostVsyncEngine::frame_interval_ns() const {
     return timeline_.frame_interval_ns();
 }
 
+uint32_t HostVsyncEngine::max_fps_cap() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return max_fps_cap_;
+}
+
 VsyncSourceKind HostVsyncEngine::source_kind() const {
     std::lock_guard<std::mutex> lock(mu_);
     return source_kind_;

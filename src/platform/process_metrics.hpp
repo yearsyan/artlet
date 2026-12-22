@@ -20,9 +20,15 @@ struct Resident {
     bool has_swap_pss{};
 };
 
+struct ProcessUsage {
+    uint64_t cpu_time_ns = 0;   // Cumulative user + system CPU time of current process.
+    uint32_t thread_count = 0;  // Live OS thread count in current process.
+};
+
 // Only the current Artlet process is visible, never an arbitrary host PID.
 Memory memory();
 Resident resident(bool detailed = false);
+ProcessUsage process_usage();
 std::vector<int> open_descriptors();
 
 }  // namespace artlet::metrics

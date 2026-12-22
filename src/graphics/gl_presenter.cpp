@@ -303,6 +303,7 @@ public:
 
     ~LinuxGlPresenter() override {
         clear_resize_snapshot();
+        if (overlay_tex_) gl_.glDeleteTextures(1, &overlay_tex_);
         if (quad_screen_vbo_) gl_.glDeleteBuffers(1, &quad_screen_vbo_);
         if (quad_fbo_vbo_) gl_.glDeleteBuffers(1, &quad_fbo_vbo_);
         if (work_fbo_) gl_.glDeleteFramebuffers(1, &work_fbo_);
@@ -392,6 +393,7 @@ public:
             draw_quad();
 
             gl_.glDeleteTextures(1, &tex);
+            draw_overlay(out_w, out_h);
         }
         gl_.eglDestroyImageKHR(dpy_, img);
         return SDL_RenderPresent(renderer_);
@@ -565,6 +567,7 @@ public:
                 }
                 if (live_tex) gl_.glDeleteTextures(1, &live_tex);
             }
+            draw_overlay(out_w, out_h);
         }
         if (live_img != EGL_NO_IMAGE_KHR) {
             gl_.eglDestroyImageKHR(dpy_, live_img);
@@ -572,7 +575,54 @@ public:
         return SDL_RenderPresent(renderer_);
     }
 
+    void set_overlay(const DebugOverlayBitmap& overlay) override {
+        pending_overlay_ = overlay;
+    }
+
 private:
+    void draw_overlay(int out_w, int out_h) {
+        if (!pending_overlay_.valid() || out_w <= 0 || out_h <= 0) return;
+        if (!overlay_tex_) {
+            gl_.glGenTextures(1, &overlay_tex_);
+        }
+        gl_.glActiveTexture(GL_TEXTURE0);
+        gl_.glBindTexture(GL_TEXTURE_2D, overlay_tex_);
+        if (overlay_uploaded_rev_ != pending_overlay_.revision ||
+            overlay_w_ != pending_overlay_.width || overlay_h_ != pending_overlay_.height) {
+            gl_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gl_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            gl_.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+                             static_cast<GLsizei>(pending_overlay_.width),
+                             static_cast<GLsizei>(pending_overlay_.height),
+                             0, GL_RGBA, GL_UNSIGNED_BYTE, pending_overlay_.rgba);
+            overlay_w_ = pending_overlay_.width;
+            overlay_h_ = pending_overlay_.height;
+            overlay_uploaded_rev_ = pending_overlay_.revision;
+        }
+        const double margin =
+            std::clamp(std::floor(std::min(out_w, out_h) / 48.0), 8.0, 20.0);
+        const double max_w = std::max(1.0, static_cast<double>(out_w) - 2.0 * margin);
+        const double max_h = std::max(1.0, static_cast<double>(out_h) - 2.0 * margin);
+        double draw_w = static_cast<double>(overlay_w_);
+        double draw_h = static_cast<double>(overlay_h_);
+        if (draw_w > max_w || draw_h > max_h) {
+            const double fit = std::min(max_w / draw_w, max_h / draw_h);
+            draw_w = std::max(1.0, std::floor(draw_w * fit));
+            draw_h = std::max(1.0, std::floor(draw_h * fit));
+        }
+        const GLint vx = static_cast<GLint>(margin);
+        const GLint vw = std::max<GLint>(1, static_cast<GLint>(draw_w));
+        const GLint vh = std::max<GLint>(1, static_cast<GLint>(draw_h));
+        const GLint vy = std::max<GLint>(0, out_h - static_cast<GLint>(margin) - vh);
+        gl_.glViewport(vx, vy, vw, vh);
+        gl_.glEnable(GL_BLEND);
+        gl_.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        gl_.glUseProgram(prog_image_);
+        gl_.glUniform1i(gl_.glGetUniformLocation(prog_image_, "u_tex"), 0);
+        draw_quad();
+    }
     EGLImageKHR import_dmabuf(const DmaBufFrame& f) {
         EGLint attrs[20];
         int k = 0;
@@ -666,6 +716,11 @@ private:
     uint32_t sharp_h_ = 0;
     uint32_t blur_w_ = 0;
     uint32_t blur_h_ = 0;
+    DebugOverlayBitmap pending_overlay_{};
+    GLuint overlay_tex_ = 0;
+    uint32_t overlay_w_ = 0;
+    uint32_t overlay_h_ = 0;
+    uint64_t overlay_uploaded_rev_ = 0;
 };
 
 }  // namespace

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "graphics/debug_overlay.hpp"
 #include "graphics/shared_frame.hpp"
 
 struct SDL_Renderer;
@@ -37,6 +38,9 @@ public:
 
     virtual bool present_transition(const std::shared_ptr<const DmaBufFrame>& live_frame,
                                     const GlTransitionParams& params) = 0;
+
+    // Updates or clears the host-composited top-left debug HUD overlay texture.
+    virtual void set_overlay(const DebugOverlayBitmap& overlay) = 0;
 };
 
 }  // namespace artlet::gfx

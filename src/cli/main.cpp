@@ -629,6 +629,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    const uint64_t max_memory_bytes =
+        cli_opts.max_memory_bytes.value_or(artlet::platform::default_memory_limit_bytes());
+
 #if defined(ARTLET_ENABLE_SDL)
     artlet::audio::SdlAudio audio(headless);
     std::string sdl_err;
@@ -638,7 +641,17 @@ int main(int argc, char** argv) {
         artlet::gfx::SdlWindowOptions opts;
         opts.display_width = width;
         opts.display_height = height;
+        opts.display_dpi = dpi;
         opts.freeform = freeform_mode;
+        opts.debug_info = cli_opts.debug_info;
+        opts.memory_limit_bytes = max_memory_bytes;
+#if defined(__APPLE__)
+        opts.guest_backend = "ARM64-RW";
+#elif defined(ARTLET_BUILD_ARM64_TRANSLATION)
+        opts.guest_backend = "Dynarmic";
+#else
+        opts.guest_backend = "x86_64";
+#endif
         window = std::make_unique<artlet::gfx::SdlWindow>(opts);
     }
 #endif
@@ -699,8 +712,6 @@ int main(int argc, char** argv) {
     }
 
     artlet::platform::MemoryWatchdog memory_watchdog;
-    const uint64_t max_memory_bytes =
-        cli_opts.max_memory_bytes.value_or(artlet::platform::default_memory_limit_bytes());
     if (max_memory_bytes > 0) {
         memory_watchdog.start(
             max_memory_bytes,

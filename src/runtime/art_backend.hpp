@@ -213,6 +213,7 @@ public:
     bool has_uncaught_error() const override;
     std::string window_title() const override;
     json::Value status_json() const override;
+    bool debug_snapshot(RuntimeDebugSnapshot* out) const override;
     bool compatibility_report(json::Value* out, std::string* error) override;
     std::vector<std::string> system_services() override;
     json::Value frame_stats_json(bool reset, bool include_samples) override;

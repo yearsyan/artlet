@@ -82,6 +82,28 @@ struct SnapshotResult {
     int shm_fd = -1;              // == shm_owner.fd()
 };
 
+struct RuntimeDebugSnapshot {
+    uint32_t display_width = 0;
+    uint32_t display_height = 0;
+    uint32_t display_dpi = 0;
+    bool freeform_mode = false;
+    bool controlled_clock = false;
+    bool network_online = true;
+    int32_t network_latency_ms = 0;
+    std::string package_name;
+    std::string activity_name;
+    std::string renderer_selected;
+    std::string active_window_renderer;
+    std::string gl_renderer;
+    uint64_t hw_dropped_frames = 0;
+    uint64_t sync_dropped_frames = 0;
+    uint64_t live_gpu_surfaces = 0;
+    uint64_t live_child_surfaces = 0;
+    uint64_t live_egl_contexts = 0;
+    uint64_t live_surface_textures = 0;
+    double readback_ms_p50 = 0.0;
+};
+
 class IRuntimeBackend {
 public:
     virtual ~IRuntimeBackend() = default;
@@ -348,6 +370,10 @@ public:
     virtual bool is_controlled_clock() const { return false; }
     virtual bool has_uncaught_error() const { return false; }
     virtual json::Value status_json() const = 0;
+    virtual bool debug_snapshot(RuntimeDebugSnapshot* out) const {
+        (void)out;
+        return false;
+    }
     virtual std::vector<std::string> system_services() { return {}; }
     virtual bool compatibility_report(json::Value*, std::string* error) {
         if (error) *error = "Compatibility reporting requires an APK runtime";

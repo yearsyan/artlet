@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "graphics/debug_overlay.hpp"
 #include "runtime/runtime_pack.hpp"
 
 namespace artlet::cli {
@@ -74,6 +75,7 @@ struct RunCliOptions {
     uint32_t max_fps_cap = 0;
     bool headless = false;
     bool vsync_diag = false;
+    gfx::DebugOverlayMode debug_info = gfx::DebugOverlayMode::Off;
     bool virtual_status_bar = false;
     bool virtual_nav_bar = false;
     std::optional<int> status_bar_dp;
