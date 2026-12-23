@@ -23,7 +23,7 @@ bool PendingBuffer::ready() const {
     pollfd p{fence, POLLIN, 0};
     // An interrupted poll says nothing about the fence. Retry on the next
     // frame instead of taking a snapshot of a buffer still being written.
-    return poll(&p, 1, 0) > 0;
+    return poll(&p, 1, 0) > 0 && (p.revents & POLLIN) && !(p.revents & (POLLERR | POLLNVAL));
 }
 
 namespace {

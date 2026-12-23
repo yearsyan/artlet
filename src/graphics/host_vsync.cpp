@@ -92,6 +92,7 @@ void VsyncTimeline::reset(uint32_t refresh_num, uint32_t refresh_den, uint32_t c
     last_delivered_timestamp_ns_ = 0;
     next_vsync_id_ = 1;
     armed_ = false;
+    last_realtime_wake_ns_ = 0;
     armed_target_slot_ = -1;
     armed_target_ns_ = 0;
     first_request_ns_ = 0;
@@ -113,7 +114,7 @@ int64_t VsyncTimeline::floor_slot(int64_t now_ns) const {
     return slot;
 }
 
-VsyncArmResult VsyncTimeline::arm(int64_t now_ns) {
+VsyncArmResult VsyncTimeline::arm(int64_t now_ns, int64_t child_update_ns) {
     if (armed_) {
         return {false, arm_generation_, armed_target_slot_, armed_target_ns_};
     }
@@ -122,9 +123,22 @@ VsyncArmResult VsyncTimeline::arm(int64_t now_ns) {
         epoch_ns_ = now_ns;
         last_delivered_slot_ = 0;
     }
-    int64_t target_slot = std::max(last_delivered_slot_ + 1, floor_slot(now_ns) + 1);
+    const int64_t current = floor_slot(now_ns);
+    const int64_t boundary = slot_time_ns(current);
+    // The producer and the Looper run independently. Crossing an unarmed
+    // boundary by a few microseconds should not turn one frame into two.
+    // Use the nearest pulse only if it is still available. Reserve half the
+    // period for traversal and keep the same minimum spacing from the last
+    // actual wake, even when the Looper was previously blocked.
+    const int64_t window = frame_interval_ns_ / 2;
+    const bool latch = child_update_ns > 0 && child_update_ns <= now_ns &&
+            last_realtime_wake_ns_ > 0 && current == last_delivered_slot_ + 1 &&
+            now_ns - last_realtime_wake_ns_ >= frame_interval_ns_ - window &&
+            child_update_ns > last_realtime_wake_ns_ && child_update_ns >= boundary - window &&
+            now_ns - boundary <= window;
+    int64_t target_slot = latch ? current : std::max(last_delivered_slot_ + 1, current + 1);
     int64_t target_ns = slot_time_ns(target_slot);
-    while (target_ns <= last_delivered_timestamp_ns_ || target_ns <= now_ns) {
+    while (target_ns <= last_delivered_timestamp_ns_ || (!latch && target_ns <= now_ns)) {
         ++target_slot;
         target_ns = slot_time_ns(target_slot);
     }
@@ -177,6 +191,7 @@ VsyncConsumeResult VsyncTimeline::consume_due(int64_t now_ns) {
     total_missed_slots_ += static_cast<uint64_t>(missed);
 
     armed_ = false;
+    last_realtime_wake_ns_ = now_ns;
     last_delivered_slot_ = due_slot;
     last_delivered_timestamp_ns_ = intended_ns;
 
@@ -197,6 +212,7 @@ VsyncConsumeResult VsyncTimeline::consume_due(int64_t now_ns) {
 
 VsyncPulse VsyncTimeline::consume_sync_pump(int64_t now_ns) {
     armed_ = false;
+    last_realtime_wake_ns_ = 0;
     ++arm_generation_;
     if (!epoch_initialized_) {
         epoch_initialized_ = true;
@@ -223,6 +239,7 @@ VsyncPulse VsyncTimeline::consume_sync_pump(int64_t now_ns) {
 }
 
 void VsyncTimeline::cancel_arm() {
+    last_realtime_wake_ns_ = 0;
     if (armed_) {
         armed_ = false;
         ++arm_generation_;
@@ -270,6 +287,7 @@ bool VsyncTimeline::reconfigure_rate(uint32_t refresh_num,
     }
 
     set_rational_locked(new_num, new_den, new_div);
+    last_realtime_wake_ns_ = 0;
     ++timeline_generation_;
     ++arm_generation_;
     epoch_initialized_ = true;
@@ -432,6 +450,7 @@ int HostVsyncEngine::init(bool controlled) {
     const uint32_t init_den = override_refresh_num_ > 0 ? override_refresh_den_ : 1u;
     const uint32_t div = compute_cadence_divisor_locked(init_num, init_den);
     timeline_.reset(init_num, init_den, div);
+    child_update_ns_.store(0, std::memory_order_relaxed);
     published_interval_ns_ = 0;
 
     timer_fd_ = pal::create_frame_timer();
@@ -478,13 +497,20 @@ void HostVsyncEngine::drain_fd_locked() {
     pal::drain_frame_timer(timer_fd_);
 }
 
+void HostVsyncEngine::note_child_update() {
+    child_update_ns_.store(pal::host_monotonic_ns(), std::memory_order_relaxed);
+}
+
 void HostVsyncEngine::schedule_next() {
     std::lock_guard<std::mutex> lock(mu_);
     if (!initialized_.load(std::memory_order_acquire) || controlled_ || paused_) {
         return;
     }
+    // The invalidation callback may have been coalesced with other work.
+    // Consume the hint once, without taking a producer lock on the Looper.
+    const auto update_ns = child_update_ns_.exchange(0, std::memory_order_relaxed);
     const int64_t now_ns = pal::host_monotonic_ns();
-    const auto res = timeline_.arm(now_ns);
+    const auto res = timeline_.arm(now_ns, update_ns);
     if (res.newly_armed) {
         arm_os_timer_locked(res.target_ns);
     }

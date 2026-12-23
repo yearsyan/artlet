@@ -25,6 +25,7 @@
 #include "guest/guest_loader.hpp"
 #include "guest/guest_module.hpp"
 #include "guest/native_bridge_handles.hpp"
+#include "guest/ndk/vulkan_dispatch.hpp"
 #include "platform/guest_memory.hpp"
 #include "platform/pal.hpp"
 
@@ -72,8 +73,29 @@ asm(".text\n"
     ".size artlet_test_call_poll_poisoned_nfds, .-artlet_test_call_poll_poisoned_nfds\n");
 #endif
 
-int main() {
+int main(int argc, char** argv) {
     using namespace artlet;
+
+    if (argc == 2 && !std::strcmp(argv[1], "--no-vulkan-driver")) {
+        namespace vk = guest::vk;
+        CHECK(!gfx::probed_vulkan_capabilities());
+        uint32_t version = VK_API_VERSION_1_0;
+        CHECK(vk::vkEnumerateInstanceVersion(&version) == VK_ERROR_INCOMPATIBLE_DRIVER);
+        CHECK(version == 0);
+        const auto* caps = gfx::probed_vulkan_capabilities();
+        CHECK(caps && caps->hardware_level < 0 && caps->reason[0]);
+        CHECK(!vk::vkGetInstanceProcAddr(nullptr, "vkCreateInstance"));
+        uint32_t count = 123;
+        CHECK(vk::vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr) ==
+              VK_ERROR_INCOMPATIBLE_DRIVER);
+        CHECK(count == 0);
+        VkInstanceCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        VkInstance instance{};
+        CHECK(vk::vkCreateInstance(&info, nullptr, &instance) == VK_ERROR_INCOMPATIBLE_DRIVER);
+        CHECK(!instance && &gfx::vulkan_capabilities() == caps);
+        return 0;
+    }
 
     // 1. Verify PAL GuestMemoryRegion honors dynamic page size & rejects W^X.
     {

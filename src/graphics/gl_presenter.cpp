@@ -8,6 +8,8 @@
 #include <GLES2/gl2ext.h>
 #include <SDL3/SDL.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -98,6 +100,9 @@ struct GlFns {
     PFNEGLGETPROCADDRESSPROC eglGetProcAddress = nullptr;
     PFNEGLCREATEIMAGEKHRPROC eglCreateImageKHR = nullptr;
     PFNEGLDESTROYIMAGEKHRPROC eglDestroyImageKHR = nullptr;
+    PFNEGLCREATESYNCKHRPROC create_sync = nullptr;
+    PFNEGLDESTROYSYNCKHRPROC destroy_sync = nullptr;
+    PFNEGLWAITSYNCKHRPROC wait_sync = nullptr;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES = nullptr;
 
     PFNGLCREATESHADERPROC glCreateShader = nullptr;
@@ -132,7 +137,10 @@ struct GlFns {
     PFNGLBINDBUFFERPROC glBindBuffer = nullptr;
     PFNGLBUFFERDATAPROC glBufferData = nullptr;
     PFNGLENABLEVERTEXATTRIBARRAYPROC glEnableVertexAttribArray = nullptr;
-    PFNGLDISABLEVERTEXATTRIBARRAYPROC glDisableVertexAttribArray = nullptr;
+    PFNGLGENVERTEXARRAYSOESPROC glGenVertexArrays = nullptr;
+    PFNGLBINDVERTEXARRAYOESPROC glBindVertexArray = nullptr;
+    PFNGLDELETEVERTEXARRAYSOESPROC glDeleteVertexArrays = nullptr;
+    PFNGLGETSTRINGPROC glGetString = nullptr;
     PFNGLVERTEXATTRIBPOINTERPROC glVertexAttribPointer = nullptr;
     PFNGLDRAWARRAYSPROC glDrawArrays = nullptr;
     PFNGLVIEWPORTPROC glViewport = nullptr;
@@ -210,7 +218,10 @@ struct GlFns {
                lg("glBindBuffer", &glBindBuffer) &&
                lg("glBufferData", &glBufferData) &&
                lg("glEnableVertexAttribArray", &glEnableVertexAttribArray) &&
-               lg("glDisableVertexAttribArray", &glDisableVertexAttribArray) &&
+               lg("glGetString", &glGetString) &&
+               lg("glGenVertexArraysOES", &glGenVertexArrays) &&
+               lg("glBindVertexArrayOES", &glBindVertexArray) &&
+               lg("glDeleteVertexArraysOES", &glDeleteVertexArrays) &&
                lg("glVertexAttribPointer", &glVertexAttribPointer) &&
                lg("glDrawArrays", &glDrawArrays) &&
                lg("glViewport", &glViewport) &&
@@ -232,6 +243,7 @@ struct SavedGlState {
     GLint active_tex = 0;
     GLint tex2d = 0;
     GLint array_buf = 0;
+    GLint vao = 0;
     GLboolean blend = GL_FALSE;
     GLboolean scissor = GL_FALSE;
 
@@ -240,8 +252,10 @@ struct SavedGlState {
         gl.glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
         gl.glGetIntegerv(GL_VIEWPORT, vp);
         gl.glGetIntegerv(GL_ACTIVE_TEXTURE, &active_tex);
+        if (active_tex != GL_TEXTURE0) gl.glActiveTexture(GL_TEXTURE0);
         gl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex2d);
         gl.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array_buf);
+        gl.glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &vao);
         blend = gl.glIsEnabled(GL_BLEND);
         scissor = gl.glIsEnabled(GL_SCISSOR_TEST);
     }
@@ -250,8 +264,10 @@ struct SavedGlState {
         gl.glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(fbo));
         gl.glViewport(vp[0], vp[1], vp[2], vp[3]);
         gl.glUseProgram(static_cast<GLuint>(prog));
-        gl.glActiveTexture(static_cast<GLenum>(active_tex));
+        gl.glActiveTexture(GL_TEXTURE0);
         gl.glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(tex2d));
+        if (active_tex != GL_TEXTURE0) gl.glActiveTexture(static_cast<GLenum>(active_tex));
+        gl.glBindVertexArray(static_cast<GLuint>(vao));
         gl.glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(array_buf));
         if (blend) gl.glEnable(GL_BLEND); else gl.glDisable(GL_BLEND);
         if (scissor) gl.glEnable(GL_SCISSOR_TEST); else gl.glDisable(GL_SCISSOR_TEST);
@@ -303,6 +319,7 @@ public:
 
     ~LinuxGlPresenter() override {
         clear_resize_snapshot();
+        if (quad_vao_) gl_.glDeleteVertexArrays(1, &quad_vao_);
         if (overlay_tex_) gl_.glDeleteTextures(1, &overlay_tex_);
         if (quad_screen_vbo_) gl_.glDeleteBuffers(1, &quad_screen_vbo_);
         if (quad_fbo_vbo_) gl_.glDeleteBuffers(1, &quad_fbo_vbo_);
@@ -314,7 +331,11 @@ public:
     }
 
     bool init() {
+        const auto* extensions = reinterpret_cast<const char*>(gl_.glGetString(GL_EXTENSIONS));
+        if (!extensions || !std::strstr(extensions, "GL_OES_vertex_array_object")) return false;
         SavedGlState guard(gl_);
+        gl_.glGenVertexArrays(1, &quad_vao_);
+        if (!quad_vao_) return false;
         prog_image_ = compile_program(gl_, kFragImage);
         prog_alpha_ = compile_program(gl_, kFragImageAlpha);
         prog_blur_ = compile_program(gl_, kFragBlur);
@@ -347,9 +368,8 @@ public:
         return true;
     }
 
-    bool present(const std::shared_ptr<const DmaBufFrame>& frame) override {
-        if (!frame || !frame->valid()) return false;
-        (void)frame->wait_until_ready(500);
+    bool present(const SharedFrame& frame) override {
+        if (!frame.is_egl()) return false;
 
         SDL_FlushRenderer(renderer_);
         int out_w = 0, out_h = 0;
@@ -357,7 +377,7 @@ public:
             return false;
         }
 
-        EGLImageKHR img = import_dmabuf(*frame);
+        EGLImageKHR img = import_frame(frame);
         if (img == EGL_NO_IMAGE_KHR) return false;
 
         {
@@ -380,7 +400,7 @@ public:
             gl_.glClear(GL_COLOR_BUFFER_BIT);
 
             const CoverRectF fit = compute_fit_dst_rect(
-                frame->width(), frame->height(), static_cast<uint32_t>(out_w),
+                frame.egl_width(), frame.egl_height(), static_cast<uint32_t>(out_w),
                 static_cast<uint32_t>(out_h));
             const GLint vx = static_cast<GLint>(std::lround(fit.x));
             const GLint vw = static_cast<GLint>(std::lround(fit.w));
@@ -395,25 +415,24 @@ public:
             gl_.glDeleteTextures(1, &tex);
             draw_overlay(out_w, out_h);
         }
-        gl_.eglDestroyImageKHR(dpy_, img);
+        if (!frame.window_image) gl_.eglDestroyImageKHR(dpy_, img);
         return SDL_RenderPresent(renderer_);
     }
 
-    bool capture_resize_snapshot(const std::shared_ptr<const DmaBufFrame>& frame,
+    bool capture_resize_snapshot(const SharedFrame& frame,
                                  uint32_t* out_src_w,
                                  uint32_t* out_src_h,
                                  uint32_t* out_blur_w,
                                  uint32_t* out_blur_h) override {
-        if (!frame || !frame->valid()) return false;
-        (void)frame->wait_until_ready(500);
+        if (!frame.is_egl()) return false;
         SDL_FlushRenderer(renderer_);
 
-        EGLImageKHR img = import_dmabuf(*frame);
+        EGLImageKHR img = import_frame(frame);
         if (img == EGL_NO_IMAGE_KHR) return false;
 
         clear_resize_snapshot();
-        const uint32_t sw = frame->width();
-        const uint32_t sh = frame->height();
+        const uint32_t sw = frame.egl_width();
+        const uint32_t sh = frame.egl_height();
         const uint32_t bw = std::max<uint32_t>(32u, sw / 4u);
         const uint32_t bh = std::max<uint32_t>(32u, sh / 4u);
 
@@ -451,7 +470,7 @@ public:
             gl_.glDeleteTextures(1, &ping_tex);
             gl_.glDeleteTextures(1, &imported_tex);
         }
-        gl_.eglDestroyImageKHR(dpy_, img);
+        if (!frame.window_image) gl_.eglDestroyImageKHR(dpy_, img);
 
         sharp_w_ = sw;
         sharp_h_ = sh;
@@ -478,7 +497,7 @@ public:
         sharp_w_ = sharp_h_ = blur_w_ = blur_h_ = 0;
     }
 
-    bool present_transition(const std::shared_ptr<const DmaBufFrame>& live_frame,
+    bool present_transition(const SharedFrame& live_frame,
                             const GlTransitionParams& params) override {
         if (!has_resize_snapshot()) return false;
         SDL_FlushRenderer(renderer_);
@@ -489,9 +508,9 @@ public:
 
         EGLImageKHR live_img = EGL_NO_IMAGE_KHR;
         GLuint live_tex = 0;
-        if (params.show_new_frame && live_frame && live_frame->valid()) {
-            (void)live_frame->wait_until_ready(500);
-            live_img = import_dmabuf(*live_frame);
+        if (params.show_new_frame && live_frame.is_egl()) {
+            live_img = import_frame(live_frame);
+            if (!live_img) return false;
         }
 
         {
@@ -548,7 +567,7 @@ public:
 
                     gl_.glDisable(GL_BLEND);
                     const CoverRectF fit = compute_fit_dst_rect(
-                        live_frame->width(), live_frame->height(),
+                        live_frame.egl_width(), live_frame.egl_height(),
                         static_cast<uint32_t>(out_w), static_cast<uint32_t>(out_h));
                     const GLint vx = static_cast<GLint>(std::lround(fit.x));
                     const GLint vw = static_cast<GLint>(std::lround(fit.w));
@@ -570,7 +589,7 @@ public:
             draw_overlay(out_w, out_h);
         }
         if (live_img != EGL_NO_IMAGE_KHR) {
-            gl_.eglDestroyImageKHR(dpy_, live_img);
+            if (!live_frame.window_image) gl_.eglDestroyImageKHR(dpy_, live_img);
         }
         return SDL_RenderPresent(renderer_);
     }
@@ -623,7 +642,34 @@ private:
         gl_.glUniform1i(gl_.glGetUniformLocation(prog_image_, "u_tex"), 0);
         draw_quad();
     }
-    EGLImageKHR import_dmabuf(const DmaBufFrame& f) {
+    bool wait_for_frame(const DmaBufFrame& frame) const {
+        if (frame.sync_fd() < 0) return true;
+        if (gl_.create_sync && gl_.destroy_sync && gl_.wait_sync) {
+            int fd = ::fcntl(frame.sync_fd(), F_DUPFD_CLOEXEC, 0);
+            if (fd >= 0) {
+                const EGLint attrs[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd, EGL_NONE};
+                auto sync = gl_.create_sync(dpy_, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
+                if (sync != EGL_NO_SYNC_KHR) {
+                    const bool queued = gl_.wait_sync(dpy_, sync, 0) == EGL_TRUE;
+                    gl_.destroy_sync(dpy_, sync);
+                    if (queued) return true;
+                } else {
+                    ::close(fd);
+                }
+            }
+        }
+        return frame.wait_until_ready(500);
+    }
+
+    EGLImageKHR import_frame(const SharedFrame& frame) {
+        if (const auto& image = frame.window_image) {
+            if (image->display != dpy_ ||
+                ahb::acquire_image(image->buffer.get()) == ahb::AcquireResult::Failed)
+                return EGL_NO_IMAGE_KHR;
+            return ahb::pending_image(image->buffer.get());
+        }
+        const auto& f = *frame.dmabuf;
+        if (!wait_for_frame(f)) return EGL_NO_IMAGE_KHR;
         EGLint attrs[20];
         int k = 0;
         attrs[k++] = EGL_WIDTH;
@@ -689,6 +735,9 @@ private:
     }
 
     void draw_quad(GLuint vbo = 0) {
+        // SDL caches its attribute enables and pointers across presents. Keep
+        // them intact when the next frame switches back to SDL_RenderTexture.
+        gl_.glBindVertexArray(quad_vao_);
         gl_.glBindBuffer(GL_ARRAY_BUFFER, vbo ? vbo : quad_screen_vbo_);
         gl_.glEnableVertexAttribArray(0);
         gl_.glEnableVertexAttribArray(1);
@@ -696,11 +745,10 @@ private:
         gl_.glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
                                   reinterpret_cast<const void*>(2 * sizeof(float)));
         gl_.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        gl_.glDisableVertexAttribArray(0);
-        gl_.glDisableVertexAttribArray(1);
     }
 
     SDL_Renderer* renderer_ = nullptr;
+    GLuint quad_vao_ = 0;
     EGLDisplay dpy_ = EGL_NO_DISPLAY;
     GlFns gl_{};
     GLuint prog_image_ = 0;
@@ -728,7 +776,7 @@ private:
 std::unique_ptr<GlPresenter> GlPresenter::create(SDL_Window* /*window*/, SDL_Renderer* renderer) {
     if (!renderer) return nullptr;
     const char* rname = SDL_GetRendererName(renderer);
-    if (!rname || (std::strcmp(rname, "opengles2") != 0 && std::strcmp(rname, "opengl") != 0)) {
+    if (!rname || std::strcmp(rname, "opengles2") != 0) {
         return nullptr;
     }
     GlFns fns{};
@@ -741,8 +789,15 @@ std::unique_ptr<GlPresenter> GlPresenter::create(SDL_Window* /*window*/, SDL_Ren
         return nullptr;
     }
     const char* exts = fns.eglQueryString(dpy, EGL_EXTENSIONS);
-    if (!exts || std::strstr(exts, "EGL_EXT_image_dma_buf_import") == nullptr) {
+    if (!exts || (dpy != WindowImage::sdl_display.load() &&
+                  !std::strstr(exts, "EGL_EXT_image_dma_buf_import"))) {
         return nullptr;
+    }
+    if (std::strstr(exts, "EGL_ANDROID_native_fence_sync") &&
+        std::strstr(exts, "EGL_KHR_wait_sync")) {
+        fns.create_sync = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(fns.eglGetProcAddress("eglCreateSyncKHR"));
+        fns.destroy_sync = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(fns.eglGetProcAddress("eglDestroySyncKHR"));
+        fns.wait_sync = reinterpret_cast<PFNEGLWAITSYNCKHRPROC>(fns.eglGetProcAddress("eglWaitSyncKHR"));
     }
     auto p = std::make_unique<LinuxGlPresenter>(renderer, dpy, fns);
     if (!p->init()) return nullptr;

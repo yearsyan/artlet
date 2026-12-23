@@ -90,7 +90,7 @@ Explicit CLI or environment paths are **fail-fast**: Artlet does not silently fa
 
 | Flag | Value | Default | Env Var | Description |
 | --- | --- | --- | --- | --- |
-| `--renderer` | `auto \| gpu \| cpu` | `auto` | `ARTLET_RENDERER` | Graphics pipeline selection. `auto` prefers host GPU (EGL/GLES on Linux, ANGLE Metal on macOS) and falls back to Skia CPU. |
+| `--renderer` | `auto \| gpu \| cpu` | `auto` | `ARTLET_RENDERER` | Android UI rendering. `auto` prefers the host GPU (EGL/GLES on Linux, ANGLE Metal on macOS) and falls back to Skia CPU. APKs select [guest Vulkan](COMPATIBILITY.md#guest-vulkan) independently. |
 | `--webview` | `auto \| none \| <id>` | `auto` | `ARTLET_WEBVIEW` | Lazy WebView plugin mode (`auto` picks first compatible `webview-*` plugin; `none` forces `NullEngine`; `<id>` selects `webview-<id>`). See [WEBVIEW.md](WEBVIEW.md). |
 | `--webview-plugins` | `<dir>` | `<exe_dir>/plugins` | `ARTLET_WEBVIEW_PLUGINS` | Directory containing trusted `webview-<id>` plugins. Must exist if specified explicitly. |
 | `--audio` | `auto \| sdl \| off` | `auto` | `ARTLET_AUDIO` | Host audio backend. `auto` enables SDL3 audio for windowed runs and disables it in `--headless`; `sdl` enables SDL3 audio even in `--headless`; `off` (or any other value) uses a nominal-rate silent clock. |
@@ -147,7 +147,7 @@ Explicit CLI or environment paths are **fail-fast**: Artlet does not silently fa
 | `wait-idle` | `wait-idle [mode] [--timeout-ms <1..600000>] [--after-input <seq>]` | Block until the app reaches the requested idle barrier (`main`, `frame`, `ui`, `test`, or `stable`; default `ui`, default timeout `2000` ms). `--timeout` is an alias for `--timeout-ms`. |
 | `wait-for` | `wait-for [<selector>] [--gone] [--activity <substr>] [--change] [--since-tree-version <v>] [--since-frame <id>] [--timeout-ms <ms>] [--interval-ms <ms>] [--include-tree] [--compact] [--interactive]` | Wait non-blockingly until a UI selector appears (or disappears with `--gone`), the foreground Activity matches `<substr>`, or the tree/frame advances. Exits `0` if matched, `1` on timeout (`matched: false`). |
 | `snapshot` | `snapshot <out.png> [--unmerged] [--compact] [--interactive] [--annotate] [--max-dim <128..4096>] [--scale <0.1..1.0>]` | Atomically capture the current UI tree and RGBA framebuffer, write `<out.png>`, and print snapshot metadata + tree JSON to stdout. See [§4.5](#45-snapshots--set-of-mark). |
-| `frame-stats` | `frame-stats [--reset] [--samples]` | Query (and optionally reset or include per-frame samples from) VSync scheduling telemetry. |
+| `frame-stats` | `frame-stats [--reset] [--samples]` | Query VSync scheduling telemetry. `vsync.requestToDispatchMs` measures the time from the first request to dispatch. `vsync.lateLatchesTotal` counts real-time requests served on a pulse whose boundary had just passed. |
 | `stop` | `stop` | Request graceful Activity teardown and process exit. |
 
 ### 4.2 Unified Node Selector Flags
@@ -235,6 +235,15 @@ artlet doctor [--runtime-pack <dir>] [--webview-plugins <dir>]
 
 Prints build version/ABI/features, executable directory, resolved Runtime Pack metadata (`hostAbi`, `androidApiLevel`, `aospTag`, `capabilities`), discovered WebView plugins, default apps root, and all currently active standard `ARTLET_*` environment variables. Exits `0` if a valid Runtime Pack is found, `1` otherwise (or `2` on invalid arguments).
 
+The optional Vulkan check creates a temporary instance and checks the graphics
+queues on the available devices. It reports the guest API version, the selected
+probe device and its Android hardware level. An unavailable driver leaves the
+exit code unchanged. A system software driver is identified as `cpu`.
+
+During an APK run, `artlet ctl status` reports the last graphics paths in
+`graphics.guestGles`, `graphics.guestVulkan` and `graphics.presentPath`.
+Reading status does not initialize Vulkan. See [graphics diagnostics](COMPATIBILITY.md#graphics-diagnostics).
+
 ### `artlet prepare` (macOS only)
 
 ```bash
@@ -283,13 +292,17 @@ These variables tune host rendering, framework loading, storage, and guest execu
 | `ARTLET_FRAMEWORK_JAR` | All | File path | `<exe_dir>/artlet-framework.jar` | Override path to `artlet-framework.jar` (checked before `ARTLET_FRAMEWORK_DEX`). Listed by `artlet doctor`. |
 | `ARTLET_FRAMEWORK_DEX` | All | File path | `<exe_dir>/artlet-framework.dex` | Override path to a standalone framework DEX file. Listed by `artlet doctor`. |
 | `ARTLET_ANGLE_BACKEND` | macOS | `vulkan \| metal` | `metal` (auto-switches to `vulkan` for GLES 3.1+ requests) | Override guest ANGLE backend selection on macOS (`vulkan` uses MoltenVK via `VK_DRIVER_FILES` / `VK_ICD_FILENAMES`, falling back to Homebrew's `MoltenVK_icd.json`). Listed by `artlet doctor`. |
+| `ARTLET_GLES_SHARING` | Linux, macOS | `0 \| 1` | unset | Share eligible [GLES SurfaceView frames](COMPATIBILITY.md#guest-gles) with HWUI by default. Set to `0` to force pixel readback, or `1` to opt out of the Mesa D3D12 23.2 shadow rendering workaround. |
+| `ARTLET_VULKAN_SHARING` | Linux, macOS | `0 \| 1` | `1` | Allow Vulkan SurfaceView frames to use the HWUI buffer drawable. Set to `0` to force pixel readback and Bitmap composition. |
 | `ARTLET_RESIZE_BLUR` | All (SDL) | `1\|true\|on` / `0\|false\|off` | `1` (interactive), `0` (test/dummy driver) | Enable or disable the blurred cross-fade transition during live `freeform` window resizing. Listed by `artlet doctor`. |
 | `ARTLET_ANIMATOR_DURATION_SCALE` | All | Non-negative float (e.g. `1.0`) | `0.0` | Set Android `Settings.Global.ANIMATOR_DURATION_SCALE`. Defaults to `0.0` for deterministic UI/CI runs; set `1.0` to observe real `ValueAnimator` / ripple animations. |
 | `ARTLET_APK_PREPARE` | All | `0` disables | enabled | Disable background DEX/native-library extraction during early VM startup. |
 | `ARTLET_PARALLEL_DEX` | All | `0` disables | enabled | Disable parallel multi-DEX class loader initialization and fall back to serial libcore loading. |
 | `ARTLET_DISABLE_DRM_VBLANK` | Linux | `1` disables | enabled | Skip `/dev/dri/card*` DRM vblank pacing and fall back to software timer VSync. |
 | `ARTLET_DISABLE_IOSURFACE` | macOS | `1` disables | enabled | Disable zero-copy `IOSurface` Metal frame sharing and fall back to CPU readback. |
-| `ARTLET_DISABLE_DMABUF` | Linux | `1` disables | enabled | Disable `DMA-BUF` GPU frame sharing and fall back to CPU readback. |
+| `ARTLET_DISABLE_DMABUF` | Linux | `1` disables | enabled | Disable both Linux GPU presentation paths and use the RGBA callback. |
+| `ARTLET_EGL_PRESENT` | Linux | `0 \| 1` | `1` | Allow [display-local EGLImage presentation](COMPATIBILITY.md#shared-graphics-buffers) when DMA-BUF export is unavailable. Set to `0` to disable this fallback. |
+| `ARTLET_D3D12_SHADOW_FILTER` | Linux | `0 \| 1` | `1` | Use implicit sampling for [level-zero shadow comparisons](COMPATIBILITY.md#guest-gles) on Mesa D3D12. |
 | `ARTLET_DISABLE_METAL_PRELINK` | macOS | `1` disables | enabled | Disable asynchronous Skia Metal shader pre-linking in the Darwin Runtime Pack. |
 | `ARTLET_WAIT_FOR_METAL` | macOS | `1` enables | disabled | Block frame commit until the Metal GPU command buffer completes (benchmarking control). |
 | `ARTLET_WAIT_FOR_DMABUF` | Linux | `1` enables | disabled | Block frame commit until `DMA-BUF` GPU rendering completes (benchmarking control). |

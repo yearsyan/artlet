@@ -267,7 +267,9 @@ bool ArtRuntimeBackend::on_java_commit_rgba_frame(gfx::SharedFrame frame,
             if (frame.metal->ready()) ++shared_event_frames_;
         }
 #elif defined(__linux__)
-        if (frame.dmabuf && frame.dmabuf->valid()) {
+        if (frame.window_image) {
+            ++shared_egl_frames_;
+        } else if (frame.is_dmabuf()) {
             ++shared_dmabuf_frames_;
         }
 #endif

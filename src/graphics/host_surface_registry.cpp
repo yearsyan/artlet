@@ -67,6 +67,7 @@ struct HostSurfaceRegistry::ChildSurfaceEntry {
     void* hook_userdata = nullptr;
     std::shared_ptr<const FrameSnapshot> latest_frame;
     int64_t pending_timestamp_ns = 0;
+    bool buffer_draw_failed = false;
     bool destroyed = false;
 };
 
@@ -236,6 +237,7 @@ void HostSurfaceRegistry::on_child_surface_frame(uint64_t surface_id,
     snap->width = width;
     snap->height = height;
     snap->frame_number = frame_number;
+    snap->timestamp_ns = timestamp_ns;
     const size_t row_bytes = static_cast<size_t>(width) * 4u;
     if (static_cast<size_t>(stride_bytes) == row_bytes) {
         // Allocate and copy once. Keep the published snapshot immutable.
@@ -249,6 +251,93 @@ void HostSurfaceRegistry::on_child_surface_frame(uint64_t surface_id,
         }
     }
 
+    publish_snapshot(surface_id, std::move(snap), BufferProducer::Gles);
+}
+
+void HostSurfaceRegistry::configure_buffer_layers(bool gpu, bool pack_support) {
+    std::lock_guard lock(mu_);
+    const auto& policy = GraphicsPolicy::instance();
+    vulkan_fallback_ = policy.layer_fallback(gpu, pack_support, BufferProducer::Vulkan);
+    gles_fallback_ = policy.layer_fallback(gpu, pack_support, BufferProducer::Gles);
+}
+
+const char* HostSurfaceRegistry::layer_fallback(uint64_t id, BufferProducer producer) const {
+    std::lock_guard lock(mu_);
+    if (auto reason = producer == BufferProducer::Gles ? gles_fallback_ : vulkan_fallback_)
+        return reason;
+    auto it = child_surfaces_.find(id);
+    if (it == child_surfaces_.end() || !it->second || it->second->destroyed ||
+        it->second->kind != ChildSurfaceKind::SurfaceViewLayer || it->second->hook)
+        return "surface_not_eligible";
+    return it->second->buffer_draw_failed ? "buffer_draw_failed" : nullptr;
+}
+
+void HostSurfaceRegistry::record_vulkan_device(const char* name, const char* type) {
+    std::lock_guard lock(mu_);
+    buffer_stats_.vulkan_device = name;
+    buffer_stats_.vulkan_type = type;
+}
+
+void HostSurfaceRegistry::record_vulkan_readback(bool staged_buffer, const char* reason) {
+    std::lock_guard lock(mu_);
+    buffer_stats_.vulkan.path = staged_buffer ? "staging_ahb" : "readback_rgba";
+    buffer_stats_.vulkan.fallback = reason;
+    ++buffer_stats_.vulkan_readbacks;
+}
+
+bool HostSurfaceRegistry::acquire_buffer(const ahb::Buffer* buffer, bool gpu) {
+    if (!ahb::has_acquire_wait(buffer)) return true;
+    const auto queued = ahb::acquire_image(buffer, gpu);
+    std::lock_guard lock(mu_);
+    if (queued == ahb::AcquireResult::Queued) ++buffer_stats_.gpu_acquire_waits;
+    else ++buffer_stats_.buffer_client_waits;
+    return queued != ahb::AcquireResult::Failed;
+}
+
+void HostSurfaceRegistry::record_gles_readback(const char* reason) {
+    std::lock_guard lock(mu_);
+    buffer_stats_.gles.path = "readback_rgba";
+    buffer_stats_.gles.fallback = reason;
+    ++buffer_stats_.gles_readbacks;
+}
+
+const uint8_t* HostSurfaceRegistry::read_buffer_pixels(const ahb::Buffer* buffer) {
+    if (ahb::has_gpu_image(buffer)) {
+        std::lock_guard lock(mu_);
+        ++buffer_stats_.buffer_readbacks;
+    }
+    return ahb::compositor_pixels(buffer);
+}
+
+void HostSurfaceRegistry::record_buffer_draw(uint64_t id, int32_t result) {
+    std::lock_guard lock(mu_);
+    if (result < 0) {
+        ++buffer_stats_.buffer_draw_failures;
+        auto it = child_surfaces_.find(id);
+        if (it != child_surfaces_.end() && it->second) it->second->buffer_draw_failed = true;
+    } else if (result) {
+        ++buffer_stats_.gpu_buffer_draws;
+    } else {
+        ++buffer_stats_.raster_buffer_draws;
+    }
+}
+
+bool HostSurfaceRegistry::publish_buffer(uint64_t id, std::shared_ptr<ahb::Buffer> buffer,
+                                         bool opaque, BufferProducer producer, int64_t timestamp_ns) {
+    if (!buffer) return false;
+    ahb::Desc desc{};
+    ahb::describe(buffer.get(), &desc);
+    auto snap = std::make_shared<FrameSnapshot>();
+    snap->width = desc.width;
+    snap->height = desc.height;
+    snap->opaque = opaque;
+    snap->timestamp_ns = timestamp_ns;
+    snap->hardware_buffer = std::move(buffer);
+    return publish_snapshot(id, std::move(snap), producer);
+}
+
+bool HostSurfaceRegistry::publish_snapshot(uint64_t surface_id, std::shared_ptr<FrameSnapshot> snap,
+                                            BufferProducer producer) {
     ChildSurfaceFrameHook hook = nullptr;
     void* hook_ud = nullptr;
     uint64_t owner_id = 0;
@@ -261,10 +350,28 @@ void HostSurfaceRegistry::on_child_surface_frame(uint64_t surface_id,
         std::lock_guard<std::mutex> lock(mu_);
         auto it = child_surfaces_.find(surface_id);
         if (it == child_surfaces_.end() || !it->second || it->second->destroyed) {
-            return;
+            return false;
         }
         auto& entry = *it->second;
-        int64_t ts = timestamp_ns;
+        if (snap->hardware_buffer) {
+            if (entry.kind != ChildSurfaceKind::SurfaceViewLayer || entry.hook) return false;
+            if (ahb::has_gpu_image(snap->hardware_buffer.get())) {
+                if (producer == BufferProducer::Gles) {
+                    buffer_stats_.gles = {"gpu_shared", ""};
+                    ++buffer_stats_.gles_shared_frames;
+                    if (ahb::has_acquire_wait(snap->hardware_buffer.get()))
+                        ++buffer_stats_.gles_async_frames;
+                } else {
+                    buffer_stats_.vulkan = {"gpu_shared", ""};
+                    ++buffer_stats_.vulkan_shared_frames;
+                }
+            }
+        }
+        // Native window callbacks and direct buffer publications share a sequence.
+        if (entry.latest_frame && snap->frame_number <= entry.latest_frame->frame_number)
+            snap->frame_number = entry.latest_frame->frame_number + 1;
+        if (!snap->frame_number) snap->frame_number = 1;
+        int64_t ts = snap->timestamp_ns;
         if (ts == 0 && entry.pending_timestamp_ns != 0) {
             ts = entry.pending_timestamp_ns;
             entry.pending_timestamp_ns = 0;
@@ -284,7 +391,7 @@ void HostSurfaceRegistry::on_child_surface_frame(uint64_t surface_id,
         if (kind == ChildSurfaceKind::SurfaceViewLayer && owner_id != 0) {
             auto bit = bbqs_.find(owner_id);
             if (bit != bbqs_.end() && bit->second) {
-                bit->second->last_frame_num = frame_number;
+                bit->second->last_frame_num = snap->frame_number;
                 if (bit->second->sc_id != 0) {
                     root_sc_id = find_root_sc_locked(bit->second->sc_id);
                 }
@@ -300,6 +407,7 @@ void HostSurfaceRegistry::on_child_surface_frame(uint64_t surface_id,
     if (kind == ChildSurfaceKind::SurfaceViewLayer && scene_hook) {
         scene_hook(root_sc_id, surface_id, scene_ud);
     }
+    return true;
 }
 
 uint64_t HostSurfaceRegistry::create_child_surface(int32_t width,
@@ -429,6 +537,15 @@ uint64_t HostSurfaceRegistry::find_surface_id_by_window(const void* native_windo
         ops = hwui_ops_;
     }
     return ops.find_surface_id_by_window ? ops.find_surface_id_by_window(native_window) : 0;
+}
+
+bool HostSurfaceRegistry::replace_producer(uint64_t id, const void* expected, const void* next) {
+    std::lock_guard lock(mu_);
+    auto it = producers_.find(id);
+    if ((it == producers_.end() ? nullptr : it->second) != expected) return false;
+    if (next) producers_[id] = next;
+    else if (it != producers_.end()) producers_.erase(it);
+    return true;
 }
 
 bool HostSurfaceRegistry::get_consumer_size(const void* native_window,
@@ -1593,7 +1710,7 @@ std::vector<CompositedLayer> HostSurfaceRegistry::snapshot_composited_layers(
 
 SurfaceRegistryStats HostSurfaceRegistry::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
-    SurfaceRegistryStats st;
+    SurfaceRegistryStats st = buffer_stats_;
     st.live_surface_controls = surface_controls_.size();
     st.live_transactions = transactions_.size();
     st.live_bbqs = bbqs_.size();

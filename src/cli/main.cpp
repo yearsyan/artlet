@@ -1346,6 +1346,7 @@ int main(int argc, char** argv) {
         opts.display_height = height;
         opts.display_dpi = dpi;
         opts.freeform = freeform_mode;
+        opts.gpu_allowed = renderer_choice != "cpu";
         opts.debug_info = cli_opts.debug_info;
         opts.memory_limit_bytes = max_memory_bytes;
 #if defined(__APPLE__)
@@ -1525,7 +1526,13 @@ int main(int argc, char** argv) {
                       << "\nHint: pass --headless when running without a desktop display.\n";
             exit_code = 1;
         }
+#if defined(__linux__)
+        // A display-local EGLImage is only valid until SDL terminates its
+        // EGLDisplay. Keep that window alive through HWUI and guest teardown.
+        if (!artlet::gfx::WindowImage::sdl_display.load()) window.reset();
+#else
         window.reset();
+#endif
 #else
         std::cerr << "Note: built without SDL3 (-DARTLET_ENABLE_SDL=ON); running in headless control-socket mode.\n";
         while (!g_sigint_received.load(std::memory_order_acquire) && !server.stop_requested()) {

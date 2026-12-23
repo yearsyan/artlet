@@ -107,6 +107,104 @@ Artlet executes unmodified Android `.so` libraries in-process through an Android
 
 ---
 
+### Linux window presentation
+
+HWUI keeps its Skia render target for incremental drawing and exports a
+separate immutable image to SDL. When the host supports DMA-BUF export and
+import, the engine uses the file descriptor path. Otherwise the SDL GLES
+renderer can lend its EGL display to the HWUI probe and guest EGL layer.
+The probe runs on a worker so Android VM startup can continue. SDL retains
+the display through application teardown.
+
+The optional window callback transfers the EGLImage and acquire fence to a
+shared frame. SDL waits on the GPU before sampling, including during resize
+transitions. An explicit pixel request downloads the image once for that
+frame. If the display probe or frame export fails, HWUI can publish RGBA
+through the existing callback.
+
+### Child surface scheduling
+
+A child surface update records a monotonic timestamp before notifying the
+main Looper. The Looper coalesces invalidations and requests a traversal
+through Choreographer. When a request arrives just after an unarmed VSync
+boundary, the scheduler can still deliver that pulse once. The update and
+request must fall within half a period of the boundary, the preceding
+pulse must have been delivered in real time, and at least half
+of a period must have elapsed since that wake. The original display
+timestamps and deadlines stay on the same refresh grid.
+
+Ordinary requests target the next future pulse. Idle gaps, synchronous
+pumps, pause and refresh rate changes do not trigger catch-up delivery.
+
+### Guest GLES presentation
+
+For a GPU-backed scene, `eglSwapBuffers` can publish a SurfaceView through the
+same internal `AHardwareBuffer` layer used by Vulkan. The application owns the
+pbuffer and may overwrite it on its next draw. A private GLES 3 context reads
+its default framebuffer and blits it into an independent RGBA8 texture, flipping
+rows to match the compositor. Using a separate context leaves guest framebuffer
+bindings, pixel pack state and GL errors alone. An EGL fence orders guest draws
+before the blit when server-side waits are available. Otherwise the guest
+context finishes first.
+
+A second fence orders later guest draws after the blit. The buffer carries
+the fence to HWUI. With the optional draw callback, RenderThread queues a
+server wait just before importing the image. A CPU reader or an older drawable
+waits for completion on the host. Superseded buffers can release their fences
+without a client wait. On drivers without EGL sync the copy finishes before
+publication.
+
+Linux exports the texture as an EGLImage on the HWUI display. On macOS, ANGLE
+Metal renders the copy into an imported Metal texture. For a separate ANGLE
+Vulkan display, Artlet exports the image with `eglExportVkImageANGLE` and
+imports its Metal texture on the HWUI display. The buffer retains both images
+so GPU sampling and CPU access each use a handle local to their display.
+
+An EGL fence belongs to its display. For the Vulkan-to-Metal handoff Artlet
+can signal a Metal shared event behind the Vulkan work and import the event
+on the Metal display. This requires access to the ANGLE queue and a MoltenVK
+configuration that submits Metal commands before returning to the caller.
+Otherwise the consumer waits on the original producer fence.
+
+A window using a software Canvas can have accelerated SurfaceViews. When such
+a scene contains a shared buffer, a separate hardware presenter composites the
+child layers with the window bitmap. The parent keeps its original renderer
+and view acceleration flags. A child-only update can reuse the parent bitmap
+when there is no pending window work or additional window in the scene.
+
+### Guest Vulkan presentation
+
+The NDK bridge resolves ELF imports, `dlsym` and Vulkan procedure queries against
+the same command list. ARM64 callers receive guest-callable entries for the
+translator or rewriter. The bridge forwards core commands to the host driver and
+owns Android surface and swapchain handles. CMake uses installed Vulkan headers
+or fetches a pinned header archive at configure time.
+
+`Window.takeSurface` uses a separate SurfaceView producer with the window's
+normal lifecycle. The surface registry allows one active EGL or Vulkan producer
+per window. A replacement swapchain can take over from its retired predecessor.
+Swapchain images use ordinary device allocations with the presentation layout
+mapped to `GENERAL` on the host. The FIFO presenter tries to import a dedicated
+destination image before submitting the application wait semaphores. Linux uses
+a single-plane linear DMA-BUF with its driver-reported offset and pitch. On
+Apple Silicon, MoltenVK exports a [Metal texture](https://docs.vulkan.org/refpages/latest/refpages/source/VkExportMetalTextureInfoEXT.html)
+to ANGLE. Both paths wrap the resulting EGLImage in an internal `AHardwareBuffer`.
+
+One GPU copy or channel-swizzling blit separates the layer snapshot from the
+reusable swapchain image. The presenter waits for the submission fence before
+publishing the snapshot and releasing the swapchain slot. The HWUI display
+list retains the buffer and binds a texture on RenderThread at the existing
+child layer position. The layer keeps its crop, rounded corners, alpha and
+stacking order. The EGLImage owns the backing storage across swapchain teardown.
+
+If export is unavailable, the same submission copies into a mapped staging
+buffer. The drawable can sample a CPU-backed snapshot without a Java pixel
+array or Bitmap conversion. A software renderer or older runtime pack uses
+the existing RGBA surface callback. Output from HWUI to SDL is negotiated
+separately from the guest-to-HWUI transfer.
+
+---
+
 ## 5. Virtual Filesystem & Security Boundary
 
 Before loading application code, Linux and macOS install an identical per-process virtual mount table rooted at `--data-dir`. Every run should use a dedicated `--data-dir` (never point `--data-dir` at `$HOME` or a shared source checkout).

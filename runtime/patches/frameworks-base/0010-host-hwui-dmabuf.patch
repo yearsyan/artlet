@@ -1,0 +1,293 @@
+diff --git a/libs/hwui/Android.bp b/libs/hwui/Android.bp
+index ce6d934..d1687ec 100644
+--- a/libs/hwui/Android.bp
++++ b/libs/hwui/Android.bp
+@@ -796,6 +796,7 @@ cc_library_host_shared {
+     ],
+     srcs: [
+         "platform/artlet/HostEglManager.cpp",
++        "platform/artlet/DmaBufTarget.cpp",
+         "platform/artlet/HostGraphicsBridge.cpp",
+         "platform/artlet/HostSkiaOpenGLPipeline.cpp",
+         "platform/artlet/renderthread/RenderThread.cpp",
+diff --git a/libs/hwui/platform/artlet/DmaBufTarget.cpp b/libs/hwui/platform/artlet/DmaBufTarget.cpp
+new file mode 100644
+index 0000000..5082e89
+--- /dev/null
++++ b/libs/hwui/platform/artlet/DmaBufTarget.cpp
+@@ -0,0 +1,84 @@
++#include "DmaBufTarget.h"
++
++#include "HostEglManager.h"
++#include "HostRuntimeState.h"
++#include <include/gpu/ganesh/GrBackendSurface.h>
++#include <include/gpu/ganesh/SkSurfaceGanesh.h>
++#include <include/gpu/ganesh/gl/GrGLBackendSurface.h>
++
++namespace android::uirenderer::artlet {
++
++bool DmaBufTarget::capture(SkSurface* surface) {
++    auto* egl = getRenderThreadEglManager();
++    if (!egl || !egl->isCurrent() || !egl->info().accelerated ||
++        !egl->hasExtension("EGL_MESA_image_dma_buf_export") ||
++        !egl->hasExtension("EGL_EXT_image_dma_buf_import") ||
++        !egl->hasExtension("EGL_KHR_gl_texture_2D_image")) return false;
++
++#define RESOLVE(type, name) auto name = reinterpret_cast<type>(egl->resolve(#name))
++    RESOLVE(PFNEGLCREATEIMAGEKHRPROC, eglCreateImageKHR);
++    RESOLVE(PFNEGLDESTROYIMAGEKHRPROC, eglDestroyImageKHR);
++    RESOLVE(PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC, eglExportDMABUFImageQueryMESA);
++    RESOLVE(PFNEGLEXPORTDMABUFIMAGEMESAPROC, eglExportDMABUFImageMESA);
++    RESOLVE(PFNGLGETINTEGERVPROC, glGetIntegerv);
++    RESOLVE(PFNGLGENTEXTURESPROC, glGenTextures);
++    RESOLVE(PFNGLBINDTEXTUREPROC, glBindTexture);
++    RESOLVE(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer);
++    RESOLVE(PFNGLCOPYTEXIMAGE2DPROC, glCopyTexImage2D);
++    RESOLVE(PFNGLDELETETEXTURESPROC, glDeleteTextures);
++    RESOLVE(PFNGLFLUSHPROC, glFlush);
++    RESOLVE(PFNGLFINISHPROC, glFinish);
++    RESOLVE(PFNEGLCREATESYNCKHRPROC, eglCreateSyncKHR);
++    RESOLVE(PFNEGLDESTROYSYNCKHRPROC, eglDestroySyncKHR);
++    RESOLVE(PFNEGLDUPNATIVEFENCEFDANDROIDPROC, eglDupNativeFenceFDANDROID);
++#undef RESOLVE
++    if (!eglCreateImageKHR || !eglDestroyImageKHR || !eglExportDMABUFImageQueryMESA ||
++        !eglExportDMABUFImageMESA || !glGetIntegerv || !glGenTextures || !glBindTexture ||
++        !glBindFramebuffer || !glCopyTexImage2D || !glDeleteTextures || !glFlush ||
++        !glFinish) return false;
++    auto rt = SkSurfaces::GetBackendRenderTarget(surface, SkSurface::BackendHandleAccess::kFlushRead);
++    GrGLFramebufferInfo info;
++    if (!GrBackendRenderTargets::GetGLFramebufferInfo(rt, &info) || rt.sampleCnt() > 1) return false;
++
++    // The next HWUI draw may damage only part of this persistent Skia target.
++    // Export an independent, immutable copy so consumers can retain it across frames.
++    GLint prevRead = 0, prevTexture = 0;
++    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevRead);
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexture);
++    GLuint texture = 0;
++    glGenTextures(1, &texture);
++    if (!texture) return false;
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, info.fFBOID);
++    glBindTexture(GL_TEXTURE_2D, texture);
++    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 0, 0, surface->width(), surface->height(), 0);
++    glBindTexture(GL_TEXTURE_2D, prevTexture);
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, prevRead);
++    const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
++    auto display = egl->display();
++    auto image = eglCreateImageKHR(display, egl->context(), EGL_GL_TEXTURE_2D_KHR,
++                                   reinterpret_cast<EGLClientBuffer>(uintptr_t(texture)), attrs);
++    glDeleteTextures(1, &texture);
++    if (image == EGL_NO_IMAGE_KHR) return false;
++    int planes = 0, fd = -1;
++    EGLuint64KHR mod = 0;
++    const bool ok = eglExportDMABUFImageQueryMESA(display, image, &fourcc, &planes, &mod) &&
++            planes == 1 && eglExportDMABUFImageMESA(display, image, &fd, &stride, &offset);
++    eglDestroyImageKHR(display, image);
++    buffer.reset(fd);
++    modifier = mod;
++    if (!ok || fd < 0 || stride <= 0 || offset < 0) return false;
++
++    if (egl->hasExtension("EGL_ANDROID_native_fence_sync") && eglCreateSyncKHR &&
++        eglDestroySyncKHR && eglDupNativeFenceFDANDROID) {
++        auto fence = eglCreateSyncKHR(display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
++        if (fence != EGL_NO_SYNC_KHR) {
++            glFlush();
++            ready.reset(eglDupNativeFenceFDANDROID(display, fence));
++            eglDestroySyncKHR(display, fence);
++        }
++    }
++    if (ready.get() < 0) glFinish();
++    return true;
++}
++
++}  // namespace android::uirenderer::artlet
+diff --git a/libs/hwui/platform/artlet/DmaBufTarget.h b/libs/hwui/platform/artlet/DmaBufTarget.h
+new file mode 100644
+index 0000000..fc056b8
+--- /dev/null
++++ b/libs/hwui/platform/artlet/DmaBufTarget.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include <android-base/unique_fd.h>
++#include <cstdint>
++
++class SkSurface;
++struct ANativeWindow;
++
++namespace android::uirenderer::artlet {
++
++// File descriptors are borrowed for the duration of the callback. Return 0 for RGBA fallback.
++using DmaBufCallback = int32_t (*)(int, int, int32_t, int32_t, uint32_t, uint32_t,
++                                uint32_t, uint64_t, uint64_t, void*);
++struct DmaBufTarget {
++    android::base::unique_fd buffer;
++    android::base::unique_fd ready;
++    int fourcc = 0;
++    int stride = 0;
++    int offset = 0;
++    uint64_t modifier = 0;
++    bool capture(SkSurface*);
++};
++
++bool publishDmaBufFrame(ANativeWindow*, SkSurface*);
++
++}  // namespace android::uirenderer::artlet
+diff --git a/libs/hwui/platform/artlet/HostEglManager.h b/libs/hwui/platform/artlet/HostEglManager.h
+index a19314e..4aa8735 100644
+--- a/libs/hwui/platform/artlet/HostEglManager.h
++++ b/libs/hwui/platform/artlet/HostEglManager.h
+@@ -7,6 +7,7 @@
+ #include <include/gpu/ganesh/gl/GrGLInterface.h>
+ 
+ #include <cstdint>
++#include <cstring>
+ #include <string>
+ 
+ namespace android::uirenderer::artlet {
+@@ -43,6 +44,18 @@ public:
+ 
+     bool isInitialized() const { return mContext != EGL_NO_CONTEXT; }
+     bool isCurrent() const;
++    EGLDisplay display() const { return mDisplay; }
++    EGLContext context() const { return mContext; }
++    GrGLFuncPtr resolve(const char* name) { return resolveProc(this, name); }
++    bool hasExtension(const char* name) const {
++        const char* extensions = mEglQueryString(mDisplay, EGL_EXTENSIONS);
++        if (!extensions) return false;
++        const size_t length = std::strlen(name);
++        for (const char* p = extensions; (p = std::strstr(p, name)); p += length) {
++            if ((p == extensions || p[-1] == ' ') && (!p[length] || p[length] == ' ')) return true;
++        }
++        return false;
++    }
+     const HostGlInfo& info() const { return mInfo; }
+ 
+ private:
+diff --git a/libs/hwui/platform/artlet/HostGraphicsBridge.cpp b/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
+index 8ed714f..fa4eb0f 100644
+--- a/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
++++ b/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
+@@ -41,7 +41,9 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include "DmaBufTarget.h"
+ #include "HostEglManager.h"
++#include <SkSurface.h>
+ #include "HostRuntimeState.h"
+ #include "Properties.h"
+ #include "jni/Bitmap.h"
+@@ -183,6 +185,34 @@ public:
+         mCv.wait(lock, [this]() { return mCallbacksInFlight == 0; });
+     }
+ 
++    void setDmaBufCallback(DmaBufCallback callback) {
++        std::lock_guard<std::mutex> lock(mMu);
++        mDmaBufCallback = callback;
++    }
++
++    bool publishDmaBuf(SkSurface* surface) {
++        std::unique_lock<std::mutex> lock(mMu);
++        if (mAbandoned || !mDmaBufCallback) return false;
++        lock.unlock();
++        DmaBufTarget target;
++        if (!target.capture(surface)) return false;
++        lock.lock();
++        if (mAbandoned || !mDmaBufCallback ||
++            mWidth != surface->width() || mHeight != surface->height()) return false;
++        const auto callback = mDmaBufCallback;
++        auto* data = mUserdata;
++        const uint64_t frame = ++mFrameNumber;
++        ++mCallbacksInFlight;
++        mLastPublishedW = mLastPublishedH = 0;
++        lock.unlock();
++        const auto accepted = callback(target.buffer.get(), target.ready.get(), surface->width(),
++                                       surface->height(), target.fourcc, target.stride,
++                                       target.offset, target.modifier, frame, data);
++        lock.lock();
++        if (--mCallbacksInFlight == 0) mCv.notify_all();
++        return accepted != 0;
++    }
++
+     int32_t publishRgba(const uint8_t* rgbaPixels,
+                         int32_t width,
+                         int32_t height,
+@@ -585,6 +615,7 @@ private:
+     uint64_t mFrameNumber = 0;
+     bool mAbandoned = false;
+     int mCallbacksInFlight = 0;
++    DmaBufCallback mDmaBufCallback = nullptr;
+     ArtletFrameCallback mCallback = nullptr;
+     void* mUserdata = nullptr;
+ };
+@@ -816,6 +847,19 @@ void recordGlDestroyed() {
+     gStats.gl_initialized = 0;
+ }
+ 
++bool publishDmaBufFrame(ANativeWindow* window, SkSurface* surface) {
++    sp<ArtletHostSurface> host;
++    {
++        std::lock_guard<std::mutex> lock(gSurfaceMu);
++        auto it = gWindowToSurfaceId.find(window);
++        if (it == gWindowToSurfaceId.end()) return false;
++        auto entry = gSurfaces.find(it->second);
++        if (entry == gSurfaces.end()) return false;
++        host = entry->second;
++    }
++    return host->publishDmaBuf(surface);
++}
++
+ void recordFrameSubmitted() {
+     std::lock_guard<std::mutex> lock(gStatsMu);
+     gStats.submitted_frames++;
+@@ -824,6 +868,7 @@ void recordFrameSubmitted() {
+ void recordFrameCompleted(double readbackMs) {
+     std::lock_guard<std::mutex> lock(gStatsMu);
+     gStats.completed_frames++;
++    if (readbackMs < 0) return;  // No CPU readback for a shared frame.
+     gStats.readback_ms_last = readbackMs;
+     gReadbackSamples.push_back(readbackMs);
+     if (gReadbackSamples.size() > kMaxReadbackSamples) {
+@@ -1015,6 +1060,17 @@ int32_t artlet_hwui_create_host_surface(JNIEnv* env,
+     return 1;
+ }
+ 
++__attribute__((visibility("default")))
++int32_t artlet_hwui_set_dmabuf_frame_callback_v2(
++        uint64_t id, android::uirenderer::artlet::DmaBufCallback callback) {
++    using namespace android::uirenderer::artlet;
++    std::lock_guard<std::mutex> lock(gSurfaceMu);
++    auto it = gSurfaces.find(id);
++    if (it == gSurfaces.end()) return 0;
++    it->second->setDmaBufCallback(callback);
++    return 1;
++}
++
+ __attribute__((visibility("default")))
+ int32_t artlet_hwui_resize_host_surface(uint64_t surface_id, int32_t width, int32_t height) {
+     android::sp<android::uirenderer::artlet::ArtletHostSurface> surf;
+diff --git a/libs/hwui/platform/artlet/HostSkiaOpenGLPipeline.cpp b/libs/hwui/platform/artlet/HostSkiaOpenGLPipeline.cpp
+index 60204ba..6123c8d 100644
+--- a/libs/hwui/platform/artlet/HostSkiaOpenGLPipeline.cpp
++++ b/libs/hwui/platform/artlet/HostSkiaOpenGLPipeline.cpp
+@@ -15,6 +15,7 @@
+ #include <sstream>
+ 
+ #include "DamageAccumulator.h"
++#include "DmaBufTarget.h"
+ #include "DeviceInfo.h"
+ #include "HostRuntimeState.h"
+ #include "Layer.h"
+@@ -213,6 +214,12 @@ bool SkiaOpenGLPipeline::swapBuffers(const Frame& frame,
+         return false;
+     }
+ 
++    if (mTargetWidth == frame.width() && mTargetHeight == frame.height() &&
++        artlet::publishDmaBufFrame(mNativeWindow.get(), mRenderTarget.get())) {
++        artlet::recordFrameCompleted(-1);
++        return true;
++    }
++
+     ANativeWindowBuffer* buffer = nullptr;
+     int fenceFd = -1;
+     if (mNativeWindow->dequeueBuffer(mNativeWindow.get(), &buffer, &fenceFd) != OK || !buffer) {

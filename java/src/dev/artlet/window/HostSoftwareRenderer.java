@@ -110,13 +110,15 @@ public final class HostSoftwareRenderer implements HostRenderer {
     }
 
     /** Only used in a mixed stack. Preserve software Canvas semantics for opted-out windows. */
-    Bitmap drawForHardwareScene(View view) {
+    Bitmap drawForHardwareScene(View view, boolean reuse) {
         int width = Math.max(1, view.getWidth());
         int height = Math.max(1, view.getHeight());
         Bitmap bitmap = mMixedContent.get(view);
         if (bitmap == null || bitmap.getWidth() != width || bitmap.getHeight() != height) {
             bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
             mMixedContent.put(view, bitmap);
+        } else if (reuse && !view.isDirty() && !view.isLayoutRequested()) {
+            return bitmap;
         }
         bitmap.eraseColor(Color.TRANSPARENT);
         view.draw(new Canvas(bitmap));

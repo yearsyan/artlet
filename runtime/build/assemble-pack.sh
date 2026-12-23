@@ -328,13 +328,28 @@ proj_map = {
     "libcore": "libcore",
 }
 applied_patches = []
+verified_groups = set()
 if patches_dir.is_dir():
+    # Reverse-check one stream so later edits of newly added files are
+    # undone before checking the patches which created them.
+    for group, rel_proj in proj_map.items():
+        files = sorted((patches_dir / group).glob("*.patch"))
+        if len(files) < 2 or not (aosp_dir / rel_proj).is_dir():
+            continue
+        result = subprocess.run(
+            ["git", "-C", str(aosp_dir / rel_proj), "apply", "--reverse", "--check", "-"],
+            input=b"".join(p.read_bytes() for p in files),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode == 0:
+            verified_groups.add(group)
     for pf in sorted(patches_dir.glob("*/*.patch")):
         group = pf.parent.name
         patch_id = f"{group}/{pf.name}"
         status = "recorded"
         rel_proj = proj_map.get(group)
-        if rel_proj and (aosp_dir / rel_proj).is_dir():
+        if group in verified_groups:
+            status = "verified_applied"
+        elif rel_proj and (aosp_dir / rel_proj).is_dir():
             r = subprocess.run(
                 ["git", "-C", str(aosp_dir / rel_proj), "apply", "--reverse", "--check", str(pf)],
                 stdout=subprocess.DEVNULL,

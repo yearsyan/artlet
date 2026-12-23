@@ -54,6 +54,9 @@ public final class NativeBridge {
 
     public static native boolean nativeIsGpuRendererSelected();
     public static native void nativeSetRequiredGlEsVersion(int version);
+
+    /** Guest Vulkan API version and Android hardware level, or null without qualifying hardware. */
+    public static native int[] nativeVulkanFeatures();
     public static native void nativeSetApplicationTargetSdk(int version);
 
     public static native void nativeSetActiveWindowRenderer(String renderer,

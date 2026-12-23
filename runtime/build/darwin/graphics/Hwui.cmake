@@ -75,6 +75,7 @@ hwui_sources(${G}
   pipeline/skia/SkiaCpuPipeline.cpp pipeline/skia/SkiaDisplayList.cpp pipeline/skia/SkiaPipeline.cpp
   pipeline/skia/SkiaRecordingCanvas.cpp pipeline/skia/StretchMask.cpp pipeline/skia/TransformCanvas.cpp
   platform/artlet/HostEglManager.cpp platform/artlet/HostGraphicsBridge.cpp
+  platform/artlet/HardwareBufferDrawable.cpp
   platform/artlet/HostSkiaOpenGLPipeline.cpp platform/artlet/renderthread/RenderThread.cpp
   platform/host/ProfileDataContainer.cpp platform/host/Readback.cpp
   platform/host/WebViewFunctorManager.cpp platform/host/renderthread/CacheManager.cpp

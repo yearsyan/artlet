@@ -15,6 +15,7 @@
 #include "graphics/host_egl.hpp"
 #include "graphics/host_surface_registry.hpp"
 #include "graphics/host_vsync.hpp"
+#include "graphics/vulkan_capabilities.hpp"
 #include "runtime/opengl_jni.hpp"
 #include "runtime/surface_control_jni.hpp"
 #include "shell/shell_host.hpp"
@@ -788,6 +789,7 @@ void on_native_child_scene_invalidated(uint64_t root_sc_id, uint64_t surface_id,
         return;
     }
     if (env) {
+        if (surface_id) gfx::HostVsyncEngine::instance().note_child_update();
         env->CallStaticVoidMethod(cls, mid, static_cast<jlong>(root_sc_id),
                                   static_cast<jlong>(surface_id));
         if (env->ExceptionCheck()) env->ExceptionClear();
@@ -838,7 +840,8 @@ jobjectArray native_bridge_snapshot_composited_layers(JNIEnv* env, jclass, jlong
             l.has_bg_color ? JNI_TRUE : JNI_FALSE,
             static_cast<jint>(l.bg_color_argb),
             fw,
-            fh);
+            fh,
+            l.frame && l.frame->hardware_buffer ? JNI_TRUE : JNI_FALSE);
         if (obj) {
             env->SetObjectArrayElement(arr, static_cast<jsize>(i), obj);
             env->DeleteLocalRef(obj);
@@ -856,7 +859,7 @@ jintArray native_bridge_read_child_surface_argb(JNIEnv* env,
     if (surface_id <= 0) return nullptr;
     auto snap =
         artlet::gfx::HostSurfaceRegistry::instance().latest_frame(static_cast<uint64_t>(surface_id));
-    if (!snap || snap->rgba.empty() || snap->width <= 0 || snap->height <= 0) {
+    if (!snap || snap->width <= 0 || snap->height <= 0) {
         return nullptr;
     }
     if (known_frame_num > 0 && static_cast<uint64_t>(known_frame_num) == snap->frame_number) {
@@ -865,13 +868,15 @@ jintArray native_bridge_read_child_surface_argb(JNIEnv* env,
     const size_t px_count =
         static_cast<size_t>(snap->width) * static_cast<size_t>(snap->height);
     if (px_count > static_cast<size_t>(std::numeric_limits<jsize>::max()) ||
-        snap->rgba.size() < px_count * 4u) return nullptr;
+        (!snap->hardware_buffer && snap->rgba.size() < px_count * 4u)) return nullptr;
+    const uint8_t* src = snap->hardware_buffer
+        ? gfx::HostSurfaceRegistry::instance().read_buffer_pixels(snap->hardware_buffer.get()) : snap->rgba.data();
+    if (!src) return nullptr;
 
     // A producer may have resized since Java took its layer snapshot.
     const auto count = static_cast<jsize>(px_count);
     jintArray arr = reuse && env->GetArrayLength(reuse) == count ? reuse : env->NewIntArray(count);
     if (!arr) return nullptr;
-    const uint8_t* src = snap->rgba.data();
     // Only the color conversion runs inside this critical section.
     auto* argb = static_cast<jint*>(env->GetPrimitiveArrayCritical(arr, nullptr));
     if (!argb) return nullptr;
@@ -879,7 +884,7 @@ jintArray native_bridge_read_child_surface_argb(JNIEnv* env,
         uint32_t r = src[i * 4 + 0];
         uint32_t g = src[i * 4 + 1];
         uint32_t b = src[i * 4 + 2];
-        const uint32_t a = src[i * 4 + 3];
+        const uint32_t a = snap->opaque ? 255 : src[i * 4 + 3];
         // Android surfaces carry premultiplied RGBA. Bitmap.setPixels expects straight
         // ARGB and would otherwise multiply translucent pixels by alpha a second time.
         if (a != 255 && a != 0) {
@@ -943,18 +948,39 @@ void on_metal_frame(void* texture, void* ready, uint64_t number, void* userdata)
     cap->frame_number = number;
 }
 #elif defined(__linux__)
-void on_dmabuf_frame(int dmabuf_fd,
-                     int sync_fd,
-                     int32_t width,
-                     int32_t height,
-                     uint32_t drm_fourcc,
-                     uint32_t stride,
-                     uint32_t offset,
-                     uint64_t drm_modifier,
-                     uint64_t number,
-                     void* userdata) {
+int32_t on_egl_frame(void* display, void* image, void* sync, int32_t width, int32_t height,
+                     uint64_t number, void* userdata) {
     auto* cap = static_cast<GpuSurfaceFrameCapture*>(userdata);
-    if (!cap || dmabuf_fd < 0 || width <= 0 || height <= 0 || stride == 0) return;
+    if (!cap || !image || display != gfx::WindowImage::sdl_display.load() ||
+        width <= 0 || height <= 0) return 0;
+    auto snapshot = std::make_shared<gfx::WindowImage>();
+    snapshot->display = display;
+    snapshot->width = width;
+    snapshot->height = height;
+    snapshot->buffer = gfx::HostEglLayer::instance().adopt_window_image(
+            display, image, sync, snapshot->width, snapshot->height);
+    if (!snapshot->buffer) return -1;
+    std::lock_guard lock(cap->mu);
+    cap->width = width;
+    cap->height = height;
+    cap->frame = {};
+    cap->frame.window_image = std::move(snapshot);
+    cap->frame_number = number;
+    return 1;
+}
+
+int32_t on_dmabuf_frame(int dmabuf_fd,
+                        int sync_fd,
+                        int32_t width,
+                        int32_t height,
+                        uint32_t drm_fourcc,
+                        uint32_t stride,
+                        uint32_t offset,
+                        uint64_t drm_modifier,
+                        uint64_t number,
+                        void* userdata) {
+    auto* cap = static_cast<GpuSurfaceFrameCapture*>(userdata);
+    if (!cap || dmabuf_fd < 0 || width <= 0 || height <= 0 || stride == 0) return 0;
     gfx::DmaBufDescriptor desc{};
     desc.dmabuf_fd = dmabuf_fd;
     desc.sync_fd = sync_fd;
@@ -965,13 +991,14 @@ void on_dmabuf_frame(int dmabuf_fd,
     desc.offset = offset;
     desc.drm_modifier = drm_modifier;
     auto image = std::make_shared<gfx::DmaBufFrame>(desc);
-    if (!image->valid()) return;
+    if (!image->valid()) return 0;
     std::lock_guard<std::mutex> lock(cap->mu);
     cap->width = width;
     cap->height = height;
     cap->frame = {};
     cap->frame.dmabuf = std::move(image);
     cap->frame_number = number;
+    return 1;
 }
 #endif
 
@@ -997,9 +1024,12 @@ jobject native_bridge_create_gpu_surface(JNIEnv* env, jclass, jint width, jint h
         b->hwui_bridge().set_metal_callback(surf_id, on_metal_frame);
     }
 #elif defined(__linux__)
-    const char* disabled = std::getenv("ARTLET_DISABLE_DMABUF");
-    if (!disabled || std::strcmp(disabled, "1") != 0) {
-        b->hwui_bridge().set_dmabuf_callback(surf_id, on_dmabuf_frame);
+    if (gfx::WindowImage::sdl_display.load()) {
+        b->hwui_bridge().set_egl_callback(surf_id, on_egl_frame);
+    } else if (gfx::GraphicsPolicy::instance().dmabuf && gfx::DmaBufFrame::window_compatible() &&
+               gfx::DmaBufFrame::supported()) {
+        b->hwui_bridge().set_dmabuf_callback(surf_id, on_dmabuf_frame,
+            [](auto... args) { on_dmabuf_frame(args...); });
     }
 #endif
     {
@@ -1043,6 +1073,15 @@ void native_bridge_destroy_gpu_surface(JNIEnv*, jclass, jlong surface_id) {
     if (auto* b = g_active_backend.load(std::memory_order_acquire)) {
         b->hwui_bridge().destroy_host_surface(static_cast<uint64_t>(surface_id));
     }
+}
+
+jintArray vulkan_features(JNIEnv* env, jclass) {
+    const auto& caps = gfx::vulkan_capabilities();
+    if (caps.hardware_level < 0) return nullptr;
+    const jint features[] = {static_cast<jint>(caps.api_version), caps.hardware_level};
+    auto result = env->NewIntArray(2);
+    if (result) env->SetIntArrayRegion(result, 0, 2, features);
+    return result;
 }
 
 void set_required_gles(JNIEnv*, jclass, jint version) {
@@ -2331,6 +2370,7 @@ bool register_native_bridge(JNIEnv* env, ArtRuntimeBackend* backend, std::string
                         reinterpret_cast<void*>(&native_bridge_close_fd)),
         make_jni_method("nativeSetRequiredGlEsVersion", "(I)V",
                         reinterpret_cast<void*>(&set_required_gles)),
+        make_jni_method("nativeVulkanFeatures", "()[I", reinterpret_cast<void*>(&vulkan_features)),
         make_jni_method("nativeSetApplicationTargetSdk", "(I)V",
                         reinterpret_cast<void*>(&set_application_target_sdk)),
         make_jni_method("nativeIsGpuRendererSelected", "()Z",
@@ -2467,7 +2507,7 @@ bool register_native_bridge(JNIEnv* env, ArtRuntimeBackend* backend, std::string
         if (cl_local) {
             g_child_scene.child_layer_cls = static_cast<jclass>(env->NewGlobalRef(cl_local));
             g_child_scene.child_layer_ctor =
-                env->GetMethodID(cl_local, "<init>", "(JJFFFFZIIIIFFIZZIII)V");
+                env->GetMethodID(cl_local, "<init>", "(JJFFFFZIIIIFFIZZIIIZ)V");
             env->DeleteLocalRef(cl_local);
         }
         if (env->ExceptionCheck()) env->ExceptionClear();

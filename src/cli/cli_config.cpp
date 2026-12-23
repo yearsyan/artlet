@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "artlet/runtime_api.h"
+#include "graphics/vulkan_capabilities.hpp"
 #include "platform/pal.hpp"
 
 namespace artlet::cli {
@@ -959,6 +960,20 @@ int run_doctor(int argc, char** argv, const BuildInfo& info) {
         }
     }
 
+    const auto& vk = gfx::vulkan_capabilities();
+    std::cout << "Guest Vulkan:       ";
+    if (vk.api_version) {
+        std::cout << (vk.api_version >> 22) << "." << ((vk.api_version >> 12) & 1023)
+                  << " (" << vk.device << ", " << vk.type << ")\n"
+                  << "  Android hardware: ";
+        if (vk.hardware_level >= 0)
+            std::cout << "level " << vk.hardware_level << "\n";
+        else
+            std::cout << "unadvertised (" << vk.reason << ")\n";
+    } else {
+        std::cout << "unavailable (" << vk.reason << ")\n";
+    }
+
     auto wv = resolve_webview_plugins(cli_plugins, exe_dir);
     if (!wv.ok) {
         std::cout << "WebView plugins:    INVALID (" << wv.error << ")\n";
@@ -991,6 +1006,8 @@ int run_doctor(int argc, char** argv, const BuildInfo& info) {
         "ARTLET_HW_VIDEO",         "ARTLET_HEADLESS",         "ARTLET_VSYNC_DIAG",
         "ARTLET_STATE_HOME",       "ARTLET_VIRTUAL_STATUS_BAR","ARTLET_VIRTUAL_NAV_BAR",
         "ARTLET_STATUS_BAR_DP",    "ARTLET_NAV_BAR_DP",       "ARTLET_ANGLE_BACKEND",
+        "ARTLET_GLES_SHARING",     "ARTLET_VULKAN_SHARING",   "ARTLET_D3D12_SHADOW_FILTER",
+        "ARTLET_EGL_PRESENT",      "ARTLET_DISABLE_DMABUF",
         "ARTLET_RESIZE_BLUR",      "ARTLET_FRAMEWORK_JAR",    "ARTLET_FRAMEWORK_DEX",
         "ARTLET_MAX_MEMORY",       "ARTLET_DEBUG_INFO",       "ARTLET_COMPAT_4K_PAGES",
     };

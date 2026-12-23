@@ -18,10 +18,14 @@ Both tools run Android 17 Host ART with in-process system services in a single h
 | --- | --- | --- |
 | **License** | Open source (MIT + AOSP patch recipes) | Closed-source binary (experimental in Android CLI) |
 | **Native Libraries (`.so`)** | Linux `x86_64` + Dynarmic `arm64-v8a` translation; macOS `arm64-v8a` binary rewriter | Host-ABI ELF loading (`x86_64` on Linux, `arm64-v8a` on macOS) |
-| **Graphics & Media** | Skia CPU, host GPU (EGL/GLES, ANGLE Metal), optional hardware AVC/HEVC | Desktop window + ANGLE GPU rendering |
+| **Graphics & Media** | Skia CPU, host GPU (EGL/GLES, ANGLE Metal), guest Vulkan 1.0 with FIFO presentation, optional hardware AVC/HEVC | Desktop window + ANGLE GPU rendering |
 | **WebView** | No-op stub by default; optional host CEF subprocess (software offscreen IPC over `socketpair`) | Bundles Android `webview.apk` and loads `libwebviewchromium.so` over ANGLE |
 | **Control & Testing** | Local JSON-RPC + shared-memory UI tree/frame snapshots, basic ADB / `scrcpy` (no `am instrument`) | Built-in `adbd` supporting `adb install` and `am instrument` |
-| **App Compatibility** | Evolving; trimmed services, no multi-process/Vulkan/DRM, packed commercial APKs often fail | Higher; official Google AOSP fakes & real WebView, though Linux requires `x86_64` `.so` |
+| **App Compatibility** | Partial system services, no multi-process or DRM support, packed commercial APKs often fail | Higher; official Google AOSP fakes & real WebView, though Linux requires `x86_64` `.so` |
+
+APKs using Vulkan need a Vulkan loader and driver on Linux, or MoltenVK on Apple Silicon (`brew install molten-vk`). Artlet loads these libraries on demand. On supported drivers and runtime packs, HWUI samples [GLES](docs/COMPATIBILITY.md#guest-gles) and Vulkan SurfaceView frames through shared GPU images. On Linux, SDL can present through [DMA-BUF or a display-local EGLImage](docs/COMPATIBILITY.md#shared-graphics-buffers). Other configurations can use pixel readback. See [Vulkan support and limits](docs/COMPATIBILITY.md#guest-vulkan).
+
+Run `artlet doctor` to check the guest Vulkan version, device type and Android hardware level. Artlet uses the installed Vulkan driver and ships no software Vulkan implementation. During an APK run, `artlet ctl status` reports the guest rendering and window presentation paths separately.
 
 ## Quick Start
 

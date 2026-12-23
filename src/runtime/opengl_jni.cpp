@@ -554,8 +554,19 @@ jboolean eglext_presentation_time(JNIEnv* env, jclass, jobject dpy_obj, jobject 
                : JNI_FALSE;
 }
 
-jlong eglext_get_native_client_buffer(JNIEnv*, jclass, jobject) { return 0; }
-jint eglext_dup_native_fence_fd(JNIEnv*, jclass, jobject, jobject) { return -1; }
+jlong eglext_get_native_client_buffer(JNIEnv* env, jclass, jobject buffer) {
+    if (!buffer) return 0;
+    auto cls = env->GetObjectClass(buffer);
+    auto field = env->GetFieldID(cls, "mNativeObject", "J");
+    env->DeleteLocalRef(cls);
+    if (!field) return 0;
+    auto* native = reinterpret_cast<void*>(env->GetLongField(buffer, field));
+    return reinterpret_cast<jlong>(artlet_eglGetNativeClientBufferANDROID(native));
+}
+
+jint eglext_dup_native_fence_fd(JNIEnv* env, jclass, jobject dpy, jobject sync) {
+    return artlet_eglDupNativeFenceFDANDROID(get_egl14_handle(env, dpy), get_egl14_handle(env, sync));
+}
 
 // ---- com.google.android.gles_jni.EGLImpl (EGL10 / GLSurfaceView) ----
 

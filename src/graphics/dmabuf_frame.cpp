@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <mutex>
@@ -18,15 +19,12 @@
 namespace artlet::gfx {
 namespace {
 
-constexpr uint32_t kDrmFourccArgb8888 = 0x34325241u;  // 'AR24'
-constexpr uint32_t kDrmFourccXrgb8888 = 0x34325258u;  // 'XR24'
 constexpr uint64_t kDrmModInvalid = 0x00ffffffffffffffULL;
+std::atomic<bool> window_supports_dmabuf{true};  // No SDL window in headless mode.
 
 int dup_cloexec(int fd) {
     if (fd < 0) return -1;
-    int duped = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    if (duped < 0) duped = ::dup(fd);
-    return duped;
+    return ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
 }
 
 struct LazyReadbackContext {
@@ -62,6 +60,40 @@ struct LazyReadbackContext {
     PFNGLCHECKFRAMEBUFFERSTATUSPROC check_fbo = nullptr;
     PFNGLREADPIXELSPROC read_pixels = nullptr;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC img_tex2d = nullptr;
+
+    // Some Mesa backends advertise the entry points but cannot export an
+    // RGBA texture as a single DRM plane. Check once before choosing SDL's
+    // EGL driver, rather than paying for an unsuccessful GPU copy every frame.
+    bool can_share_rgba() {
+        auto query = reinterpret_cast<PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC>(
+            get_proc("eglExportDMABUFImageQueryMESA"));
+        auto export_fd = reinterpret_cast<PFNEGLEXPORTDMABUFIMAGEMESAPROC>(
+            get_proc("eglExportDMABUFImageMESA"));
+        auto allocate = reinterpret_cast<PFNGLTEXIMAGE2DPROC>(get_proc("glTexImage2D"));
+        if (!query || !export_fd || !allocate) return false;
+        auto old_ctx = cur_ctx();
+        auto old_dpy = cur_dpy();
+        auto draw = cur_surf(EGL_DRAW), read = cur_surf(EGL_READ);
+        if (!make_current(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) return false;
+        GLuint tex = 0;
+        gen_tex(1, &tex);
+        bind_tex(GL_TEXTURE_2D, tex);
+        allocate(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+        auto image = create_img(dpy, ctx, EGL_GL_TEXTURE_2D_KHR,
+                                reinterpret_cast<EGLClientBuffer>(uintptr_t(tex)), attrs);
+        del_tex(1, &tex);
+        bool ok = false;
+        if (image) {
+            int fourcc = 0, planes = 0, fd = -1, stride = 0, offset = 0;
+            EGLuint64KHR modifier = 0;
+            ok = query(dpy, image, &fourcc, &planes, &modifier) && planes == 1 &&
+                 export_fd(dpy, image, &fd, &stride, &offset) && fd >= 0 && stride > 0;
+            if (fd >= 0) ::close(fd);
+            destroy_img(dpy, image);
+        }
+        return make_current(old_ctx ? old_dpy : dpy, draw, read, old_ctx) && ok;
+    }
 
     bool ensure_ready_locked() {
         if (attempted) return ready;
@@ -117,6 +149,10 @@ struct LazyReadbackContext {
         if (dpy == EGL_NO_DISPLAY) return false;
         EGLint maj = 0, min = 0;
         if (!init(dpy, &maj, &min)) return false;
+        auto query = reinterpret_cast<PFNEGLQUERYSTRINGPROC>(::dlsym(egl_lib, "eglQueryString"));
+        const auto* exts = query ? query(dpy, EGL_EXTENSIONS) : nullptr;
+        if (!exts || !std::strstr(exts, "EGL_EXT_image_dma_buf_import") ||
+            !std::strstr(exts, "EGL_MESA_image_dma_buf_export")) return false;
         bind_api(EGL_OPENGL_ES_API);
         const EGLint cfg_attrs[] = {
             EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
@@ -129,7 +165,7 @@ struct LazyReadbackContext {
         if (!choose_cfg(dpy, cfg_attrs, &cfg, 1, &count) || count < 1) return false;
         const EGLint ctx_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
         ctx = create_ctx(dpy, cfg, EGL_NO_CONTEXT, ctx_attrs);
-        ready = (ctx != EGL_NO_CONTEXT);
+        ready = ctx != EGL_NO_CONTEXT && can_share_rgba();
         return ready;
     }
 };
@@ -141,6 +177,15 @@ LazyReadbackContext& readback_ctx() {
 
 }  // namespace
 
+bool DmaBufFrame::supported() {
+    auto& r = readback_ctx();
+    std::lock_guard lock(r.mu);
+    return r.ensure_ready_locked();
+}
+
+void DmaBufFrame::set_window_compatible(bool compatible) { window_supports_dmabuf = compatible; }
+bool DmaBufFrame::window_compatible() { return window_supports_dmabuf.load(); }
+
 DmaBufFrame::DmaBufFrame(const DmaBufDescriptor& desc)
     : dmabuf_fd_(dup_cloexec(desc.dmabuf_fd)),
       sync_fd_(dup_cloexec(desc.sync_fd)),
@@ -149,7 +194,12 @@ DmaBufFrame::DmaBufFrame(const DmaBufDescriptor& desc)
       drm_fourcc_(desc.drm_fourcc),
       stride_(desc.stride),
       offset_(desc.offset),
-      drm_modifier_(desc.drm_modifier) {}
+      drm_modifier_(desc.drm_modifier) {
+    if (desc.sync_fd >= 0 && sync_fd_ < 0 && dmabuf_fd_ >= 0) {
+        ::close(dmabuf_fd_);
+        dmabuf_fd_ = -1;
+    }
+}
 
 DmaBufFrame::~DmaBufFrame() {
     if (sync_fd_ >= 0) ::close(sync_fd_);
@@ -165,13 +215,13 @@ bool DmaBufFrame::wait_until_ready(int timeout_ms) const {
     do {
         rc = ::poll(&pfd, 1, timeout_ms);
     } while (rc < 0 && errno == EINTR);
-    return rc > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP)) != 0;
+    return rc > 0 && (pfd.revents & POLLIN) && !(pfd.revents & (POLLERR | POLLNVAL));
 }
 
 const uint8_t* DmaBufFrame::pixels() const {
     std::call_once(read_once_, [this]() {
         if (!valid()) return;
-        (void)wait_until_ready(1000);
+        if (!wait_until_ready(1000)) return;
         auto& r = readback_ctx();
         std::lock_guard<std::mutex> lock(r.mu);
         if (!r.ensure_ready_locked()) return;
@@ -221,11 +271,7 @@ const uint8_t* DmaBufFrame::pixels() const {
                 std::vector<uint8_t> out(static_cast<size_t>(width_) * height_ * 4u);
                 r.read_pixels(0, 0, static_cast<GLsizei>(width_), static_cast<GLsizei>(height_),
                               GL_RGBA, GL_UNSIGNED_BYTE, out.data());
-                const bool bgra =
-                    (drm_fourcc_ == kDrmFourccArgb8888 || drm_fourcc_ == kDrmFourccXrgb8888);
-                if (bgra) {
-                    normalize_opaque_pixels(out.data(), static_cast<size_t>(width_) * height_, true);
-                }
+                // glReadPixels already converts the imported layout to RGBA.
                 snapshot_ = std::move(out);
             }
             r.bind_fbo(GL_FRAMEBUFFER, 0);

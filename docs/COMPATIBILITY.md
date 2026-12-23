@@ -6,9 +6,9 @@ This document summarizes Artlet's current compatibility across **native librarie
 
 ## 1. Native Libraries (`.so` / NDK ABI)
 
-Coverage is audited by `scripts/audit_ndk_abi.py` across all **26** public `.so` libraries in the Android NDK r28 (API 35) ARM64 sysroot. Both **Linux ARM64 (Dynarmic)** and **macOS ARM64 (Rewriter)** statically register **2,747** symbols with **zero cross-backend drift**, while `libGLESv2.so` and `libGLESv3.so` dispatch dynamically through `HostGlesDispatch`. Linux x86_64 (`GuestLoader`) shares the same Bionic and NDK adaptation layer.
+The matrix covers **26** public `.so` libraries in the Android NDK r28 (API 35) ARM64 sysroot. The static audit (`scripts/audit_ndk_abi.py`) finds the same **2,897** registered symbols on **Linux ARM64 (Dynarmic)** and **macOS ARM64 (Rewriter)**. The GLES libraries dispatch dynamically through `HostGlesDispatch`. Linux x86_64 (`GuestLoader`) shares the same Bionic and NDK adaptation layer.
 
-Of the 26 public NDK libraries, **11 are complete or symbol-complete**, **5 are functional**, **2 are partial**, **1 is app-bundled**, **2 are unimplemented**, and **5 are out of scope / deprecated**.
+Of the 26 public NDK libraries, **11 are complete or symbol-complete**, **5 are functional**, **3 are partial**, **1 is app-bundled**, **1 is unimplemented**, and **5 are out of scope / deprecated**.
 
 | Library | ARM64 Symbol Coverage | Status | Notes |
 | --- | ---: | --- | --- |
@@ -31,13 +31,140 @@ Of the 26 public NDK libraries, **11 are complete or symbol-complete**, **5 are 
 | `libmediandk.so` | 71 / 304 (23.4%) | Partial | `AMediaFormat` typed accessors and synchronous `AMediaCodec` AVC/HEVC encode/decode + `Surface` output; `AMediaDrm` reports no DRM schemes; omits `AMediaExtractor`/`AMediaMuxer` and async codec callbacks |
 | `libjnigraphics.so` | 6 / 39 (15.4%) | Partial | Full `AndroidBitmap_*` family (6/6, including `getHardwareBuffer` and PNG `compress`); omits `AImageDecoder_*` (33) |
 | `libc++.so` | App-bundled | App-bundled | Linker script (`INPUT(-lc++_shared)`) in the NDK; apps ship `libc++_shared.so` or link statically over Artlet's Bionic/locale/`dl_iterate_phdr` base |
-| `libvulkan.so` | 0 / 233 (0.0%) | Unimplemented | Vulkan API (3D engines such as Flutter, Unity, and Unreal fall back to OpenGL ES / ANGLE) |
+| `libvulkan.so` | 149 / 233 (63.9%) | Partial | Vulkan 1.0 entry points, instance version query, Android surfaces and FIFO swapchains. See [Guest Vulkan](#guest-vulkan). |
 | `libcamera2ndk.so` | 0 / 72 (0.0%) | Unimplemented | NDK Camera2 API |
 | `libGLESv1_CM.so` | 0 / 278 (0.0%) | Out of scope | Legacy fixed-function OpenGL ES 1.x |
 | `libOpenMAXAL.so` | 0 / 44 (0.0%) | Out of scope | Superseded by `libmediandk.so` |
 | `libbinder_ndk.so` | 0 / 148 (0.0%) | Out of scope | Multi-process NDK Binder IPC (Artlet is a single-process container) |
 | `libneuralnetworks.so` | 0 / 69 (0.0%) | Out of scope | NNAPI hardware delegation (deprecated in Android 15; ML frameworks fall back to CPU) |
 | `libamidi.so` | 0 / 14 (0.0%) | Out of scope | Hardware MIDI device API |
+
+### Shared graphics buffers
+
+Linux HWUI can export a single-plane DMA-BUF to the SDL GLES renderer. An
+independent GPU copy preserves the Skia surface for partial redraws. Native
+fences order the copy before sampling when available. Otherwise the producer
+finishes the copy before publishing it. Check `sharedDmaBufFrames` and
+`dmabufPresents` in `ctl status` to confirm this path.
+
+When DMA-BUF export is unavailable, including on WSLg with Mesa D3D12, a
+compatible pack and the SDL GLES renderer can share EGLImages on the same
+EGL display. Check `eglPlatform` for `window_egl`, and compare increases in
+`sharedEglImageFrames` and `eglImagePresents`. Normal presentation does not
+download the image. Snapshots, pixel fingerprints for VSync diagnostics and
+a software presentation fallback can increase `eglImageReadbacks`. Older packs
+and incompatible displays can still present through the RGBA callback.
+
+Single-layer RGBA8 `AHardwareBuffer` allocations support GPU sampling and
+framebuffer usage. GLES textures and renderbuffers created from the same
+allocation share an EGLImage within the process, including across independent
+contexts. Use an EGL fence between GPU producers and consumers. Hosts with
+`EGL_ANDROID_native_fence_sync` can also pass an exported acquire fence to
+`AHardwareBuffer_lock`. CPU writes complete synchronously at unlock.
+Cross-process handles transfer CPU mappings only. Explicit
+`SurfaceControl.Transaction.setBuffer` submissions still take a CPU snapshot.
+
+### Graphics diagnostics
+
+`artlet doctor` checks the host Vulkan driver. In a running process,
+`artlet ctl status` reports separate stages under `graphics`.
+
+| Field | Meaning |
+| --- | --- |
+| `guestVulkan.probed` | A feature query or Vulkan operation has initialized the probe. Reading status alone leaves this false. |
+| `guestVulkan.probeDevice`, `probeType`, `probeReason` | Device used for capability reporting and the reason for any missing hardware declaration. |
+| `guestVulkan.device`, `type` | Device used for the most recent successful swapchain creation. An empty name means the APK has yet to create a swapchain. |
+| `guestGles.renderer`, `version` | GL strings from a guest EGL context. The workaround flags describe the driver policy for that context. |
+| `guestGles.transfer`, `guestVulkan.transfer` | Most recent publication for each API. Values are `gpu_shared`, `staging_ahb` (CPU-backed buffer), `readback_rgba` or `inactive`. |
+| `guestGles.fallbackReason`, `guestVulkan.fallbackReason` | Reason for staging or readback, such as `sharing_disabled`, `pack_missing_buffer_draw`, `surface_not_eligible` or `mesa_d3d12_shadow`. |
+| `presentPath`, `presentFallbackReason` | Last successful window delivery through `metal`, `dma_buf`, `egl_image`, `sdl_upload` or `sdl_resize`. An SDL upload distinguishes an incoming RGBA frame from a failed direct presentation. |
+
+These fields summarize the process. Counters include all surfaces, including
+earlier transfers that used a different path. For example, software Vulkan can
+publish a CPU-backed buffer while the final window uses an EGLImage.
+
+### Guest GLES
+
+On the GPU renderer, eligible EGL window surfaces publish a GPU copy to HWUI
+through a shared buffer. This requires a runtime pack with the buffer drawable,
+a compatible GLES 3 copy context and EGLImage support. A software Canvas in the
+parent window can still use GPU layer composition. A CPU renderer, an older pack,
+a SurfaceTexture consumer or a failed image copy uses the pixel path. Set
+`ARTLET_GLES_SHARING=0` to force that path independently of Vulkan.
+
+On Mesa D3D12, explicit LOD shadow comparisons can lose linear filtering.
+Artlet uses implicit sampling for literal level-zero `textureLod` calls on
+directly declared `sampler2DShadow` uniforms. This preserves filtering for
+single-level shadow maps. Implicit sampling can select a different mip
+level on multi-level maps. Set `ARTLET_D3D12_SHADOW_FILTER=0` to retain
+the original lookups.
+
+On Mesa D3D12 23.2.x, the same shader pattern also selects pixel readback
+for window swaps in that EGL context. This is a compatibility heuristic.
+During testing on 23.2.1, parts of multi-pass 3D scenes disappeared
+intermittently with shared presentation, even with the filter change
+disabled. The failure was visible in the guest framebuffer before
+composition. Pixel swaps avoided the failure in the tested scenes at
+the cost of a full frame readback. Set `ARTLET_GLES_SHARING=1` to try
+shared presentation explicitly. Other contexts can still share images.
+
+On macOS the ANGLE Vulkan backend also needs image export and a direct MoltenVK
+driver exposing the legacy `vkGetMTLTextureMVK` entry point for cross-display
+sharing. A compatible driver queue and ANGLE Metal shared event support allow
+GPU waits across displays. The ANGLE Metal backend can use EGL fences directly.
+
+In `artlet ctl status`, compare changes in `graphics.eglSwaps`, `glesSharedFrames`
+and `glesReadbacks` on the producer side. On the compositor side, check
+`gpuBufferDraws`, `bufferDrawFailures` and `bufferReadbacks`. A window can redraw
+the same buffer or skip intermediate submissions. Final display delivery is
+independent. The counter `rgbaGpuFrames` counts full-window RGBA publications.
+
+`glesAsyncFrames` counts copies published with an acquire fence. The optional
+RenderThread callback queues a GPU wait (`gpuAcquireWaits`) or waits for a
+producer fence on the host (`bufferClientWaits`). An older drawable can use
+the client wait before recording. A driver without fencing can complete the
+copy synchronously on the producer.
+
+### Guest Vulkan
+
+Artlet provides a virtual `libvulkan.so` for APKs. With a working host graphics
+queue it reports Vulkan 1.0 and exposes
+`VK_KHR_surface`, `VK_KHR_android_surface` and `VK_KHR_swapchain`. The NDK count
+measures registered entry points. It does not measure Vulkan conformance.
+
+The first Vulkan query checks the host driver. If the loader, instance or
+graphics queue is unavailable, guest instance creation returns
+`VK_ERROR_INCOMPATIBLE_DRIVER`. Artlet ships no software Vulkan driver.
+An installed CPU driver can run guest Vulkan without advertising hardware
+acceleration. Android `PackageManager` exposes `android.hardware.vulkan.level`
+and `android.hardware.vulkan.version` only when one GPU satisfies the
+[Android hardware level requirements](https://developer.android.com/reference/android/content/pm/PackageManager#FEATURE_VULKAN_HARDWARE_LEVEL).
+Level 0 requires ETC2. Level 1 requires the additional feature set on that same
+device. The advertised version is capped at 1.0. Compute and dEQP levels are
+unadvertised.
+
+- Linux loads `libvulkan.so.1`. The selected ICD can be a GPU driver or a software
+  implementation such as Mesa lavapipe. Check the device name in the
+  `[Artlet][Vulkan]` swapchain log.
+- Apple Silicon loads `libMoltenVK.dylib` directly. The Homebrew installation
+  (`brew install molten-vk`) is supported. The loader and driver are optional for GLES apps.
+- `--renderer` selects the Android UI renderer. `ARTLET_ANGLE_BACKEND` selects the
+  macOS guest GLES backend. Neither setting forces an APK to use Vulkan.
+- FIFO swapchains support 2–4 single-layer RGBA8 or BGRA8 images. The GPU
+  renderer can composite SurfaceView layers through an internal `AHardwareBuffer`
+  on Linux with linear DMA-BUF export and EGL import, or on macOS with Metal
+  texture export and ANGLE Metal. Presentation still waits for one GPU copy
+  or blit. BGRA8 sRGB, unsupported formats or drivers, CPU rendering and older
+  runtime packs use readback.
+- In `artlet ctl status`, check `graphics.vulkanSharedFrames` and
+  `graphics.gpuBufferDraws` for GPU publication and HWUI sampling.
+  `vulkanReadbacks` counts staged presentations. `rasterBufferDraws` counts
+  CPU-backed drawable samples and `bufferDrawFailures` counts failed imports.
+  The compositor can skip or replay a frame. These counts can differ.
+  Set `ARTLET_VULKAN_SHARING=0` to force the original RGBA path.
+- Guest Vulkan hardware buffer import/export extensions, external synchronization,
+  validation layers and custom allocation callbacks remain unsupported. The
+  bridge uses the driver's default allocator.
 
 ### Key Native Subsystem Notes
 

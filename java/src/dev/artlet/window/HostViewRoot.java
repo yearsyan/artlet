@@ -20,6 +20,8 @@ import android.view.MotionEvent;
 import android.view.PointerIcon;
 import android.view.Surface;
 import android.view.SurfaceControl;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
@@ -33,6 +35,8 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.EditText;
 import android.widget.TextView;
+
+import com.android.internal.view.RootViewSurfaceTaker;
 
 import dev.artlet.bootstrap.NativeBridge;
 import dev.artlet.inspection.ViewTreeInspector;
@@ -113,12 +117,17 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     private final java.util.WeakHashMap<Object, Rect[]> mDisplayFrames = new java.util.WeakHashMap<>();
     private final View mDecorView;
     private HostInputQueue mInputQueue;
+    private SurfaceView mTakenSurface;
     private final HostContext mContext;
     private final HostWindowManager mWindowManager;
     private final Handler mMainHandler;
     private final HostRenderer mRenderer;
     // The presentation target can belong to a hardware underlay beneath a software window.
     private HostRenderer mFrameRenderer;
+    // A software window can still contain independently accelerated SurfaceViews.
+    private HostHardwareRenderer mLayerPresenter;
+    private boolean mLayerPresenterFailed;
+    private boolean mChildFramePending;
     private final List<WindowFrame> mOverlays = new ArrayList<>();
 
     private Object mDecorViewRootImpl;
@@ -190,7 +199,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     private final Runnable mChildSurfaceDirtyRunnable = () -> {
         mChildSurfaceDirtyPosted.set(false);
         if (mAttached && mVisible) {
-            mDirty = true;
+            mChildFramePending = true;
             scheduleTraversals();
         }
     };
@@ -355,6 +364,12 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         if (!mRenderer.resize(width, height, mMainWindow.attachInfo)) {
             return false;
         }
+        if (mLayerPresenter != null && !mLayerPresenter.resize(width, height, mMainWindow.attachInfo)) {
+            if (mFrameRenderer == mLayerPresenter) activatePresenter(mRenderer);
+            mLayerPresenter.release(null);
+            mLayerPresenter = null;
+            mLayerPresenterFailed = true;
+        }
         for (Rect[] frames : mDisplayFrames.values()) {
             for (Rect frame : frames) frame.set(0, 0, width, height);
         }
@@ -478,6 +493,31 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         mDirty = true;
     }
 
+    private void selectLayerPresenter(HostWindowScene scene) {
+        // A hardware underlay already provides a mixed compositor. Keep the
+        // window's own renderer and AttachInfo software-backed in either case.
+        if (mRenderer.isHardwareAccelerated() || mLayerPresenterFailed ||
+                (mFrameRenderer != mRenderer && mFrameRenderer != mLayerPresenter)) return;
+        if (!scene.hasBufferLayer()) {
+            if (mFrameRenderer == mLayerPresenter) activatePresenter(mRenderer);
+            return;
+        }
+        if (mLayerPresenter == null) {
+            try {
+                mLayerPresenter = new HostHardwareRenderer(mContext, "SurfaceView compositor",
+                        getWidth(), getHeight());
+                mLayerPresenter.setupForRoot(mMainWindow.attachInfo);
+            } catch (RuntimeException e) {
+                if (mLayerPresenter != null) mLayerPresenter.release(null);
+                mLayerPresenter = null;
+                mLayerPresenterFailed = true;
+                android.util.Log.w("HostViewRoot", "Using software layer composition", e);
+                return;
+            }
+        }
+        if (mFrameRenderer != mLayerPresenter) activatePresenter(mLayerPresenter);
+    }
+
     private WindowFrame focusWindow() {
         for (int i = mOverlays.size() - 1; i >= 0; i--) {
             WindowFrame frame = mOverlays.get(i);
@@ -575,7 +615,8 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     }
 
     public boolean hasPendingTraversal() {
-        return mActive && (mTraversalScheduled || mLayoutRequested || mDirty || mFrameRenderer.hasPendingRedraw());
+        return mActive && (mTraversalScheduled || mLayoutRequested || mDirty || mChildFramePending
+                || mFrameRenderer.hasPendingRedraw());
     }
 
     public String dumpTreeJson(boolean unmergedCompose) {
@@ -606,6 +647,21 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         }
     }
 
+    // Window.takeSurface gives the app a producer of its own. Keep it separate
+    // from the renderer's surface, which still composites this window and overlays.
+    // The existing BLAST path owns size, visibility, redraw and teardown callbacks.
+    private void attachTakenSurface() {
+        if (!(mDecorView instanceof RootViewSurfaceTaker)
+                || !(mDecorView instanceof ViewGroup)) return;
+        SurfaceHolder.Callback2 callback = ((RootViewSurfaceTaker) mDecorView).willYouTakeTheSurface();
+        if (callback == null) return;
+        mTakenSurface = new SurfaceView(mDecorView.getContext());
+        mTakenSurface.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        mTakenSurface.getHolder().addCallback(callback);
+        ((ViewGroup) mDecorView).addView(mTakenSurface,
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+    }
+
     public void attach() throws Exception {
         if (mAttached) return;
 
@@ -615,6 +671,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
             tracedFirstRoot = true;
             NativeBridge.markStartup("root_renderer_ready");
         }
+        attachTakenSurface();
         attachRootView(mDecorView, mMainWindow.attachInfo, /*isDecorView=*/true);
         mInputQueue = HostInputQueue.attach(mDecorView);
         seedWindowInsetsBestEffort(mRenderer.getWidth(), mRenderer.getHeight(), false);
@@ -656,6 +713,10 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         mUnderlays = Collections.emptyList();
         mPresenter = null;
         mAttached = false;
+        if (mTakenSurface != null) {
+            ((ViewGroup) mDecorView).removeView(mTakenSurface);
+            mTakenSurface = null;
+        }
         if (mInputQueue != null) {
             HostInputQueue queue = mInputQueue;
             mInputQueue = null;
@@ -688,6 +749,10 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         if (mDecorView != null) {
             mRenderer.unregisterFrameMetricsObservers(mDecorView);
             detachDecorChildrenBestEffort(mDecorView);
+        }
+        if (mLayerPresenter != null) {
+            mLayerPresenter.release(null);
+            mLayerPresenter = null;
         }
         mRenderer.release(mDecorView);
         releaseWindowSurface(mMainWindow);
@@ -864,13 +929,13 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         if (!mFrameRenderer.isValid()) {
             return TraversalOutcome.FAILED;
         }
-        boolean pendingRedraw = mFrameRenderer.hasPendingRedraw();
+        boolean pendingRedraw = mChildFramePending || mFrameRenderer.hasPendingRedraw();
         if (!forceRender && !mLayoutRequested && !mDirty && !mApplyInsetsRequested && !pendingRedraw) {
             dev.artlet.bootstrap.ArtletBootstrap.ackAwaitingInputSeqs();
             return TraversalOutcome.SKIPPED_CLEAN;
         }
         final int effectiveCause = (!forceRender && !mLayoutRequested && !mDirty
-                && !mApplyInsetsRequested && pendingRedraw)
+                && !mApplyInsetsRequested && !mChildFramePending && pendingRedraw)
                 ? NativeBridge.FRAME_CAUSE_RENDERER_RETRY
                 : frameCause;
 
@@ -878,6 +943,10 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
 
         // Clear this before visiting underlays. An invalidation from any window's layout
         // or pre-draw callback must survive until the next traversal.
+        boolean childOnly = mChildFramePending && !mDirty && !mLayoutRequested
+                && !mApplyInsetsRequested && !forceRender && mOverlays.isEmpty()
+                && mUnderlays.isEmpty() && mLayerPresenter != null && mFrameRenderer == mLayerPresenter;
+        mChildFramePending = false;
         mDirty = false;
         long transactionSerial = HostChildLayer.nativeBeginFrame();
         HostWindowScene scene = new HostWindowScene();
@@ -885,6 +954,9 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
             if (!root.prepareWindow(scene)) return TraversalOutcome.DEFERRED_PREDRAW;
         }
         if (!prepareWindow(scene)) return TraversalOutcome.DEFERRED_PREDRAW;
+        selectLayerPresenter(scene);
+        scene.reuseSoftwareContent = childOnly && !mDirty && !mLayoutRequested
+                && mFrameRenderer == mLayerPresenter && scene.layers.size() == 1;
         // Draw device chrome only once, using the foreground window's insets and appearance.
         int appLayerCount = scene.layers.size();
         appendVirtualSystemBarLayers(scene, getWidth(), getHeight(), mLastComputedInsets);
@@ -991,7 +1063,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
 
     /** Prepare each visible Activity on its own AttachInfo, without presenting intermediate frames. */
     private boolean prepareWindow(HostWindowScene scene) {
-        if (!mActive) mDirty = false;
+        if (!mActive) mDirty = mChildFramePending = false;
 
         int width = mRenderer.getWidth();
         int height = mRenderer.getHeight();

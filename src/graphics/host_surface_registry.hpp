@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "graphics/gfx_export.hpp"
+#include "graphics/graphics_policy.hpp"
 #include "graphics/surface_transaction.hpp"
 
 namespace artlet::gfx {
@@ -52,6 +53,8 @@ struct FrameSnapshot {
     uint64_t frame_number = 0;
     int64_t timestamp_ns = 0;
     std::vector<uint8_t> rgba;  // Tightly packed RGBA8888, top-left origin.
+    std::shared_ptr<ahb::Buffer> hardware_buffer;
+    bool opaque = false;
 };
 
 enum class ChildSurfaceKind {
@@ -103,12 +106,32 @@ struct CompositedLayer {
     std::shared_ptr<const FrameSnapshot> frame;
 };
 
+struct TransferStats {
+    const char* path = "inactive";
+    std::string fallback;
+};
+
 struct SurfaceRegistryStats {
+    TransferStats vulkan;
+    TransferStats gles;
+    std::string vulkan_device;
+    std::string vulkan_type;
     uint64_t live_surface_controls = 0;
     uint64_t live_transactions = 0;
     uint64_t live_bbqs = 0;
     uint64_t live_child_surfaces = 0;
     uint64_t child_frames_published = 0;
+    uint64_t vulkan_shared_frames = 0;
+    uint64_t vulkan_readbacks = 0;
+    uint64_t gles_shared_frames = 0;
+    uint64_t gles_readbacks = 0;
+    uint64_t gles_async_frames = 0;
+    uint64_t gpu_acquire_waits = 0;
+    uint64_t buffer_client_waits = 0;
+    uint64_t gpu_buffer_draws = 0;
+    uint64_t raster_buffer_draws = 0;
+    uint64_t buffer_draw_failures = 0;
+    uint64_t buffer_readbacks = 0;
 };
 
 // Single process-wide registry (in libartlet_gfx.so) connecting AOSP SurfaceControl,
@@ -119,6 +142,16 @@ public:
     static HostSurfaceRegistry& instance();
 
     void set_hwui_ops(const HwuiSurfaceOps& ops);
+    void configure_buffer_layers(bool gpu, bool pack_support);
+    const char* layer_fallback(uint64_t surface_id, BufferProducer producer) const;
+    void record_vulkan_device(const char* name, const char* type);
+    bool publish_buffer(uint64_t surface_id, std::shared_ptr<ahb::Buffer> buffer,
+                        bool opaque, BufferProducer producer, int64_t timestamp_ns = 0);
+    void record_vulkan_readback(bool staged_buffer, const char* reason);
+    void record_gles_readback(const char* reason);
+    bool acquire_buffer(const ahb::Buffer* buffer, bool gpu);
+    const uint8_t* read_buffer_pixels(const ahb::Buffer* buffer);
+    void record_buffer_draw(uint64_t surface_id, int32_t result);
     void clear_hwui_ops();
     bool has_hwui_ops() const;
 
@@ -137,6 +170,9 @@ public:
 
     void* get_window_for_surface(uint64_t surface_id) const;
     uint64_t find_surface_id_by_window(const void* native_window) const;
+    // Only one EGL surface or live Vulkan swapchain may produce for a window.
+    // Replacement is atomic so a retired swapchain cannot detach its successor.
+    bool replace_producer(uint64_t id, const void* expected, const void* next);
     // BufferQueue consumer size, independent of the producer's requested buffers.
     bool get_consumer_size(const void* native_window, int32_t* out_w, int32_t* out_h) const;
     bool get_surface_size(uint64_t surface_id, int32_t* out_w, int32_t* out_h) const;
@@ -266,8 +302,11 @@ private:
                                 int64_t timestamp_ns);
 
     uint64_t find_root_sc_locked(uint64_t sc_id) const;
+    bool publish_snapshot(uint64_t surface_id, std::shared_ptr<FrameSnapshot> snap,
+                          BufferProducer producer);
 
     mutable std::mutex mu_;
+    std::unordered_map<uint64_t, const void*> producers_;
     HwuiSurfaceOps hwui_ops_{};
     SceneInvalidationHook scene_hook_ = nullptr;
     void* scene_hook_userdata_ = nullptr;
@@ -278,6 +317,9 @@ private:
     uint64_t next_order_ = 1;
     uint64_t next_surface_generation_ = 1;
     uint64_t child_frames_published_ = 0;
+    const char* vulkan_fallback_ = "unconfigured";
+    const char* gles_fallback_ = "unconfigured";
+    SurfaceRegistryStats buffer_stats_{};
 
     std::unordered_map<uint64_t, std::shared_ptr<ChildSurfaceEntry>> child_surfaces_;
     mutable std::unordered_map<int64_t, uint64_t> native_ptr_to_surface_id_;

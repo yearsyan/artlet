@@ -1,6 +1,8 @@
 #include "graphics/host_gles_dispatch.hpp"
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
 #include "graphics/host_egl.hpp"
+#endif
+#if defined(__APPLE__)
 #include <cstring>
 #endif
 
@@ -8,6 +10,8 @@
 #include <dlfcn.h>
 #endif
 #if defined(__linux__)
+#include <algorithm>
+#include <cstdlib>
 #include <link.h>
 #endif
 
@@ -104,6 +108,64 @@ void* external_texture_proc(std::string_view name, void* raw) {
 #if defined(__linux__)
 using ShaderSource = void (*)(GLuint, GLsizei, const GLchar* const*, const GLint*);
 
+// Mesa D3D12 lowers explicit-LOD shadow comparisons to point samples. For
+// level-zero reads of single-level shadow maps, an implicit lookup lets the
+// hardware apply the sampler's comparison filter. Leave other samplers and
+// computed LODs alone. Blank tokens in place to retain source locations.
+bool filter_shadow_lookups(std::string& source) {
+    using View = std::string_view;
+    if (source.find("sampler2DShadow") == std::string::npos ||
+        source.find("textureLod") == std::string::npos) return false;
+    const View src(source);
+    std::vector<View> tokens;
+    for (size_t i = 0; i < src.size();) {
+        if (src[i] == '#' || src.substr(i, 2) == "//") {
+            i = src.find('\n', i);
+        } else if (src.substr(i, 2) == "/*") {
+            auto end = src.find("*/", i + 2);
+            if (end == View::npos) return false;
+            i = end + 2;
+        } else if (View(" \r\n\t\f\v").find(src[i]) != View::npos) {
+            ++i;
+        } else {
+            constexpr View word = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.";
+            auto end = src.find_first_not_of(word, i);
+            if (end == i) ++end;
+            tokens.push_back(src.substr(i, end - i));
+            i = end;
+        }
+    }
+    std::unordered_set<View> shadows;
+    bool changed = false;
+    for (size_t i = 0; i + 3 < tokens.size(); ++i) {
+        if (tokens[i] == "uniform") {
+            auto j = i + 1;
+            if (tokens[j] == "lowp" || tokens[j] == "mediump" || tokens[j] == "highp") ++j;
+            if (j + 2 < tokens.size() && tokens[j] == "sampler2DShadow" && tokens[j + 2] == ";")
+                shadows.insert(tokens[j + 1]);
+        }
+        if (tokens[i] != "textureLod" || tokens[i + 1] != "(" ||
+            !shadows.contains(tokens[i + 2]) || tokens[i + 3] != ",") continue;
+        size_t j = i + 4;
+        int depth = 0;
+        for (; j < tokens.size(); ++j) {
+            if (tokens[j] == "(") ++depth;
+            if (tokens[j] == ")") {
+                if (!depth) break;
+                --depth;
+            }
+            if (tokens[j] == "," && !depth) break;
+        }
+        if (j + 2 >= tokens.size() || tokens[j] != "," || tokens[j + 2] != ")") continue;
+        const auto lod = tokens[j + 1];
+        if (lod != "0.0" && lod != "0." && lod != "0" && lod != "0.0f") continue;
+        for (auto token : {tokens[i].substr(View("texture").size()), tokens[j], lod})
+            std::fill_n(source.data() + (token.data() - src.data()), token.size(), ' ');
+        changed = true;
+    }
+    return changed;
+}
+
 // Some Mesa GLSL preprocessors merge a macro's final token with the next
 // identifier, e.g. OUT(vec2)value becomes "out vec2value". Preserve source
 // indices, explicit lengths and line numbers while separating those tokens.
@@ -134,6 +196,21 @@ void submit_shader(ShaderSource submit, GLuint id, GLsizei count, const GLchar* 
             strings[i] = storage[i].c_str();
         }
         sizes[i] = static_cast<GLint>(changed ? storage[i].size() : src.size());
+    }
+    std::string joined;
+    const auto rules = HostEglLayer::current_workarounds();
+    if (rules.filter_shadow_lod || rules.readback_on_shadow) {
+        for (int i = 0; i < count; ++i) joined.append(strings[i], sizes[i]);
+        if (filter_shadow_lookups(joined)) {
+            if (rules.readback_on_shadow) HostEglLayer::instance().prefer_pixel_swaps();
+            if (!rules.filter_shadow_lod)
+                return submit(id, count, strings.data(), sizes.data());
+            size_t offset = 0;
+            for (int i = 0; i < count; ++i) {
+                strings[i] = joined.data() + offset;
+                offset += sizes[i];
+            }
+        }
     }
     submit(id, count, strings.data(), sizes.data());
 }
@@ -181,18 +258,7 @@ bool HostGlesDispatch::ensure_loaded(std::string* error) {
 
 #if defined(__APPLE__)
 bool HostGlesDispatch::emulate_external_texture() {
-    const auto ctx = HostEglLayer::instance().current_logical_context();
-    if (!ctx) return false;
-    static thread_local void* cached_context = nullptr;
-    static thread_local bool fallback = false;
-    if (cached_context != ctx) {
-        const auto get = instance().core().getString;
-        const auto* exts = get ? reinterpret_cast<const char*>(get(0x1F03)) : nullptr;
-        if (!exts) return false;
-        fallback = !std::strstr(exts, "GL_OES_EGL_image_external");
-        cached_context = ctx;
-    }
-    return fallback;
+    return HostEglLayer::current_workarounds().emulate_external_texture;
 }
 
 void HostGlesDispatch::set_driver_directory(std::string directory) {

@@ -49,6 +49,8 @@ endif()
 # HostSurfaceRegistry, HostSurfaceTextureRegistry) linked by BOTH artlet_core and
 # libartlet_nb.so so Java OpenGL/SurfaceView and Guest NDK libEGL/libGLES share ONE state.
 add_library(artlet_gfx SHARED
+    src/graphics/graphics_policy.cpp
+    src/guest/ndk/vulkan_host.cpp
     src/platform/startup_trace.cpp
     # One view for the ART executable, shell and dynamically loaded NativeBridge.
     src/guest/proc_maps.cpp
@@ -71,6 +73,7 @@ add_library(artlet_gfx SHARED
     src/graphics/surface_transaction.cpp
     src/graphics/host_gles_dispatch.cpp
     src/graphics/host_egl.cpp
+    src/graphics/gles_frame.cpp
     src/graphics/host_surface_texture.cpp
     src/graphics/hardware_buffer.cpp
 )
@@ -188,6 +191,10 @@ if(APPLE)
     # Like startup_trace, the priority table must be shared by the host and NativeBridge.
     target_sources(artlet_gfx PRIVATE src/platform/thread_priority_darwin.cpp)
     enable_language(OBJCXX)
+    set_target_properties(artlet_gfx PROPERTIES OBJCXX_STANDARD 20)
+    target_sources(artlet_gfx PRIVATE src/graphics/hardware_buffer_metal.mm)
+    set_source_files_properties(src/graphics/hardware_buffer_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(artlet_gfx PRIVATE "-framework Foundation" "-framework Metal")
     set_target_properties(artlet_core PROPERTIES OBJCXX_STANDARD 20)
     target_sources(artlet_core PRIVATE
         src/graphics/metal_frame.mm
@@ -344,6 +351,10 @@ add_library(artlet_guest STATIC
     src/guest/ndk/android_sensors.cpp
     src/guest/ndk/android_gles.cpp
     src/guest/ndk/android_egl.cpp
+    src/guest/ndk/android_vulkan.cpp
+    src/guest/ndk/vulkan_buffer.cpp
+    src/guest/ndk/vulkan_transfer.cpp
+    src/guest/ndk/vulkan_wsi.cpp
     src/guest/ndk/android_native_window.cpp
     src/guest/ndk/android_surface_control.cpp
     src/guest/ndk/android_graphics.cpp
@@ -361,6 +372,20 @@ target_include_directories(artlet_guest PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_include_directories(artlet_guest PRIVATE ${JNI_INCLUDE_DIRS})
+# Only the Vulkan declarations are needed. Load a driver on demand so APKs
+# using GLES continue to run on installations without a Vulkan loader.
+find_path(ARTLET_VULKAN_HEADERS vulkan/vulkan_android.h)
+if(NOT ARTLET_VULKAN_HEADERS)
+    include(FetchContent)
+    FetchContent_Declare(artlet_vulkan_headers
+        URL https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/refs/tags/v1.3.296
+        URL_HASH SHA256=e204e0b3c19f622d197df945737f5db913d6621830999b8578d34e80a7c90585
+        SOURCE_SUBDIR headers_only)
+    FetchContent_MakeAvailable(artlet_vulkan_headers)
+    set(ARTLET_VULKAN_HEADERS "${artlet_vulkan_headers_SOURCE_DIR}/include")
+endif()
+target_include_directories(artlet_guest SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
+target_include_directories(artlet_gfx SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
 target_link_libraries(artlet_guest PRIVATE artlet_audio_decoder)
 target_link_libraries(artlet_guest PUBLIC artlet_gfx artlet_warnings ${CMAKE_DL_LIBS} Threads::Threads resolv)
 target_link_libraries(artlet_guest PRIVATE framework_connectivity_jni)
@@ -485,6 +510,10 @@ if(ARTLET_BUILD_TESTS)
     target_link_libraries(artlet_buffer_tests PRIVATE artlet_gfx)
     add_test(NAME artlet_buffer_tests COMMAND artlet_buffer_tests)
     set_tests_properties(artlet_buffer_tests PROPERTIES TIMEOUT 15)
+    add_executable(artlet_buffer_gpu_tests tests/test_hardware_buffer_gpu.cpp)
+    target_link_libraries(artlet_buffer_gpu_tests PRIVATE artlet_gfx)
+    add_test(NAME artlet_buffer_gpu_tests COMMAND artlet_buffer_gpu_tests)
+    set_tests_properties(artlet_buffer_gpu_tests PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
     add_executable(artlet_transaction_tests tests/test_surface_transaction.cpp)
     target_link_libraries(artlet_transaction_tests PRIVATE artlet_gfx)
     add_test(NAME artlet_transaction_tests COMMAND artlet_transaction_tests)
@@ -500,6 +529,7 @@ if(ARTLET_BUILD_TESTS)
         tests/fake_backend.cpp
     )
     target_link_libraries(artlet_tests PRIVATE artlet_core)
+    target_include_directories(artlet_tests SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
     if(APPLE)
         set_target_properties(artlet_tests PROPERTIES BUILD_RPATH "@loader_path")
     else()
@@ -546,8 +576,12 @@ if(ARTLET_BUILD_TESTS)
             tests/test_guest_loader.cpp
         )
         target_link_libraries(artlet_guest_tests PRIVATE artlet_guest artlet_core)
+        target_include_directories(artlet_guest_tests SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
         set_target_properties(artlet_guest_tests PROPERTIES BUILD_RPATH "$ORIGIN")
         add_test(NAME artlet_guest_tests COMMAND artlet_guest_tests)
+        add_test(NAME artlet_no_vulkan_driver COMMAND artlet_guest_tests --no-vulkan-driver)
+        set_tests_properties(artlet_no_vulkan_driver PROPERTIES
+            ENVIRONMENT "VK_DRIVER_FILES=/dev/null;VK_ICD_FILENAMES=/dev/null")
     endif()
 endif()
 

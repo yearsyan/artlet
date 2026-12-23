@@ -35,6 +35,8 @@ import android.os.Parcel;
 import android.os.Parcelable;
 import android.os.UserHandle;
 
+import dev.artlet.bootstrap.NativeBridge;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -72,8 +74,18 @@ public final class HostPackageManager extends PackageManager {
         return hasSystemFeature(name, 0);
     }
 
+    private static final class Vulkan {
+        private static final int[] FEATURES = NativeBridge.nativeVulkanFeatures();
+        static final int VERSION = FEATURES == null ? 0 : FEATURES[0];
+        static final int LEVEL = FEATURES == null ? -1 : FEATURES[1];
+    }
+
     @Override
     public boolean hasSystemFeature(String name, int version) {
+        if (FEATURE_VULKAN_HARDWARE_VERSION.equals(name))
+            return Vulkan.LEVEL >= 0 && version <= Vulkan.VERSION;
+        if (FEATURE_VULKAN_HARDWARE_LEVEL.equals(name))
+            return Vulkan.LEVEL >= 0 && version <= Vulkan.LEVEL;
         if (version > 0 || name == null) return false;
         if (FEATURE_TOUCHSCREEN.equals(name) || FEATURE_FAKETOUCH.equals(name)) {
             return true;
@@ -411,6 +423,10 @@ public final class HostPackageManager extends PackageManager {
         List<FeatureInfo> features = new ArrayList<>();
         addFeature(features, FEATURE_TOUCHSCREEN);
         addFeature(features, FEATURE_FAKETOUCH);
+        if (Vulkan.LEVEL >= 0) {
+            addFeature(features, FEATURE_VULKAN_HARDWARE_VERSION, Vulkan.VERSION);
+            addFeature(features, FEATURE_VULKAN_HARDWARE_LEVEL, Vulkan.LEVEL);
+        }
         VirtualDeviceConfig.Snapshot snap = VirtualDeviceConfig.get();
         if (snap.usbHostSupported) addFeature(features, FEATURE_USB_HOST);
         if (snap.wifi.supported) {
@@ -442,8 +458,13 @@ public final class HostPackageManager extends PackageManager {
     }
 
     private static void addFeature(List<FeatureInfo> out, String name) {
+        addFeature(out, name, 0);
+    }
+
+    private static void addFeature(List<FeatureInfo> out, String name, int version) {
         FeatureInfo info = new FeatureInfo();
         info.name = name;
+        info.version = version;
         out.add(info);
     }
     // Dispatch must never choose a catalog APK, even if it has a higher priority filter.

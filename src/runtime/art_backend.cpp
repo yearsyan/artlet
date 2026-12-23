@@ -9,6 +9,7 @@
 #include "graphics/host_surface_registry.hpp"
 #include "graphics/host_surface_texture.hpp"
 #include "graphics/host_vsync.hpp"
+#include "graphics/vulkan_capabilities.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -146,6 +147,8 @@ artlet_status_t ArtRuntimeBackend::start_with_task(const artlet_runtime_config_t
     {
         std::lock_guard<std::mutex> lock(mu_);
         startup_done_ = false;
+        art_library_loaded_ = false;
+        window_preparing_ = static_cast<bool>(task);
         startup_ok_ = false;
         app_teardown_done_ = false;
         cli_stopping_ = false;
@@ -187,6 +190,12 @@ artlet_status_t ArtRuntimeBackend::start_with_task(const artlet_runtime_config_t
         published_pixels_ = {};
         shared_metal_frames_ = shared_event_frames_ = 0;
         metal_presents_ = 0;
+        present_path_ = PresentPath::Inactive;
+        shared_dmabuf_frames_ = shared_egl_frames_ = 0;
+        dmabuf_presents_ = egl_image_presents_ = 0;
+#if defined(__linux__)
+        gfx::WindowImage::downloads = 0;
+#endif
         published_gpu_frames_ = 0;
         sync_dropped_frames_ = 0;
         redraw_requests_ = 0;
@@ -255,7 +264,24 @@ artlet_status_t ArtRuntimeBackend::start_with_task(const artlet_runtime_config_t
     const auto timeout = std::chrono::seconds(
         std::find(args.begin(), args.end(), "-Xint") != args.end() ? 45 : 15);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
-    if (task) task();
+    if (task) {
+#if defined(__linux__)
+        // EGL can pull in Mesa's LLVM before ART has relocated its own
+        // __jit_debug_descriptor. Order the two loads, then overlap SDL
+        // preparation with VM boot and application startup as before.
+        std::unique_lock ready(mu_);
+        cv_.wait_until(ready, deadline, [this] { return art_library_loaded_ || startup_done_; });
+        const bool prepare = art_library_loaded_;
+        ready.unlock();
+        if (prepare) task();
+        ready.lock();
+        window_preparing_ = false;
+        ready.unlock();
+        cv_.notify_all();
+#else
+        task();
+#endif
+    }
     std::unique_lock<std::mutex> lock(mu_);
     if (!cv_.wait_until(lock, deadline, [this] { return startup_done_; })) {
         lock.unlock();
@@ -780,8 +806,31 @@ json::Value ArtRuntimeBackend::status_json() const {
         gfx["sharedEventFrames"] = shared_event_frames_;
         gfx["sharedDmaBufFrames"] = shared_dmabuf_frames_;
         gfx["metalPresents"] = metal_presents_.load();
+        const auto path = present_path_.load(std::memory_order_relaxed);
+        gfx["presentFallbackReason"] = "";
+        switch (path) {
+            case PresentPath::Inactive: gfx["presentPath"] = "inactive"; break;
+            case PresentPath::Metal: gfx["presentPath"] = "metal"; break;
+            case PresentPath::DmaBuf: gfx["presentPath"] = "dma_buf"; break;
+            case PresentPath::EglImage: gfx["presentPath"] = "egl_image"; break;
+            case PresentPath::Resize: gfx["presentPath"] = "sdl_resize"; break;
+            case PresentPath::RgbaUpload:
+                gfx["presentPath"] = "sdl_upload";
+                gfx["presentFallbackReason"] = "rgba_frame";
+                break;
+            case PresentPath::PresenterFallback:
+                gfx["presentPath"] = "sdl_upload";
+                gfx["presentFallbackReason"] = "direct_present_failed";
+                break;
+        }
         gfx["dmabufPresents"] = dmabuf_presents_.load();
-        gfx["rgbaGpuFrames"] = published_gpu_frames_ - shared_metal_frames_ - shared_dmabuf_frames_;
+        gfx["sharedEglImageFrames"] = shared_egl_frames_;
+        gfx["eglImagePresents"] = egl_image_presents_.load();
+#if defined(__linux__)
+        gfx["eglImageReadbacks"] = gfx::WindowImage::downloads.load();
+#endif
+        gfx["rgbaGpuFrames"] = published_gpu_frames_ - shared_metal_frames_ -
+                              shared_dmabuf_frames_ - shared_egl_frames_;
         gfx["syncDroppedFrames"] = sync_dropped_frames_;
         gfx["redrawRequests"] = redraw_requests_;
         gfx["rejectedStaleFrames"] = rejected_stale_frames_;
@@ -791,12 +840,47 @@ json::Value ArtRuntimeBackend::status_json() const {
             const auto egl_st = gfx::HostEglLayer::instance().stats();
             const auto surf_st = gfx::HostSurfaceRegistry::instance().stats();
             const auto st_st = gfx::HostSurfaceTextureRegistry::instance().stats();
+            json::Value::Object gles;
+            gles["renderer"] = egl_st.renderer;
+            gles["version"] = egl_st.version;
+            gles["transfer"] = surf_st.gles.path;
+            gles["fallbackReason"] = surf_st.gles.fallback;
+            gles["shadowLodFilter"] = egl_st.rules.filter_shadow_lod;
+            gles["finishOffscreenPass"] = egl_st.rules.finish_offscreen_pass;
+            gles["emulateExternalTexture"] = egl_st.rules.emulate_external_texture;
+            gfx["guestGles"] = json::Value(std::move(gles));
+            json::Value::Object vk;
+            const auto* caps = gfx::probed_vulkan_capabilities();
+            vk["probed"] = caps != nullptr;
+            if (caps) {
+                vk["apiVersion"] = static_cast<int64_t>(caps->api_version);
+                vk["hardwareLevel"] = static_cast<int64_t>(caps->hardware_level);
+                vk["probeDevice"] = caps->device;
+                vk["probeType"] = caps->type;
+                vk["probeReason"] = caps->reason;
+            }
+            vk["device"] = surf_st.vulkan_device;
+            vk["type"] = surf_st.vulkan_type;
+            vk["transfer"] = surf_st.vulkan.path;
+            vk["fallbackReason"] = surf_st.vulkan.fallback;
+            gfx["guestVulkan"] = json::Value(std::move(vk));
             gfx["liveEglContexts"] = egl_st.live_contexts;
             gfx["liveEglSurfaces"] = egl_st.live_surfaces;
             gfx["eglSwaps"] = egl_st.swap_count;
             gfx["liveSurfaceTextures"] = st_st.live_surface_textures;
             gfx["liveChildSurfaces"] = surf_st.live_child_surfaces;
             gfx["childFramesPublished"] = surf_st.child_frames_published;
+            gfx["vulkanSharedFrames"] = surf_st.vulkan_shared_frames;
+            gfx["vulkanReadbacks"] = surf_st.vulkan_readbacks;
+            gfx["glesSharedFrames"] = surf_st.gles_shared_frames;
+            gfx["glesReadbacks"] = surf_st.gles_readbacks;
+            gfx["glesAsyncFrames"] = surf_st.gles_async_frames;
+            gfx["gpuAcquireWaits"] = surf_st.gpu_acquire_waits;
+            gfx["bufferClientWaits"] = surf_st.buffer_client_waits;
+            gfx["gpuBufferDraws"] = surf_st.gpu_buffer_draws;
+            gfx["rasterBufferDraws"] = surf_st.raster_buffer_draws;
+            gfx["bufferReadbacks"] = surf_st.buffer_readbacks;
+            gfx["bufferDrawFailures"] = surf_st.buffer_draw_failures;
         }
         if (!graphics_telemetry_.fallback_reason.empty()) {
             gfx["fallbackReason"] = graphics_telemetry_.fallback_reason;

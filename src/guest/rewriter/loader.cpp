@@ -37,7 +37,7 @@ bool platform_library(std::string_view name) {
         "libc.so", "libstdc++.so", "libz.so", "libm.so", "libdl.so", "libdl_android.so", "liblog.so", "libandroid.so",
         "libEGL.so", "libGLESv2.so", "libGLESv3.so", "libOpenSLES.so", "libaaudio.so", "libjnigraphics.so",
         "libnativewindow.so", "libsync.so", "libnativehelper.so", "libicu.so",
-        "libmediandk.so",
+        "libmediandk.so", "libvulkan.so",
     };
     return std::find(std::begin(libraries), std::end(libraries), name) != std::end(libraries);
 }

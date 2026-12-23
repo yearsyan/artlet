@@ -263,6 +263,7 @@ private:
     int sdl_vsync_actual_ = 0;
 
     uint64_t vsync_missed_slots_total_ = 0;
+    uint64_t vsync_late_latches_total_ = 0;
     uint64_t vsync_anomalies_total_ = 0;
     uint64_t frames_visual_changed_ = 0;
     uint64_t last_frame_fingerprint_ = 0;

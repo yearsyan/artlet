@@ -13,6 +13,7 @@
 #include "graphics/file_dialog.hpp"
 #include "graphics/frame_commit_hub.hpp"
 #include "graphics/frame_telemetry.hpp"
+#include "graphics/graphics_policy.hpp"
 #include "graphics/host_vsync.hpp"
 #include "graphics/host_vsync_source.hpp"
 #include "graphics/resize_transition.hpp"
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -464,6 +466,10 @@ DisplayTimingSample query_sdl_display_timing(SDL_Window* window, uint64_t genera
 }  // namespace
 
 SdlWindow::~SdlWindow() {
+#if defined(__linux__)
+    WindowImage::sdl_display = nullptr;
+    DmaBufFrame::set_window_compatible(true);
+#endif
     if (renderer) SDL_DestroyRenderer(renderer);
     if (window) SDL_DestroyWindow(window);
     if (video_ready) SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -473,6 +479,17 @@ bool SdlWindow::prepare(bool hidden, std::string* error) {
     artlet::startup::mark("sdl_begin");
     // The CLI owns SIGINT/SIGTERM and runs the Cocoa event loop on its main thread.
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#if defined(__linux__)
+    // A GLX context cannot import EGLImages or coexist with the readback
+    // context on the SDL thread. Keep explicit user driver choices intact.
+    const auto& policy = GraphicsPolicy::instance();
+    const bool share = options.gpu_allowed && policy.dmabuf;
+    const bool dma = share && DmaBufFrame::supported();
+    const bool prefer_egl = share && (dma || policy.egl_present);
+    if (prefer_egl) {
+        SDL_SetHintWithPriority(SDL_HINT_VIDEO_FORCE_EGL, "1", SDL_HINT_DEFAULT);
+    }
+#endif
 #if defined(__APPLE__)
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
 #endif
@@ -520,13 +537,25 @@ bool SdlWindow::prepare(bool hidden, std::string* error) {
     }
 
     artlet::startup::mark("window_ready");
-    renderer = SDL_CreateRenderer(window, nullptr);
+#if defined(__linux__)
+    if (prefer_egl && !SDL_GetHint(SDL_HINT_RENDER_DRIVER)) {
+        renderer = SDL_CreateRenderer(window, "opengles2");
+    }
+#endif
+    if (!renderer) renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
         if (error) *error = std::string("SDL_CreateRenderer failed: ") + SDL_GetError();
         return false;
     }
 
     artlet::startup::mark("sdl_renderer_ready");
+#if defined(__linux__)
+    const bool egl_renderer = prefer_egl && renderer &&
+            SDL_strcmp(SDL_GetRendererName(renderer), "opengles2") == 0 &&
+            SDL_EGL_GetCurrentDisplay() != nullptr;
+    DmaBufFrame::set_window_compatible(dma && egl_renderer);
+    WindowImage::sdl_display = !dma && egl_renderer ? SDL_EGL_GetCurrentDisplay() : nullptr;
+#endif
     return true;
 }
 
@@ -717,6 +746,8 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
     uint64_t last_presented_frame_id = 0;
     std::vector<uint8_t> rgba_buf;
     SharedFrame shared;
+    using runtime::PresentPath;
+    auto upload_path = PresentPath::RgbaUpload;
 #if defined(__APPLE__)
     std::unique_ptr<MetalPresenter> metal;
     bool attempted_metal = false;
@@ -778,14 +809,14 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
             }
         }
 #elif defined(__linux__)
-        if (shared.dmabuf && shared.dmabuf->valid()) {
+        if (shared.is_egl()) {
             if (!attempted_gl_presenter) {
                 gl_presenter = GlPresenter::create(window, renderer);
                 attempted_gl_presenter = true;
             }
             uint32_t sw = 0, sh = 0, bw = 0, bh = 0;
             if (gl_presenter &&
-                gl_presenter->capture_resize_snapshot(shared.dmabuf, &sw, &sh, &bw, &bh)) {
+                gl_presenter->capture_resize_snapshot(shared, &sw, &sh, &bw, &bh)) {
                 if (blur_texture) {
                     SDL_DestroyTexture(blur_texture);
                     blur_texture = nullptr;
@@ -1344,13 +1375,13 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
 #else
                     if (captured) SDL_DestroySurface(captured);
 #endif
-                    backend.record_metal_present();
+                    backend.record_present(PresentPath::Metal);
                     return true;
                 }
             }
 #elif defined(__linux__)
             if (transition_has_gl_snapshot && gl_presenter && gl_presenter->has_resize_snapshot() &&
-                (!tr.show_new_frame || shared.is_dmabuf())) {
+                (!tr.show_new_frame || shared.is_egl())) {
                 GlTransitionParams gp{};
                 gp.show_new_frame = tr.show_new_frame;
                 gp.blur_alpha = tr.blur_alpha;
@@ -1358,13 +1389,13 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                 if (debug_hotkey_enabled) {
                     gl_presenter->set_overlay(debug_overlay.bitmap());
                 }
-                if (gl_presenter->present_transition(
-                        tr.show_new_frame ? shared.dmabuf : nullptr, gp)) {
-                    if (active_present_path != "EGL DMA-BUF") {
-                        active_present_path = "EGL DMA-BUF";
+                if (gl_presenter->present_transition(shared, gp)) {
+                    const char* path = shared.window_image ? "EGLImage" : "EGL DMA-BUF";
+                    if (active_present_path != path) {
+                        active_present_path = path;
                         hud_dirty = true;
                     }
-                    backend.record_dmabuf_present();
+                    backend.record_present(shared.window_image ? PresentPath::EglImage : PresentPath::DmaBuf);
                     notify_present_phase();
                     return true;
                 }
@@ -1441,6 +1472,7 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
 #endif
                     if (draw_ok) {
                         draw_ok = SDL_RenderPresent(renderer);
+                        if (draw_ok) backend.record_present(PresentPath::Resize);
                     }
                     SDL_SetRenderLogicalPresentation(
                         renderer, static_cast<int>(fb_w), static_cast<int>(fb_h),
@@ -1479,19 +1511,20 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                     active_present_path = "Metal 0-copy";
                     hud_dirty = true;
                 }
-                backend.record_metal_present();
+                backend.record_present(PresentPath::Metal);
             } else {
                 const auto* pixels = shared.pixels();
                 if (!pixels || !SDL_UpdateTexture(texture, nullptr, pixels, static_cast<int>(fb_w * 4u))) {
                     if (error) *error = "Could not present the Metal frame via the SDL fallback";
                     return false;
                 }
+                upload_path = PresentPath::PresenterFallback;
                 shared = {};
             }
         }
 #elif defined(__linux__)
         (void)capture_frame;
-        if (shared.is_dmabuf()) {
+        if (shared.is_egl()) {
             if (!attempted_gl_presenter) {
                 gl_presenter = GlPresenter::create(window, renderer);
                 attempted_gl_presenter = true;
@@ -1499,19 +1532,21 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
             if (debug_hotkey_enabled && gl_presenter) {
                 gl_presenter->set_overlay(debug_overlay.bitmap());
             }
-            direct = gl_presenter && gl_presenter->present(shared.dmabuf);
+            direct = gl_presenter && gl_presenter->present(shared);
             if (direct) {
-                if (active_present_path != "EGL DMA-BUF") {
-                    active_present_path = "EGL DMA-BUF";
+                const char* path = shared.window_image ? "EGLImage" : "EGL DMA-BUF";
+                if (active_present_path != path) {
+                    active_present_path = path;
                     hud_dirty = true;
                 }
-                backend.record_dmabuf_present();
+                backend.record_present(shared.window_image ? PresentPath::EglImage : PresentPath::DmaBuf);
             } else {
                 const auto* pixels = shared.pixels();
                 if (!pixels || !SDL_UpdateTexture(texture, nullptr, pixels, static_cast<int>(fb_w * 4u))) {
-                    if (error) *error = "Could not present the DMA-BUF frame via the SDL fallback";
+                    if (error) *error = "Could not present the EGL frame via the SDL fallback";
                     return false;
                 }
+                upload_path = PresentPath::PresenterFallback;
                 shared = {};
             }
         }
@@ -1539,6 +1574,7 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                 if (error) *error = std::string("SDL_RenderPresent failed: ") + SDL_GetError();
                 return false;
             }
+            if (last_frame_id != 0) backend.record_present(upload_path);
         }
         notify_present_phase();
         return true;
@@ -2262,11 +2298,12 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
             if (diag) upload_start_ns = pal::host_monotonic_ns();
 #if defined(__linux__)
             const bool direct_gpu_frame =
-                shared.is_dmabuf() && (!attempted_gl_presenter || gl_presenter != nullptr);
+                shared.is_egl() && (!attempted_gl_presenter || gl_presenter != nullptr);
 #else
             const bool direct_gpu_frame = shared.is_metal();
 #endif
             if (!direct_gpu_frame) {
+                upload_path = shared.is_egl() ? PresentPath::PresenterFallback : PresentPath::RgbaUpload;
                 const auto* source = shared ? shared.pixels() : rgba_buf.data();
                 if (!source || !SDL_UpdateTexture(texture, nullptr, source, static_cast<int>(stride))) {
                     if (error) *error = std::string("SDL_UpdateTexture failed: ") + SDL_GetError();

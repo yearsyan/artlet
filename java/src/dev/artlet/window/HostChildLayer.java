@@ -21,6 +21,8 @@ import java.util.Set;
 public final class HostChildLayer {
     // A transaction latched during drawing belongs to a later window frame.
     static native long nativeBeginFrame();
+    private static native boolean nativeDrawBuffer(Canvas canvas, long surfaceId,
+                                                   float width, float height, float alpha);
     static native void nativeFrameCommitted(long serial);
 
     public final long surfaceId;
@@ -42,6 +44,7 @@ public final class HostChildLayer {
     public final int bgColorArgb;
     public final int frameWidth;
     public final int frameHeight;
+    final boolean bufferBacked;
 
     public HostChildLayer(long surfaceId,
                           long frameNumber,
@@ -61,7 +64,8 @@ public final class HostChildLayer {
                           boolean hasBgColor,
                           int bgColorArgb,
                           int frameWidth,
-                          int frameHeight) {
+                          int frameHeight,
+                          boolean bufferBacked) {
         this.surfaceId = surfaceId;
         this.frameNumber = frameNumber;
         this.x = x;
@@ -81,6 +85,7 @@ public final class HostChildLayer {
         this.bgColorArgb = bgColorArgb;
         this.frameWidth = frameWidth;
         this.frameHeight = frameHeight;
+        this.bufferBacked = bufferBacked;
     }
 
     public static final class CachedBitmap {
@@ -119,6 +124,8 @@ public final class HostChildLayer {
                 canvas.drawRect(dst, bgPaint);
             }
             if (layer.frameNumber > 0L && layer.frameWidth > 0 && layer.frameHeight > 0) {
+                if (layer.bufferBacked && canvas.isHardwareAccelerated() && nativeDrawBuffer(
+                        canvas, layer.surfaceId, layer.width, layer.height, layer.alpha)) return;
                 Bitmap bmp = obtainLayerBitmap(layer, bitmapCache);
                 if (bmp != null && !bmp.isRecycled()) {
                     Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);

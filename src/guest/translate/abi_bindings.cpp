@@ -706,6 +706,20 @@ void register_ndk() {
     register_ndk_media_codec_symbols(add);
     register_ndk_bitmap_symbols(add);
     register_ndk_egl_symbols(add);
+    register_ndk_vulkan_symbols([](const VulkanSymbol& symbol) {
+        add_func(symbol.name, [symbol](GuestThreadContext& ctx) {
+            VulkanArgs args{};
+            for (size_t i = 0; i < 8; ++i) args.x[i] = ctx.reg(i);
+            for (size_t i = 0; i < 3; ++i) args.fp[i] = uint32_t(ctx.vec(i)[0]);
+            args.stack = reinterpret_cast<const uint64_t*>(strip_a64_tbi(ctx.sp()));
+            uint64_t value = symbol.invoke(args);
+            if (symbol.proc_address && value) {
+                const auto* name = reinterpret_cast<const char*>(strip_a64_tbi(args.x[1]));
+                value = AArch64AbiRegistry::instance().resolve(name).guest_address;
+            }
+            ctx.set_reg(0, value);
+        });
+    });
     add_func("eglGetProcAddress", [](GuestThreadContext& ctx) {
         const auto* name = reinterpret_cast<const char*>(strip_a64_tbi(ctx.reg(0)));
         auto sym = name && (std::strncmp(name, "gl", 2) == 0 || std::strncmp(name, "egl", 3) == 0)
@@ -1195,6 +1209,7 @@ bool AArch64AbiRegistry::is_virtual_system_library(const std::string& soname) co
         "libandroid.so",
         "libjnigraphics.so",
         "libEGL.so",
+        "libvulkan.so",
         "libGLESv2.so",
         "libGLESv3.so", "libOpenSLES.so", "libaaudio.so",
         "libnativewindow.so", "libsync.so", "libnativehelper.so", "libicu.so",

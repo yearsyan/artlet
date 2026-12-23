@@ -1,5 +1,10 @@
 #include "graphics/host_egl.hpp"
 
+#if defined(__linux__)
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#endif
+
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #endif
@@ -15,6 +20,7 @@
 #include <thread>
 
 #include "graphics/host_gles_dispatch.hpp"
+#include "graphics/physical_egl.hpp"
 #include "graphics/hardware_buffer.hpp"
 #include "graphics/host_surface_registry.hpp"
 #include "platform/startup_trace.hpp"
@@ -32,6 +38,34 @@ constexpr uintptr_t kSyncHandleMask = 0x50000000u;
 
 constexpr int32_t kWindowFormatRgba8888 = 1;
 constexpr int32_t kWindowFormatRgbx8888 = 2;
+
+#if defined(__APPLE__)
+template <class Copy>
+bool read_pack_buffer(const HostGlesDispatch::CoreFns& gl, int w, int h, Copy copy) {
+    const auto bytes = static_cast<GLsizeiptr>(w) * h * 4;
+    // A client-memory read on ANGLE Metal can wait for work from another
+    // context while holding the share-group lock. Queue the copy on the GPU
+    // first, then finish our own commands before mapping the result.
+    if (!gl.genBuffers || !gl.deleteBuffers || !gl.bindBuffer || !gl.bufferData ||
+        !gl.mapBufferRange || !gl.unmapBuffer || !gl.finish) return false;
+    constexpr GLenum kGlStreamRead = 0x88E1;
+    constexpr GLbitfield kGlMapReadBit = 0x0001;
+    GLuint pbo = 0;
+    gl.genBuffers(1, &pbo);
+    if (!pbo) return false;
+    gl.bindBuffer(kGlPixelPackBuffer, pbo);
+    gl.bufferData(kGlPixelPackBuffer, bytes, nullptr, kGlStreamRead);
+    gl.readPixels(0, 0, w, h, kGlRgba, kGlUnsignedByte, nullptr);
+    gl.finish();
+    const auto* mapped = static_cast<const uint8_t*>(
+        gl.mapBufferRange(kGlPixelPackBuffer, 0, bytes, kGlMapReadBit));
+    if (mapped) copy(mapped);
+    const bool ok = mapped && gl.unmapBuffer(kGlPixelPackBuffer);
+    gl.bindBuffer(kGlPixelPackBuffer, 0);
+    gl.deleteBuffers(1, &pbo);
+    return ok;
+}
+#endif
 
 bool read_window_pixels(const HostGlesDispatch::CoreFns& gl, [[maybe_unused]] bool es3,
                         int32_t w, int32_t h, bool opaque_alpha, std::vector<uint8_t>& top_down) {
@@ -59,28 +93,7 @@ bool read_window_pixels(const HostGlesDispatch::CoreFns& gl, [[maybe_unused]] bo
     };
 
 #if defined(__APPLE__)
-    // A client-memory read on ANGLE Metal can wait for work from another
-    // context while holding the share-group lock. Queue the copy on the GPU
-    // first, then finish our own commands before mapping the result.
-    if (es3 && gl.genBuffers && gl.deleteBuffers && gl.bindBuffer && gl.bufferData &&
-        gl.mapBufferRange && gl.unmapBuffer && gl.finish) {
-        constexpr GLenum kGlStreamRead = 0x88E1;
-        constexpr GLbitfield kGlMapReadBit = 0x0001;
-        GLuint pbo = 0;
-        gl.genBuffers(1, &pbo);
-        if (!pbo) return false;
-        gl.bindBuffer(kGlPixelPackBuffer, pbo);
-        gl.bufferData(kGlPixelPackBuffer, top_down.size(), nullptr, kGlStreamRead);
-        gl.readPixels(0, 0, w, h, kGlRgba, kGlUnsignedByte, nullptr);
-        gl.finish();
-        const auto* mapped = static_cast<const uint8_t*>(
-            gl.mapBufferRange(kGlPixelPackBuffer, 0, top_down.size(), kGlMapReadBit));
-        if (mapped) copy(mapped);
-        const bool ok = mapped && gl.unmapBuffer(kGlPixelPackBuffer);
-        gl.bindBuffer(kGlPixelPackBuffer, 0);
-        gl.deleteBuffers(1, &pbo);
-        return ok;
-    }
+    if (es3) return read_pack_buffer(gl, w, h, copy);
     // ES2 fallback needs a completed resolve before reading a multisampled Pbuffer.
     if (gl.finish) gl.finish();
 #endif
@@ -90,33 +103,86 @@ bool read_window_pixels(const HostGlesDispatch::CoreFns& gl, [[maybe_unused]] bo
     return true;
 }
 
-}  // namespace
+bool read_guest_window(const HostGlesDispatch::CoreFns& gl, int client_ver, int w, int h,
+                       bool opaque_alpha, std::vector<uint8_t>& top_down) {
+    // Save GL framebuffer & pixel-pack state cleanly (ES2 vs ES3 aware).
+    bool is_es3 = client_ver >= 3;
+    // Mesa and ANGLE can return ES3 for an ES2 request. Use the actual
+    // version both for the pack-buffer path and for saving guest GL state.
+    if (!is_es3 && gl.getString) {
+        constexpr GLenum kGlVersion = 0x1F02;
+        const auto* version = reinterpret_cast<const char*>(gl.getString(kGlVersion));
+        is_es3 = version && std::strncmp(version, "OpenGL ES 3.", 12) == 0;
+    }
+    GLint prev_draw_fbo = 0;
+    GLint prev_read_fbo = 0;
+    GLint prev_default_read_buf = static_cast<GLint>(kGlBack);
+    GLint prev_pack_pbo = 0;
+    GLint prev_pack_align = 4;
+    GLint prev_pack_row_len = 0;
+    GLint prev_pack_skip_rows = 0;
+    GLint prev_pack_skip_pixels = 0;
 
-struct HostEglLayer::PhysEglFns {
-    EGLProc (*getProcAddress)(const char*) = nullptr;
-    const char* (*queryString)(void*, EGLint) = nullptr;
-    void* (*getDisplay)(void*) = nullptr;
-    void* (*getPlatformDisplayEXT)(EGLenum, void*, const EGLint*) = nullptr;
-    EGLBoolean (*initialize)(void*, EGLint*, EGLint*) = nullptr;
-    EGLBoolean (*bindAPI)(EGLenum) = nullptr;
-    EGLBoolean (*getConfigs)(void*, void**, EGLint, EGLint*) = nullptr;
-    EGLBoolean (*getConfigAttrib)(void*, void*, EGLint, EGLint*) = nullptr;
-    void* (*createPbufferSurface)(void*, void*, const EGLint*) = nullptr;
-    EGLBoolean (*destroySurface)(void*, void*) = nullptr;
-    void* (*createContext)(void*, void*, void*, const EGLint*) = nullptr;
-    EGLBoolean (*destroyContext)(void*, void*) = nullptr;
-    EGLBoolean (*makeCurrent)(void*, void*, void*, void*) = nullptr;
-    EGLBoolean (*releaseThread)(void) = nullptr;
-    EGLBoolean (*waitClient)(void) = nullptr;
-    EGLint (*getError)(void) = nullptr;
-    void* (*createImageKHR)(void*, void*, EGLenum, void*, const EGLint*) = nullptr;
-    EGLBoolean (*destroyImageKHR)(void*, void*) = nullptr;
-    void* (*createSyncKHR)(void*, EGLenum, const EGLint*) = nullptr;
-    EGLBoolean (*destroySyncKHR)(void*, void*) = nullptr;
-    EGLint (*clientWaitSyncKHR)(void*, void*, EGLint, EGLTime) = nullptr;
-    EGLBoolean (*getSyncAttribKHR)(void*, void*, EGLint, EGLint*) = nullptr;
-    EGLint (*waitSyncKHR)(void*, void*, EGLint) = nullptr;
-};
+    if (is_es3) {
+        gl.getIntegerv(kGlDrawFramebufferBinding, &prev_draw_fbo);
+        gl.getIntegerv(kGlReadFramebufferBinding, &prev_read_fbo);
+        gl.getIntegerv(kGlPixelPackBufferBinding, &prev_pack_pbo);
+        gl.getIntegerv(kGlPackRowLength, &prev_pack_row_len);
+        gl.getIntegerv(kGlPackSkipRows, &prev_pack_skip_rows);
+        gl.getIntegerv(kGlPackSkipPixels, &prev_pack_skip_pixels);
+    } else {
+        gl.getIntegerv(kGlFramebufferBinding, &prev_draw_fbo);
+        prev_read_fbo = prev_draw_fbo;
+    }
+    gl.getIntegerv(kGlPackAlignment, &prev_pack_align);
+
+    if (is_es3) {
+        if (prev_read_fbo != 0) gl.bindFramebuffer(kGlReadFramebuffer, 0);
+        // GL_READ_BUFFER is per-FBO state in ES 3.0; save and restore default FBO 0's own value
+        // while FBO 0 is bound so neither FBO 0 nor a custom FBO's read buffer is clobbered.
+        // Mesa Pbuffers can report GL_FRONT, which GLES cannot set explicitly.
+        // Only override GL_NONE. Leave an already readable buffer selected.
+        gl.getIntegerv(kGlReadBuffer, &prev_default_read_buf);
+        if (gl.readBuffer && prev_default_read_buf == 0) {
+            gl.readBuffer(kGlBack);
+        }
+        if (gl.bindBuffer && prev_pack_pbo != 0) gl.bindBuffer(kGlPixelPackBuffer, 0);
+        if (prev_pack_row_len != 0) gl.pixelStorei(kGlPackRowLength, 0);
+        if (prev_pack_skip_rows != 0) gl.pixelStorei(kGlPackSkipRows, 0);
+        if (prev_pack_skip_pixels != 0) gl.pixelStorei(kGlPackSkipPixels, 0);
+    } else {
+        if (prev_draw_fbo != 0) gl.bindFramebuffer(kGlFramebuffer, 0);
+    }
+    if (prev_pack_align != 4) gl.pixelStorei(kGlPackAlignment, 4);
+
+    const size_t row_bytes = static_cast<size_t>(w) * 4u;
+    top_down.resize(row_bytes * static_cast<size_t>(h));
+    const bool read_ok = read_window_pixels(gl, is_es3, w, h, opaque_alpha, top_down);
+
+    // Restore saved GL state in exact reverse order.
+    if (prev_pack_align != 4) gl.pixelStorei(kGlPackAlignment, prev_pack_align);
+    if (is_es3) {
+        if (prev_pack_skip_pixels != 0) gl.pixelStorei(kGlPackSkipPixels, prev_pack_skip_pixels);
+        if (prev_pack_skip_rows != 0) gl.pixelStorei(kGlPackSkipRows, prev_pack_skip_rows);
+        if (prev_pack_row_len != 0) gl.pixelStorei(kGlPackRowLength, prev_pack_row_len);
+        if (gl.bindBuffer && prev_pack_pbo != 0) {
+            gl.bindBuffer(kGlPixelPackBuffer, static_cast<GLuint>(prev_pack_pbo));
+        }
+        if (gl.readBuffer && prev_default_read_buf == 0) {
+            gl.readBuffer(static_cast<GLenum>(prev_default_read_buf));
+        }
+        if (prev_read_fbo != 0) {
+            gl.bindFramebuffer(kGlReadFramebuffer, static_cast<GLuint>(prev_read_fbo));
+        }
+    } else {
+        if (prev_draw_fbo != 0) {
+            gl.bindFramebuffer(kGlFramebuffer, static_cast<GLuint>(prev_draw_fbo));
+        }
+    }
+    return read_ok;
+}
+
+}  // namespace
 
 struct HostEglLayer::VirtualConfig {
     EGLConfig logical_handle = nullptr;
@@ -164,11 +230,18 @@ struct HostEglLayer::ContextRecord {
     EGLint config_id = 0;
     EGLint client_version = 2;
     EGLenum client_api = kEglOpenglEsApi;
+    bool prefer_pixels = false;
+    bool driver_checked = false;
+    GlesWorkarounds rules;
     uint32_t bound_threads = 0;
     bool pending_destroy = false;
 };
 
 struct HostEglLayer::SurfaceRecord {
+    ~SurfaceRecord() {
+        if (host_surface_id) HostSurfaceRegistry::instance().replace_producer(host_surface_id, this, nullptr);
+    }
+
     EGLSurface handle = nullptr;
     void* phys_pbuffer = nullptr;
     void* phys_config = nullptr;
@@ -185,11 +258,13 @@ struct HostEglLayer::SurfaceRecord {
     EGLint gl_colorspace = kEglGlColorspaceLinear;
     int64_t presentation_time_ns = 0;
     std::shared_ptr<SwapState> pacing;
+    std::shared_ptr<GlesFrameCopier> copier;
     uint32_t bound_count = 0;
     bool pending_destroy = false;
 };
 
 struct HostEglLayer::ThreadEglState {
+    GlesWorkarounds rules;
     EGLint last_error = kEglSuccess;
     EGLenum bound_api = kEglOpenglEsApi;
     EGLDisplay current_display = nullptr;
@@ -252,6 +327,9 @@ bool HostEglLayer::ensure_physical_display_locked() {
         !load_egl("eglCreateContext", &fns_->createContext) ||
         !load_egl("eglDestroyContext", &fns_->destroyContext) ||
         !load_egl("eglMakeCurrent", &fns_->makeCurrent) ||
+        !load_egl("eglGetCurrentDisplay", &fns_->getCurrentDisplay) ||
+        !load_egl("eglGetCurrentContext", &fns_->getCurrentContext) ||
+        !load_egl("eglGetCurrentSurface", &fns_->getCurrentSurface) ||
         !load_egl("eglReleaseThread", &fns_->releaseThread) ||
         !load_egl("eglWaitClient", &fns_->waitClient) ||
         !load_egl("eglGetError", &fns_->getError)) {
@@ -271,8 +349,7 @@ bool HostEglLayer::ensure_physical_display_locked() {
     if (fns_->getPlatformDisplayEXT) {
         // Metal exposes ES 3.0. ANGLE over a local Vulkan ICD can provide
         // ES 3.1 for guest pbuffers without changing HWUI's Metal display.
-        const auto* backend = std::getenv("ARTLET_ANGLE_BACKEND");
-        const bool vulkan = backend ? std::strcmp(backend, "vulkan") == 0 : required_gles_ >= 0x30001;
+        const bool vulkan = GraphicsPolicy::instance().use_angle_vulkan(required_gles_);
         if (vulkan && !std::getenv("VK_DRIVER_FILES") && !std::getenv("VK_ICD_FILENAMES")) {
             // Homebrew's ICD directory isn't searched by every bundled Vulkan loader.
             constexpr auto icd = "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json";
@@ -280,12 +357,13 @@ bool HostEglLayer::ensure_physical_display_locked() {
         }
         if (vulkan)
             std::fprintf(stderr, "[Artlet][EGL] guest ANGLE Vulkan, required GLES=0x%x\n", required_gles_);
-        const EGLint attrs[] = {0x3203, vulkan ? 0x3450 : 0x3489, 0x3038};
-        phys_display_ = fns_->getPlatformDisplayEXT(0x3202, nullptr, attrs);
+        const EGLint attrs[] = {kPlatformTypeAngle,
+                                vulkan ? kPlatformTypeVulkanAngle : kPlatformTypeMetalAngle, kEglNone};
+        phys_display_ = fns_->getPlatformDisplayEXT(kPlatformAngle, nullptr, attrs);
     }
 #endif
     const char* client_exts = fns_->queryString(nullptr, kEglExtensions);
-    if (client_exts && std::strstr(client_exts, "EGL_MESA_platform_surfaceless") &&
+    if (!phys_display_ && client_exts && std::strstr(client_exts, "EGL_MESA_platform_surfaceless") &&
         fns_->getPlatformDisplayEXT) {
         phys_display_ =
             fns_->getPlatformDisplayEXT(kEglPlatformSurfacelessMesa, nullptr, nullptr);
@@ -317,7 +395,13 @@ bool HostEglLayer::ensure_physical_display_locked() {
                 " EGL_ANDROID_get_native_client_buffer EGL_ANDROID_image_native_buffer";
     }
     if (fns_->createSyncKHR && fns_->destroySyncKHR && fns_->clientWaitSyncKHR) {
-        exts += " EGL_KHR_fence_sync EGL_KHR_wait_sync";
+        exts += " EGL_KHR_fence_sync";
+        if (fns_->waitSyncKHR) exts += " EGL_KHR_wait_sync";
+        const auto* physical = fns_->queryString(phys_display_, kEglExtensions);
+        if (physical && std::strstr(physical, "EGL_ANDROID_native_fence_sync") &&
+            load_egl("eglDupNativeFenceFDANDROID", &fns_->dupNativeFenceFDANDROID)) {
+            exts += " EGL_ANDROID_native_fence_sync";
+        }
     }
     advertised_extensions_ = std::move(exts);
 
@@ -916,9 +1000,14 @@ EGLSurface HostEglLayer::egl_create_window_surface(EGLDisplay dpy,
     rec->config = vc->logical_handle;
     rec->config_id = vc->config_id;
     rec->is_window = true;
-    rec->pacing = std::make_shared<SwapState>();
-    rec->opaque_alpha = (vc->alpha_size == 0);
+    if (!HostSurfaceRegistry::instance().replace_producer(host_surface_id, nullptr, rec.get())) {
+        set_error(kEglBadAlloc);
+        return nullptr;
+    }
     rec->host_surface_id = host_surface_id;
+    rec->pacing = std::make_shared<SwapState>();
+    rec->copier = std::make_shared<GlesFrameCopier>(*fns_, phys_display_, rec->phys_config);
+    rec->opaque_alpha = (vc->alpha_size == 0);
     rec->native_window = win;
     rec->gl_colorspace = colorspace;
     if (!recreate_window_pbuffer_locked(*rec, w, h)) {
@@ -1159,6 +1248,7 @@ EGLBoolean HostEglLayer::egl_release_thread() {
             const EGLSurface old_read = st.current_read;
             st.current_display = nullptr;
             st.current_context = nullptr;
+            st.rules = {};
             st.current_draw = nullptr;
             st.current_read = nullptr;
 
@@ -1415,6 +1505,21 @@ EGLBoolean HostEglLayer::egl_make_current(EGLDisplay dpy,
     st.current_draw = draw;
     st.current_read = read;
 
+    if (new_ctx && !new_ctx->driver_checked) {
+        const auto get = HostGlesDispatch::instance().core().getString;
+        const auto query = [get](GLenum key) {
+            const auto* value = get ? reinterpret_cast<const char*>(get(key)) : nullptr;
+            return value ? value : "";
+        };
+        renderer_ = query(0x1f01);  // GL_RENDERER
+        version_ = query(0x1f02);   // GL_VERSION
+        const auto* extensions = renderer_.starts_with("ANGLE") ? query(0x1f03) : "";
+        rules_ = GraphicsPolicy::instance().workarounds(renderer_, version_, extensions);
+        new_ctx->rules = rules_;
+        new_ctx->driver_checked = true;
+    }
+    st.rules = new_ctx ? new_ctx->rules : GlesWorkarounds{};
+
     if (old_ctx) {
         auto it = contexts_.find(old_ctx);
         if (it != contexts_.end() && it->second) {
@@ -1506,6 +1611,7 @@ EGLBoolean HostEglLayer::egl_swap_buffers(EGLDisplay dpy, EGLSurface surface) {
     bool need_temp_rebind = false;
     EGLint swap_interval = 1;
     std::shared_ptr<SwapState> pacing;
+    std::shared_ptr<GlesFrameCopier> copier;
 
     auto& st = tls();
     {
@@ -1542,6 +1648,7 @@ EGLBoolean HostEglLayer::egl_swap_buffers(EGLDisplay dpy, EGLSurface surface) {
         phys_dpy = phys_display_;
         swap_interval = surf.swap_interval;
         pacing = surf.pacing;
+        if (!cit->second->prefer_pixels) copier = surf.copier;
 
         if (st.current_read != surface && st.current_read != nullptr) {
             auto rit = surfaces_.find(st.current_read);
@@ -1564,96 +1671,36 @@ EGLBoolean HostEglLayer::egl_swap_buffers(EGLDisplay dpy, EGLSurface surface) {
     static startup::First first_swap;
     first_swap.mark("guest_swap_begin");
 
-    // If draw != read surface, temporarily bind (draw, draw) so glReadPixels reads from draw.
-    if (need_temp_rebind && fns_ && fns_->makeCurrent) {
-        fns_->makeCurrent(phys_dpy, phys_draw_pb, phys_draw_pb, phys_ctx);
+    auto& registry = HostSurfaceRegistry::instance();
+    std::shared_ptr<ahb::Buffer> frame;
+    const auto* fallback = registry.layer_fallback(host_surface_id, BufferProducer::Gles);
+    if (copier && !fallback && !copier->capture(phys_draw_pb, w, h, frame)) {
+        return set_error(kEglBadAccess);
     }
-
-    // Save GL framebuffer & pixel-pack state cleanly (ES2 vs ES3 aware).
-    bool is_es3 = client_ver >= 3;
-    // Mesa and ANGLE can return ES3 for an ES2 request. Use the actual
-    // version both for the pack-buffer path and for saving guest GL state.
-    if (!is_es3 && gl.getString) {
-        constexpr GLenum kGlVersion = 0x1F02;
-        const auto* version = reinterpret_cast<const char*>(gl.getString(kGlVersion));
-        is_es3 = version && std::strncmp(version, "OpenGL ES 3.", 12) == 0;
-    }
-    GLint prev_draw_fbo = 0;
-    GLint prev_read_fbo = 0;
-    GLint prev_default_read_buf = static_cast<GLint>(kGlBack);
-    GLint prev_pack_pbo = 0;
-    GLint prev_pack_align = 4;
-    GLint prev_pack_row_len = 0;
-    GLint prev_pack_skip_rows = 0;
-    GLint prev_pack_skip_pixels = 0;
-
-    if (is_es3) {
-        gl.getIntegerv(kGlDrawFramebufferBinding, &prev_draw_fbo);
-        gl.getIntegerv(kGlReadFramebufferBinding, &prev_read_fbo);
-        gl.getIntegerv(kGlPixelPackBufferBinding, &prev_pack_pbo);
-        gl.getIntegerv(kGlPackRowLength, &prev_pack_row_len);
-        gl.getIntegerv(kGlPackSkipRows, &prev_pack_skip_rows);
-        gl.getIntegerv(kGlPackSkipPixels, &prev_pack_skip_pixels);
+    if (frame) {
+        if (!registry.publish_buffer(host_surface_id, std::move(frame), opaque_alpha,
+                                     BufferProducer::Gles, pres_time_ns))
+            return set_error(kEglBadNativeWindow);
     } else {
-        gl.getIntegerv(kGlFramebufferBinding, &prev_draw_fbo);
-        prev_read_fbo = prev_draw_fbo;
-    }
-    gl.getIntegerv(kGlPackAlignment, &prev_pack_align);
+        // Readback is still required for SurfaceTexture, software UI and older packs.
+        if (need_temp_rebind && !fns_->makeCurrent(phys_dpy, phys_draw_pb, phys_draw_pb, phys_ctx))
+            return set_error(kEglBadAccess);
 
-    if (is_es3) {
-        if (prev_read_fbo != 0) gl.bindFramebuffer(kGlReadFramebuffer, 0);
-        // GL_READ_BUFFER is per-FBO state in ES 3.0; save and restore default FBO 0's own value
-        // while FBO 0 is bound so neither FBO 0 nor a custom FBO's read buffer is clobbered.
-        // Mesa Pbuffers can report GL_FRONT, which GLES cannot set explicitly.
-        // Only override GL_NONE. Leave an already readable buffer selected.
-        gl.getIntegerv(kGlReadBuffer, &prev_default_read_buf);
-        if (gl.readBuffer && prev_default_read_buf == 0) {
-            gl.readBuffer(kGlBack);
-        }
-        if (gl.bindBuffer && prev_pack_pbo != 0) gl.bindBuffer(kGlPixelPackBuffer, 0);
-        if (prev_pack_row_len != 0) gl.pixelStorei(kGlPackRowLength, 0);
-        if (prev_pack_skip_rows != 0) gl.pixelStorei(kGlPackSkipRows, 0);
-        if (prev_pack_skip_pixels != 0) gl.pixelStorei(kGlPackSkipPixels, 0);
-    } else {
-        if (prev_draw_fbo != 0) gl.bindFramebuffer(kGlFramebuffer, 0);
-    }
-    if (prev_pack_align != 4) gl.pixelStorei(kGlPackAlignment, 4);
+        std::vector<uint8_t> top_down;
+        const bool read_ok = read_guest_window(gl, client_ver, w, h, opaque_alpha, top_down);
+        if (need_temp_rebind && !fns_->makeCurrent(phys_dpy, phys_draw_pb, phys_read_pb, phys_ctx))
+            return set_error(kEglBadAccess);
 
-    const size_t row_bytes = static_cast<size_t>(w) * 4u;
-    std::vector<uint8_t> top_down(row_bytes * static_cast<size_t>(h));
-    const bool read_ok = read_window_pixels(gl, is_es3, w, h, opaque_alpha, top_down);
+        if (!read_ok) return set_error(kEglBadAlloc);
+        static startup::First first_readback;
+        first_readback.mark("guest_readback_ready");
 
-    // Restore saved GL state in exact reverse order.
-    if (prev_pack_align != 4) gl.pixelStorei(kGlPackAlignment, prev_pack_align);
-    if (is_es3) {
-        if (prev_pack_skip_pixels != 0) gl.pixelStorei(kGlPackSkipPixels, prev_pack_skip_pixels);
-        if (prev_pack_skip_rows != 0) gl.pixelStorei(kGlPackSkipRows, prev_pack_skip_rows);
-        if (prev_pack_row_len != 0) gl.pixelStorei(kGlPackRowLength, prev_pack_row_len);
-        if (gl.bindBuffer && prev_pack_pbo != 0) {
-            gl.bindBuffer(kGlPixelPackBuffer, static_cast<GLuint>(prev_pack_pbo));
+        if (!registry.publish_rgba(
+                host_surface_id, top_down.data(), w, h, w * 4, pres_time_ns)) {
+            return set_error(kEglBadNativeWindow);
         }
-        if (gl.readBuffer && prev_default_read_buf == 0) {
-            gl.readBuffer(static_cast<GLenum>(prev_default_read_buf));
-        }
-        if (prev_read_fbo != 0) {
-            gl.bindFramebuffer(kGlReadFramebuffer, static_cast<GLuint>(prev_read_fbo));
-        }
-    } else {
-        if (prev_draw_fbo != 0) {
-            gl.bindFramebuffer(kGlFramebuffer, static_cast<GLuint>(prev_draw_fbo));
-        }
-    }
-    if (need_temp_rebind && fns_ && fns_->makeCurrent) {
-        fns_->makeCurrent(phys_dpy, phys_draw_pb, phys_read_pb, phys_ctx);
-    }
-
-    if (!read_ok) return set_error(kEglBadAlloc);
-    static startup::First first_readback;
-    first_readback.mark("guest_readback_ready");
-
-    if (!HostSurfaceRegistry::instance().publish_rgba(
-            host_surface_id, top_down.data(), w, h, static_cast<int32_t>(row_bytes), pres_time_ns)) {
-        return set_error(kEglBadNativeWindow);
+        if (!fallback) fallback = copier ? "image_copy_failed" : "mesa_d3d12_shadow";
+        registry.record_gles_readback(fallback);
     }
 
     // Check for dynamic window surface resize after swap and update backing Pbuffer if needed.
@@ -1726,7 +1773,7 @@ EGLImage HostEglLayer::egl_create_image_khr(EGLDisplay dpy,
     constexpr EGLenum native_buffer_android = 0x3140;
     if (target == native_buffer_android) {
         auto* b = static_cast<ahb::Buffer*>(buffer);
-        if (ctx || !ahb::can_sample(b)) {
+        if (ctx || !ahb::can_image(b)) {
             set_error(ctx ? kEglBadContext : kEglBadParameter);
             return nullptr;
         }
@@ -1863,11 +1910,28 @@ EGLint HostEglLayer::egl_wait_sync_khr(EGLDisplay dpy, EGLSync sync, EGLint flag
         return kEglFalse;
     }
     if (fns_ && fns_->waitSyncKHR) {
-        set_error(kEglSuccess);
-        return fns_->waitSyncKHR(phys_display_, it->second, flags);
+        auto result = fns_->waitSyncKHR(phys_display_, it->second, flags);
+        set_error(result == kEglTrue ? kEglSuccess : fns_->getError());
+        return result;
     }
-    set_error(kEglSuccess);
-    return kEglTrue;
+    set_error(kEglBadMatch);
+    return kEglFalse;
+}
+
+EGLint HostEglLayer::egl_dup_native_fence_fd(EGLDisplay dpy, EGLSync sync) {
+    std::lock_guard guard(mu_);
+    if (!validate_display_locked(dpy, true)) {
+        set_error(kEglBadDisplay);
+        return -1;
+    }
+    auto it = syncs_.find(sync);
+    if (it == syncs_.end() || !fns_->dupNativeFenceFDANDROID) {
+        set_error(kEglBadParameter);
+        return -1;
+    }
+    int fd = fns_->dupNativeFenceFDANDROID(phys_display_, it->second);
+    set_error(fd < 0 ? fns_->getError() : kEglSuccess);
+    return fd;
 }
 
 EGLProc HostEglLayer::egl_get_proc_address(const char* procname) {
@@ -1919,6 +1983,9 @@ EGLProc HostEglLayer::egl_get_proc_address(const char* procname) {
         }
         if (std::strcmp(procname, "eglGetNativeClientBufferANDROID") == 0) {
             return reinterpret_cast<EGLProc>(&artlet_eglGetNativeClientBufferANDROID);
+        }
+        if (std::strcmp(procname, "eglDupNativeFenceFDANDROID") == 0) {
+            return reinterpret_cast<EGLProc>(&artlet_eglDupNativeFenceFDANDROID);
         }
         if (std::strcmp(procname, "eglGetPlatformDisplay") == 0) {
             return reinterpret_cast<EGLProc>(&artlet_eglGetPlatformDisplay);
@@ -1978,6 +2045,195 @@ std::shared_ptr<ahb::Buffer> HostEglLayer::native_buffer(EGLImage image) const {
     return it == buffer_images_.end() ? nullptr : it->second;
 }
 
+bool HostEglLayer::use_window_display(EGLDisplay display) {
+    std::lock_guard guard(mu_);
+    if (!display || (phys_loaded_ && phys_display_ != display)) return false;
+    phys_display_ = display;
+    return ensure_physical_display_locked() && fns_->destroyImageKHR &&
+           fns_->destroySyncKHR && fns_->clientWaitSyncKHR;
+}
+
+std::shared_ptr<ahb::Buffer> HostEglLayer::adopt_window_image(
+        EGLDisplay display, EGLImage image, EGLSync sync, uint32_t width, uint32_t height) {
+    // The window display was selected at startup. Consume both handles
+    // even if wrapping the image fails and HWUI must publish RGBA instead.
+    auto ref = std::shared_ptr<void>(image, [display, destroy = fns_->destroyImageKHR](void* p) {
+        destroy(display, p);
+    });
+    auto* buffer = ahb::adopt_image(width, height, std::move(ref));
+    if (sync) {
+        auto ready = std::shared_ptr<void>(sync, [display, destroy = fns_->destroySyncKHR](void* p) {
+            destroy(display, p);
+        });
+        if (buffer) attach_image_fence(buffer, *fns_, display, ready);
+    }
+    return {buffer, ahb::release};
+}
+
+std::shared_ptr<void> HostEglLayer::import_buffer_image(const ahb::ExternalImage& source) {
+    std::lock_guard guard(mu_);
+    if (!ensure_physical_display_locked() || !fns_->createImageKHR || !fns_->destroyImageKHR)
+        return {};
+    auto dpy = phys_display_;
+    const char* extensions = fns_->queryString(dpy, kEglExtensions);
+    if (!extensions) return {};
+    void* image = nullptr;
+#if defined(__APPLE__)
+    if (!source.metal_texture || !std::strstr(extensions, "EGL_ANGLE_metal_texture_client_buffer"))
+        return {};
+    constexpr EGLenum kMetalTextureAngle = 0x34a7;
+    image = fns_->createImageKHR(dpy, nullptr, kMetalTextureAngle, source.metal_texture, nullptr);
+#elif defined(__linux__)
+    if (source.fd < 0 || !std::strstr(extensions, "EGL_EXT_image_dma_buf_import_modifiers"))
+        return {};
+    constexpr EGLint kAbgr8888 = 0x34324241;  // DRM_FORMAT_ABGR8888 (RGBA byte order)
+    const EGLint attrs[] = {
+        EGL_WIDTH, EGLint(source.width), EGL_HEIGHT, EGLint(source.height),
+        EGL_LINUX_DRM_FOURCC_EXT, kAbgr8888, EGL_DMA_BUF_PLANE0_FD_EXT, source.fd,
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGLint(source.offset),
+        EGL_DMA_BUF_PLANE0_PITCH_EXT, EGLint(source.stride),
+        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0, EGL_NONE};
+    image = fns_->createImageKHR(dpy, nullptr, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
+#endif
+    if (!image) return {};
+    return {image, [dpy, destroy = fns_->destroyImageKHR](void* value) { destroy(dpy, value); }};
+}
+
+bool HostEglLayer::ensure_transfer_context_locked(EGLConfig config) {
+    auto& egl = *fns_;
+    const auto dpy = phys_display_;
+    if (!transfer_context_) {
+#ifdef __APPLE__
+        // Metal storage can be private. Download through an ES3 pack buffer.
+        const EGLint attrs[] = {kEglContextClientVersion, 3, kEglNone};
+#else
+        const EGLint attrs[] = {kEglContextClientVersion, 2, kEglNone};
+#endif
+        transfer_context_ = egl.createContext(dpy, config, nullptr, attrs);
+        if (!transfer_context_) return false;
+    }
+    if (!transfer_surface_) {
+        const EGLint attrs[] = {kEglWidth, 1, kEglHeight, 1, kEglNone};
+        transfer_surface_ = egl.createPbufferSurface(dpy, config, attrs);
+        if (!transfer_surface_) return false;
+    }
+    return true;
+}
+
+#ifdef __APPLE__
+// ANGLE's Metal client wait needs a current context on the producer
+// display. A legacy drawable may acquire from the UI thread without one.
+bool HostEglLayer::wait_image_fence(EGLDisplay dpy, EGLSync fence) {
+    std::lock_guard transfer(transfer_mu_);
+    EGLConfig config;
+    {
+        std::lock_guard guard(mu_);
+        if (!phys_ready_ || phys_display_ != dpy || configs_.empty()) return false;
+        config = configs_.front().phys_config;
+    }
+    if (!ensure_transfer_context_locked(config)) return false;
+    auto& egl = *fns_;
+    const auto prev = egl.getCurrentContext();
+    const auto display = egl.getCurrentDisplay();
+    const auto draw = egl.getCurrentSurface(kEglDraw);
+    const auto read = egl.getCurrentSurface(kEglRead);
+    if (!egl.makeCurrent(dpy, transfer_surface_, transfer_surface_, transfer_context_)) return false;
+    constexpr EGLint kSatisfied = 0x30f6;
+    const bool ready = egl.clientWaitSyncKHR(dpy, fence, 0, ~EGLTime{0}) == kSatisfied;
+    return egl.makeCurrent(prev ? display : dpy, draw, read, prev) && ready;
+}
+#endif
+
+bool HostEglLayer::transfer_buffer(std::shared_ptr<void>& image, int width, int height,
+                                   void* pixels, bool upload) {
+    // The physical display outlives logical eglTerminate. Never hold the guest
+    // registry lock across a GPU wait or disturb guest FBO / pixel-store state.
+    std::lock_guard transfer(transfer_mu_);
+    EGLConfig config;
+    {
+        std::lock_guard guard(mu_);
+        if (!phys_ready_ || !fns_->createImageKHR || !fns_->destroyImageKHR) return false;
+        config = configs_.front().phys_config;
+    }
+    auto& egl = *fns_;
+    const auto dpy = phys_display_;
+    auto& driver = HostGlesDispatch::instance();
+    const auto& gl = driver.core();
+    if (!gl.eglImageTargetTexture2DOES || !gl.genTextures || !gl.deleteTextures ||
+        !gl.bindTexture || !gl.texImage2D || !gl.texSubImage2D || !gl.readPixels ||
+        !gl.bindFramebuffer || !gl.finish || !gl.getError) return false;
+    auto own = [dpy, destroy = egl.destroyImageKHR](void* handle) {
+        return std::shared_ptr<void>(handle, [dpy, destroy](void* value) {
+            if (value) destroy(dpy, value);
+        });
+    };
+#ifdef __APPLE__
+    if (!image && upload) {
+        const auto* ext = egl.queryString(dpy, kEglExtensions);
+        if (ext && std::strstr(ext, "EGL_ANGLE_metal_texture_client_buffer")) {
+            image = own(ahb::create_metal_image(dpy, egl.createImageKHR, width, height, pixels));
+            return image != nullptr;
+        }
+    }
+#endif
+    if (!ensure_transfer_context_locked(config)) return false;
+    const auto prev = egl.getCurrentContext();
+    const auto display = egl.getCurrentDisplay();
+    const auto draw = egl.getCurrentSurface(kEglDraw);
+    const auto read = egl.getCurrentSurface(kEglRead);
+    if (!egl.makeCurrent(dpy, transfer_surface_, transfer_surface_, transfer_context_)) return false;
+    GLuint tex = 0;
+    gl.genTextures(1, &tex);
+    gl.bindTexture(kGlTexture2D, tex);
+    bool ok = tex != 0;
+    if (!image && upload) {
+        gl.texImage2D(kGlTexture2D, 0, kGlRgba, width, height, 0, kGlRgba, kGlUnsignedByte, pixels);
+        const EGLint attrs[] = {kEglImagePreservedKhr, kEglTrue, kEglNone};
+        image = own(egl.createImageKHR(dpy, transfer_context_, kEglGlTexture2DKhr,
+                                      reinterpret_cast<void*>(uintptr_t(tex)), attrs));
+        ok = ok && image != nullptr;
+    } else if (image) {
+        gl.eglImageTargetTexture2DOES(kGlTexture2D, image.get());
+        if (upload) {
+            gl.texSubImage2D(kGlTexture2D, 0, 0, 0, width, height, kGlRgba, kGlUnsignedByte, pixels);
+        } else {
+            auto gen = reinterpret_cast<void (*)(GLsizei, GLuint*)>(driver.resolve_proc("glGenFramebuffers"));
+            auto del = reinterpret_cast<void (*)(GLsizei, const GLuint*)>(driver.resolve_proc("glDeleteFramebuffers"));
+            auto attach = reinterpret_cast<void (*)(GLenum, GLenum, GLenum, GLuint, GLint)>(
+                driver.resolve_proc("glFramebufferTexture2D"));
+            auto status = reinterpret_cast<GLenum (*)(GLenum)>(driver.resolve_proc("glCheckFramebufferStatus"));
+            ok = ok && gen && del && attach && status;
+            if (ok) {
+                GLuint fb = 0;
+                gen(1, &fb);
+                gl.bindFramebuffer(kGlFramebuffer, fb);
+                attach(kGlFramebuffer, 0x8ce0, kGlTexture2D, tex, 0);
+                ok = fb && status(kGlFramebuffer) == 0x8cd5;
+                if (ok) {
+#ifdef __APPLE__
+                    ok = read_pack_buffer(gl, width, height, [&](const uint8_t* bytes) {
+                        std::memcpy(pixels, bytes, size_t(width) * height * 4);
+                    });
+#else
+                    gl.readPixels(0, 0, width, height, kGlRgba, kGlUnsignedByte, pixels);
+#endif
+                }
+                gl.bindFramebuffer(kGlFramebuffer, 0);
+                del(1, &fb);
+            }
+        }
+    } else {
+        ok = false;
+    }
+    // Synchronous unlock returns -1. All previously bound siblings must see
+    // the new pixels before we hand ownership back to a different context.
+    if (upload) gl.finish();
+    gl.deleteTextures(1, &tex);
+    ok = gl.getError() == kGlNoError && ok;
+    if (!egl.makeCurrent(prev ? display : dpy, draw, read, prev)) return false;
+    return ok;
+}
+
 void* HostEglLayer::resolve_physical_image(EGLImage image) const {
     if (!image) return nullptr;
     std::lock_guard<std::mutex> lock(mu_);
@@ -2014,6 +2270,18 @@ int32_t HostEglLayer::current_context_client_version() const {
     return (it != contexts_.end() && it->second) ? it->second->client_version : 0;
 }
 
+GlesWorkarounds HostEglLayer::current_workarounds() {
+    return tls().rules;
+}
+
+void HostEglLayer::prefer_pixel_swaps() {
+    std::lock_guard lock(mu_);
+    const auto it = contexts_.find(tls().current_context);
+    if (it == contexts_.end() || it->second->prefer_pixels) return;
+    it->second->prefer_pixels = true;
+    std::fprintf(stderr, "[Artlet][GLES] Mesa D3D12 shadow rendering: using pixel swaps for this context\n");
+}
+
 void* HostEglLayer::current_logical_context() const {
     return tls().current_context;
 }
@@ -2021,6 +2289,9 @@ void* HostEglLayer::current_logical_context() const {
 HostEglStats HostEglLayer::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
     HostEglStats s{};
+    s.renderer = renderer_;
+    s.version = version_;
+    s.rules = rules_;
     s.live_displays = (default_display_ && default_display_->init_count > 0) ? 1u : 0u;
     s.live_contexts = contexts_.size();
     s.live_surfaces = surfaces_.size();
@@ -2311,15 +2582,18 @@ EGLBoolean artlet_eglGetSyncAttribKHR(EGLDisplay dpy,
 EGLint artlet_eglWaitSyncKHR(EGLDisplay dpy, EGLSync sync, EGLint flags) {
     return HostEglLayer::instance().egl_wait_sync_khr(dpy, sync, flags);
 }
+EGLint artlet_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSync sync) {
+    return HostEglLayer::instance().egl_dup_native_fence_fd(dpy, sync);
+}
 EGLClientBuffer artlet_eglGetNativeClientBufferANDROID(const void* buffer) {
-    return ahb::can_sample(static_cast<const ahb::Buffer*>(buffer)) ? const_cast<void*>(buffer) : nullptr;
+    return ahb::can_image(static_cast<const ahb::Buffer*>(buffer)) ? const_cast<void*>(buffer) : nullptr;
 }
 EGLProc artlet_eglGetProcAddress(const char* procname) {
     return HostEglLayer::instance().egl_get_proc_address(procname);
 }
 void artlet_glEGLImageTargetTexture2DOES(uint32_t target, void* image) {
     if (auto b = HostEglLayer::instance().native_buffer(image)) {
-        ahb::upload_texture(b.get(), target);
+        ahb::bind_image(b.get(), target, false);
         return;
     }
     auto* fn = HostGlesDispatch::instance().core().eglImageTargetTexture2DOES;
@@ -2327,7 +2601,10 @@ void artlet_glEGLImageTargetTexture2DOES(uint32_t target, void* image) {
     fn(target, HostEglLayer::instance().resolve_physical_image(image));
 }
 void artlet_glEGLImageTargetRenderbufferStorageOES(uint32_t target, void* image) {
-    if (HostEglLayer::instance().native_buffer(image)) return;  // No GPU_FRAMEBUFFER allocations.
+    if (auto b = HostEglLayer::instance().native_buffer(image)) {
+        ahb::bind_image(b.get(), target, true);
+        return;
+    }
     using Fn = void (*)(GLenum, void*);
     auto* fn = reinterpret_cast<Fn>(
         HostGlesDispatch::instance().resolve_proc("glEGLImageTargetRenderbufferStorageOES"));

@@ -10,11 +10,13 @@
 #include <vector>
 
 #include "graphics/gfx_export.hpp"
+#include "graphics/graphics_policy.hpp"
 #include "graphics/swap_timeline.hpp"
 
 namespace artlet::gfx {
 
-namespace ahb { struct Buffer; }
+struct PhysEglFns;
+namespace ahb { struct Buffer; struct ExternalImage; }
 
 // Portable Khronos EGL 1.5 ABI types (exact ABI match with Android NDK & Linux libEGL).
 using EGLBoolean = uint32_t;
@@ -125,6 +127,9 @@ constexpr EGLint kEglGlColorspaceSrgb = 0x3089;
 constexpr EGLint kEglGlColorspaceLinear = 0x308A;
 
 struct HostEglStats {
+    std::string renderer;
+    std::string version;
+    GlesWorkarounds rules;
     uint64_t live_displays = 0;
     uint64_t live_contexts = 0;
     uint64_t live_surfaces = 0;
@@ -231,6 +236,7 @@ public:
                                        EGLint attribute,
                                        EGLint* value);
     EGLint egl_wait_sync_khr(EGLDisplay dpy, EGLSync sync, EGLint flags);
+    EGLint egl_dup_native_fence_fd(EGLDisplay dpy, EGLSync sync);
 
     EGLProc egl_get_proc_address(const char* procname);
 
@@ -239,8 +245,20 @@ public:
     void destroy_physical_image(void* phys_image);
     void* resolve_physical_image(EGLImage image) const;
     std::shared_ptr<ahb::Buffer> native_buffer(EGLImage image) const;
+    bool use_window_display(EGLDisplay display);
+    std::shared_ptr<ahb::Buffer> adopt_window_image(EGLDisplay display, EGLImage image, EGLSync sync,
+                                                    uint32_t width, uint32_t height);
+    std::shared_ptr<void> import_buffer_image(const ahb::ExternalImage&);
+    // One isolated context for CPU access, including threads without a guest context.
+#ifdef __APPLE__
+    bool wait_image_fence(EGLDisplay display, EGLSync fence);
+#endif
+    bool transfer_buffer(std::shared_ptr<void>& image, int width, int height,
+                         void* pixels, bool upload);
     int32_t current_context_client_version() const;
     void* current_logical_context() const;
+    void prefer_pixel_swaps();
+    static GlesWorkarounds current_workarounds();
 
     HostEglStats stats() const;
     void notify_shutdown();
@@ -248,6 +266,14 @@ public:
     SwapTimeline display_timeline();
     using RefreshCallback = void (*)(int64_t period_ns);
     void set_refresh_callback(RefreshCallback callback);
+
+    // FIFO producers share the display clock, with independent release slots.
+    struct SwapState {
+        int64_t last_release_ns = 0;
+        bool cancelled = false;
+    };
+    void pace_swap(SwapState& state, int interval);
+    void cancel_swap(const std::shared_ptr<SwapState>& state);
 
 private:
     HostEglLayer() = default;
@@ -257,10 +283,10 @@ private:
     struct SurfaceRecord;
     struct DisplayRecord;
     struct ThreadEglState;
-    struct PhysEglFns;
 
     static ThreadEglState& tls();
     bool ensure_physical_display_locked();
+    bool ensure_transfer_context_locked(EGLConfig config);
     void load_virtual_configs_locked();
     bool validate_display_locked(EGLDisplay dpy, bool require_init) const;
     const VirtualConfig* find_config_locked(EGLConfig cfg) const;
@@ -272,12 +298,6 @@ private:
     mutable std::mutex mu_;
 
     // The Looper must never acquire the driver lock to deliver a pulse.
-    struct SwapState {
-        int64_t last_release_ns = 0;
-        bool cancelled = false;
-    };
-    void pace_swap(SwapState& state, int interval);
-    void cancel_swap(const std::shared_ptr<SwapState>& state);
     std::mutex pace_mu_;
     std::condition_variable pace_cv_;
     SwapTimeline timeline_;
@@ -294,12 +314,18 @@ private:
     std::string phys_version_;
     std::string advertised_extensions_;
     std::unique_ptr<PhysEglFns> fns_;
+    std::mutex transfer_mu_;
+    EGLContext transfer_context_ = nullptr;
+    EGLSurface transfer_surface_ = nullptr;
 
     std::vector<VirtualConfig> configs_;
     std::unique_ptr<DisplayRecord> default_display_;
 
     uint64_t next_handle_id_ = 1;
     uint64_t swap_count_ = 0;
+    std::string renderer_;
+    std::string version_;
+    GlesWorkarounds rules_;
 
     std::unordered_map<EGLContext, std::unique_ptr<ContextRecord>> contexts_;
     std::unordered_map<EGLSurface, std::unique_ptr<SurfaceRecord>> surfaces_;
@@ -424,6 +450,7 @@ ARTLET_GFX_API EGLBoolean artlet_eglGetSyncAttribKHR(EGLDisplay dpy,
                                                      EGLint attribute,
                                                      EGLint* value);
 ARTLET_GFX_API EGLint artlet_eglWaitSyncKHR(EGLDisplay dpy, EGLSync sync, EGLint flags);
+ARTLET_GFX_API EGLint artlet_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSync sync);
 ARTLET_GFX_API EGLClientBuffer artlet_eglGetNativeClientBufferANDROID(const void* buffer);
 ARTLET_GFX_API EGLProc artlet_eglGetProcAddress(const char* procname);
 ARTLET_GFX_API void artlet_glEGLImageTargetTexture2DOES(uint32_t target, void* image);
