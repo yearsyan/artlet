@@ -25,6 +25,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -464,6 +465,9 @@ DisplayTimingSample query_sdl_display_timing(SDL_Window* window, uint64_t genera
 }  // namespace
 
 SdlWindow::~SdlWindow() {
+#if defined(__linux__)
+    DmaBufFrame::set_window_compatible(true);
+#endif
     if (renderer) SDL_DestroyRenderer(renderer);
     if (window) SDL_DestroyWindow(window);
     if (video_ready) SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -473,6 +477,16 @@ bool SdlWindow::prepare(bool hidden, std::string* error) {
     artlet::startup::mark("sdl_begin");
     // The CLI owns SIGINT/SIGTERM and runs the Cocoa event loop on its main thread.
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#if defined(__linux__)
+    // A GLX context cannot import EGLImages or coexist with the readback
+    // context on the SDL thread. Keep explicit user driver choices intact.
+    const auto* disable = std::getenv("ARTLET_DISABLE_DMABUF");
+    const bool prefer_egl = options.gpu_allowed && (!disable || std::strcmp(disable, "1")) &&
+                            DmaBufFrame::supported();
+    if (prefer_egl) {
+        SDL_SetHintWithPriority(SDL_HINT_VIDEO_FORCE_EGL, "1", SDL_HINT_DEFAULT);
+    }
+#endif
 #if defined(__APPLE__)
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
 #endif
@@ -520,13 +534,23 @@ bool SdlWindow::prepare(bool hidden, std::string* error) {
     }
 
     artlet::startup::mark("window_ready");
-    renderer = SDL_CreateRenderer(window, nullptr);
+#if defined(__linux__)
+    if (prefer_egl && !SDL_GetHint(SDL_HINT_RENDER_DRIVER)) {
+        renderer = SDL_CreateRenderer(window, "opengles2");
+    }
+#endif
+    if (!renderer) renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
         if (error) *error = std::string("SDL_CreateRenderer failed: ") + SDL_GetError();
         return false;
     }
 
     artlet::startup::mark("sdl_renderer_ready");
+#if defined(__linux__)
+    DmaBufFrame::set_window_compatible(prefer_egl && renderer &&
+        SDL_strcmp(SDL_GetRendererName(renderer), "opengles2") == 0 &&
+        SDL_EGL_GetCurrentDisplay() != nullptr);
+#endif
     return true;
 }
 

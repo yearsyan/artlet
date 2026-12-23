@@ -40,9 +40,12 @@ ARTLET_GFX_API int recv_handle(int, Buffer**);
 ARTLET_GFX_API int duplicate_fd(const Buffer*);
 ARTLET_GFX_API int import_fd(int owned_fd, const Desc&, uint64_t id, Buffer**);
 
-// Only GPU-sampleable buffers may back an EGL_NATIVE_BUFFER_ANDROID image.
-bool can_sample(const Buffer*);
+bool can_image(const Buffer*);
 const uint8_t* compositor_pixels(const Buffer*);
-bool upload_texture(const Buffer*, uint32_t target);
+bool bind_image(Buffer*, uint32_t target, bool renderbuffer);
+#if defined(__APPLE__)
+void* create_metal_image(void* display, void* (*create)(void*, void*, uint32_t, void*, const int32_t*),
+                         int width, int height, const void* pixels);
+#endif
 
 }  // namespace artlet::gfx::ahb

@@ -96,6 +96,9 @@ struct DmaBufDescriptor {
 // readback only when snapshot/fallback requests pixels().
 class DmaBufFrame {
 public:
+    static bool supported();
+    static void set_window_compatible(bool compatible);
+    static bool window_compatible();
     explicit DmaBufFrame(const DmaBufDescriptor& desc);
     ~DmaBufFrame();
     DmaBufFrame(const DmaBufFrame&) = delete;

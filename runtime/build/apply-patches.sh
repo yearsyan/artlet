@@ -42,6 +42,18 @@ for group_dir in "$PATCHES_DIR"/*; do
         exit 1
     fi
 
+    # A later patch can edit files created by an earlier one. Git needs the
+    # stack on a single input stream to reverse-check the intermediate states.
+    prefix=${#patch_files[@]}
+    while (( prefix > 1 )); do
+        if cat "${patch_files[@]:0:prefix}" | git -C "$proj_dir" apply --reverse --check - >/dev/null 2>&1; then
+            echo "[OK]      already applied: $group_name ($prefix patches)"
+            already_count=$((already_count + prefix))
+            patch_files=("${patch_files[@]:prefix}")
+            break
+        fi
+        prefix=$((prefix - 1))
+    done
     for pf in "${patch_files[@]}"; do
         patch_id="$group_name/$(basename "$pf")"
         if git -C "$proj_dir" apply --reverse --check "$pf" >/dev/null 2>&1; then

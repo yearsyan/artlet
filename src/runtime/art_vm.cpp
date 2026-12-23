@@ -425,6 +425,13 @@ bool ArtRuntimeBackend::init_vm_and_host_runtime(const std::filesystem::path& fr
         if (error) *error = "failed to load libart: " + dl_err;
         return false;
     }
+#if defined(__linux__)
+    {
+        std::lock_guard lock(mu_);
+        art_library_loaded_ = true;
+    }
+    cv_.notify_all();
+#endif
 
     if (nb_enabled) {
         // Check the binary as well as the manifest before any opaque handle

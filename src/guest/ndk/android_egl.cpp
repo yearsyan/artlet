@@ -54,6 +54,7 @@ void register_ndk_egl_symbols(const std::function<void(const char*, void*)>& add
     reg("eglClientWaitSyncKHR", &artlet::gfx::artlet_eglClientWaitSyncKHR);
     reg("eglGetSyncAttribKHR", &artlet::gfx::artlet_eglGetSyncAttribKHR);
     reg("eglWaitSyncKHR", &artlet::gfx::artlet_eglWaitSyncKHR);
+    reg("eglDupNativeFenceFDANDROID", &artlet::gfx::artlet_eglDupNativeFenceFDANDROID);
     reg("eglCreateSync", &artlet::gfx::artlet_eglCreateSync);
     reg("eglDestroySync", &artlet::gfx::artlet_eglDestroySyncKHR);
     reg("eglClientWaitSync", &artlet::gfx::artlet_eglClientWaitSyncKHR);

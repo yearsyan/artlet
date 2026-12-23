@@ -318,6 +318,7 @@ private:
     bool standalone_process_ = false;
     std::atomic<bool> cli_stopping_{false};
     bool startup_done_ = false;
+    bool art_library_loaded_ = false;
     bool startup_ok_ = false;
     bool app_teardown_done_ = false;
     bool gl_shutdown_done_ = false;

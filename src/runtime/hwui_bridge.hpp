@@ -134,8 +134,10 @@ public:
             libhwui.symbol("artlet_hwui_create_host_surface", nullptr));
         set_metal_ = reinterpret_cast<SetMetalCallback>(
             libhwui.symbol("artlet_hwui_set_metal_frame_callback", nullptr));
-        set_dmabuf_ = reinterpret_cast<SetDmaBufCallback>(
+        set_dmabuf_ = reinterpret_cast<SetDmaBufCallback<void>>(
             libhwui.symbol("artlet_hwui_set_dmabuf_frame_callback", nullptr));
+        set_dmabuf_v2_ = reinterpret_cast<SetDmaBufCallback<int32_t>>(
+            libhwui.symbol("artlet_hwui_set_dmabuf_frame_callback_v2", nullptr));
         resize_host_surface_ = reinterpret_cast<FnResizeHostSurface>(
             libhwui.symbol("artlet_hwui_resize_host_surface", nullptr));
         destroy_host_surface_ = reinterpret_cast<FnDestroyHostSurface>(
@@ -201,6 +203,7 @@ public:
         create_host_surface_ = nullptr;
         set_metal_ = nullptr;
         set_dmabuf_ = nullptr;
+        set_dmabuf_v2_ = nullptr;
         resize_host_surface_ = nullptr;
         destroy_host_surface_ = nullptr;
         shutdown_gl_ = nullptr;
@@ -230,8 +233,10 @@ public:
         return bound_ && set_metal_ && set_metal_(id, cb);
     }
 
-    // Optional Linux DMA-BUF zero-copy extension. Older v2 packs keep publishing RGBA.
-    using DmaBufCallback = void (*)(int dmabuf_fd,
+    // The checked callback lets HWUI retry the same frame as RGBA if the
+    // recipient cannot retain the descriptors. Older clients stay on RGBA.
+    template <typename Result>
+    using DmaBufCallback = Result (*)(int dmabuf_fd,
                                     int sync_fd,
                                     int32_t width,
                                     int32_t height,
@@ -241,9 +246,13 @@ public:
                                     uint64_t drm_modifier,
                                     uint64_t frame_number,
                                     void* userdata);
-    using SetDmaBufCallback = int32_t (*)(uint64_t, DmaBufCallback);
-    bool set_dmabuf_callback(uint64_t id, DmaBufCallback cb) const {
-        return bound_ && set_dmabuf_ && set_dmabuf_(id, cb);
+    template <typename Result>
+    using SetDmaBufCallback = int32_t (*)(uint64_t, DmaBufCallback<Result>);
+    bool set_dmabuf_callback(uint64_t id, DmaBufCallback<int32_t> cb,
+                             DmaBufCallback<void> legacy) const {
+        if (!bound_) return false;
+        if (set_dmabuf_v2_) return set_dmabuf_v2_(id, cb);
+        return set_dmabuf_ && set_dmabuf_(id, legacy);
     }
 
     bool bound() const { return bound_; }
@@ -396,7 +405,8 @@ public:
 
 private:
     SetMetalCallback set_metal_ = nullptr;
-    SetDmaBufCallback set_dmabuf_ = nullptr;
+    SetDmaBufCallback<void> set_dmabuf_ = nullptr;
+    SetDmaBufCallback<int32_t> set_dmabuf_v2_ = nullptr;
     bool bound_ = false;
     uint32_t bridge_version_ = 0;
     FnProbeGl probe_gl_ = nullptr;

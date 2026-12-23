@@ -18,6 +18,7 @@ struct SdlWindowOptions {
     uint32_t display_height = runtime::kDefaultDisplayHeight;
     uint32_t display_dpi = runtime::kDefaultDisplayDpi;
     bool freeform = true;
+    bool gpu_allowed = true;
     DebugOverlayMode debug_info = DebugOverlayMode::Off;
     uint64_t memory_limit_bytes = 0;
     std::string guest_backend;

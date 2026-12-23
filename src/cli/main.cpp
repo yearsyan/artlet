@@ -1346,6 +1346,7 @@ int main(int argc, char** argv) {
         opts.display_height = height;
         opts.display_dpi = dpi;
         opts.freeform = freeform_mode;
+        opts.gpu_allowed = renderer_choice != "cpu";
         opts.debug_info = cli_opts.debug_info;
         opts.memory_limit_bytes = max_memory_bytes;
 #if defined(__APPLE__)

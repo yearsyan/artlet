@@ -146,6 +146,7 @@ artlet_status_t ArtRuntimeBackend::start_with_task(const artlet_runtime_config_t
     {
         std::lock_guard<std::mutex> lock(mu_);
         startup_done_ = false;
+        art_library_loaded_ = false;
         startup_ok_ = false;
         app_teardown_done_ = false;
         cli_stopping_ = false;
@@ -255,7 +256,20 @@ artlet_status_t ArtRuntimeBackend::start_with_task(const artlet_runtime_config_t
     const auto timeout = std::chrono::seconds(
         std::find(args.begin(), args.end(), "-Xint") != args.end() ? 45 : 15);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
-    if (task) task();
+    if (task) {
+#if defined(__linux__)
+        // EGL can pull in Mesa's LLVM before ART has relocated its own
+        // __jit_debug_descriptor. Order the two loads, then overlap SDL
+        // preparation with VM boot and application startup as before.
+        std::unique_lock ready(mu_);
+        cv_.wait_until(ready, deadline, [this] { return art_library_loaded_ || startup_done_; });
+        const bool prepare = art_library_loaded_;
+        ready.unlock();
+        if (prepare) task();
+#else
+        task();
+#endif
+    }
     std::unique_lock<std::mutex> lock(mu_);
     if (!cv_.wait_until(lock, deadline, [this] { return startup_done_; })) {
         lock.unlock();

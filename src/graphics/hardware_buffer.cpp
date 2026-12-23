@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <fcntl.h>
+#include <map>
 #include <mutex>
 #include <new>
 #include <poll.h>
@@ -27,7 +28,8 @@ namespace {
 constexpr uint32_t kRgba = 1, kRgbx = 2, kRgb = 3, kRgb565 = 4, kRgba16f = 0x16;
 constexpr uint32_t kBlob = 0x21, kYuv420 = 0x23, kRgb10a2 = 0x2b, kP010 = 0x36, kR8 = 0x38;
 constexpr uint64_t kRead = 0xf, kWrite = 0xf0, kSampled = 0x100;
-constexpr uint64_t kOverlay = 0x800;
+constexpr uint64_t kFramebuffer = 0x200, kOverlay = 0x800;
+constexpr uint64_t kGpu = kSampled | kFramebuffer;
 constexpr uint64_t kMaxBytes = 512ull << 20;
 
 struct Layout {
@@ -42,12 +44,12 @@ bool cpu_usage(uint64_t u) {
 }
 
 // The same predicate is used for the query, allocation and handle import.
-// Never claim protected, render-target or vendor-specific allocation support.
+// Never claim protected or vendor-specific allocation support.
 bool layout(const Desc& d, Layout& out) {
     if (!d.width || !d.height || d.layers != 1 || d.rfu0 || d.rfu1 ||
-        !cpu_usage(d.usage) || (d.usage & ~(kRead | kWrite | kSampled | kOverlay))) return false;
+        !cpu_usage(d.usage) || (d.usage & ~(kRead | kWrite | kGpu | kOverlay))) return false;
     if ((d.usage & kOverlay) && d.format == kBlob) return false;
-    if ((d.usage & kSampled) && d.format != kRgba) return false;
+    if ((d.usage & kGpu) && d.format != kRgba) return false;
     const bool yuv = d.format == kYuv420 || d.format == kP010;
     if (yuv && ((d.width | d.height) & 1)) return false;
     uint32_t pixel;
@@ -97,6 +99,12 @@ struct NativeHandle {
     int version, numFds, numInts, fd;
 };
 
+// Parcel and SCM_RIGHTS may return another fd for the same allocation.
+// Key on the validated file identity, never on a caller-provided buffer id.
+using FileKey = std::pair<dev_t, ino_t>;
+std::mutex imports_mu;
+std::map<FileKey, Buffer*> imports;
+
 }  // namespace
 
 struct Buffer {
@@ -106,9 +114,19 @@ struct Buffer {
     Layout layout;
     uint64_t id;
     void* pixels;
-    std::mutex mu;
+    mutable std::mutex mu;
     unsigned readers = 0;
     bool writing = false;
+    FileKey file{};
+    mutable std::shared_ptr<void> image;
+
+    bool transfer(bool upload) const {
+        return HostEglLayer::instance().transfer_buffer(image, desc.width, desc.height, pixels, upload);
+    }
+
+    bool download() const {
+        return !(desc.usage & kFramebuffer) || !image || transfer(false);
+    }
 
     ~Buffer() {
         munmap(pixels, layout.bytes);
@@ -139,6 +157,20 @@ int import_fd(int fd, const Desc& desc, uint64_t id, Buffer** out) {
         return -EINVAL;
     }
 #endif
+    const FileKey key{st.st_dev, st.st_ino};
+    std::unique_lock registry(imports_mu, std::defer_lock);
+    if (desc.usage & kGpu) {
+        registry.lock();
+        auto it = imports.find(key);
+        if (it != imports.end()) {
+            close(fd);
+            auto* b = it->second;
+            if (b->id != id || std::memcmp(&desc, &b->desc, sizeof(desc))) return -EINVAL;
+            acquire(b);
+            *out = b;
+            return 0;
+        }
+    }
     void* mapping = mmap(nullptr, l.bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mapping == MAP_FAILED) {
         close(fd);
@@ -155,6 +187,8 @@ int import_fd(int fd, const Desc& desc, uint64_t id, Buffer** out) {
     b->layout = l;
     b->id = id;
     b->pixels = mapping;
+    b->file = key;
+    if (registry.owns_lock()) imports.emplace(key, b);
     *out = b;
     return 0;
 }
@@ -176,7 +210,15 @@ void acquire(Buffer* b) {
 }
 
 void release(Buffer* b) {
-    if (b && b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete b;
+    if (!b) return;
+    std::unique_lock registry(imports_mu, std::defer_lock);
+    if (b->desc.usage & kGpu) registry.lock();
+    if (b->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    if (registry.owns_lock()) {
+        imports.erase(b->file);
+        registry.unlock();
+    }
+    delete b;
 }
 
 bool is_uniquely_owned(const Buffer* b) {
@@ -195,7 +237,9 @@ int get_id(const Buffer* b, uint64_t* out) {
 
 size_t size(const Buffer* b) { return b ? b->layout.bytes : 0; }
 const void* native_handle(const Buffer* b) { return b ? &b->handle : nullptr; }
-int duplicate_fd(const Buffer* b) { return b ? fcntl(b->handle.fd, F_DUPFD_CLOEXEC, 0) : -1; }
+int duplicate_fd(const Buffer* b) {
+    return compositor_pixels(b) ? fcntl(b->handle.fd, F_DUPFD_CLOEXEC, 0) : -1;
+}
 
 int lock(Buffer* b, uint64_t usage, int32_t fence, const Rect* rect, void** addr) {
     if (!b || !addr || !usage || !cpu_usage(usage) || (usage & ~(kRead | kWrite))) return -EINVAL;
@@ -210,11 +254,12 @@ int lock(Buffer* b, uint64_t usage, int32_t fence, const Rect* rect, void** addr
         int result;
         do { result = poll(&p, 1, -1); } while (result < 0 && errno == EINTR);
         close(fence);
-        if (result < 0 || !(p.revents & POLLIN)) return -EINVAL;
+        if (result < 0 || !(p.revents & POLLIN) || (p.revents & (POLLERR | POLLNVAL))) return -EINVAL;
     }
     std::lock_guard guard(b->mu);
     // BLOB permits concurrent access. Other formats allow multiple readers.
     if (d.format != kBlob && (b->writing || (b->readers && (usage & kWrite)))) return -EBUSY;
+    if (!b->readers && ((usage & kRead) || rect) && !b->download()) return -EIO;
     if (d.format != kBlob && (usage & kWrite)) b->writing = true;
     else ++b->readers;
     *addr = b->pixels;
@@ -257,16 +302,21 @@ int unlock(Buffer* b, int32_t* fence) {
     if (!b) return -EINVAL;
     std::lock_guard guard(b->mu);
     if (!b->writing && !b->readers) return -EINVAL;
-    if (b->writing) b->writing = false;
-    else --b->readers;
-    if (fence) *fence = -1;  // MAP_SHARED writes are already visible.
+    if (fence) *fence = -1;
+    if (b->writing) {
+        b->writing = false;
+        if (b->image && !b->transfer(true)) return -EIO;
+    } else --b->readers;
     return 0;
 }
 
-bool can_sample(const Buffer* b) { return b && (b->desc.usage & kSampled); }
+bool can_image(const Buffer* b) { return b && (b->desc.usage & kGpu); }
 
 const uint8_t* compositor_pixels(const Buffer* b) {
-    return b ? static_cast<const uint8_t*>(b->pixels) : nullptr;
+    if (!b) return nullptr;
+    std::lock_guard guard(b->mu);
+    if (b->writing || (!b->readers && !b->download())) return nullptr;
+    return static_cast<const uint8_t*>(b->pixels);
 }
 
 // A gralloc handle is private to its allocator. Use a versioned Artlet
@@ -281,6 +331,7 @@ static_assert(sizeof(WireHandle) == 56);
 
 int send_handle(const Buffer* b, int socket) {
     if (!b) return -EINVAL;
+    if (!compositor_pixels(b)) return -EIO;
     WireHandle wire{.id = b->id, .desc = b->desc};
     iovec iov{&wire, sizeof(wire)};
     alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
@@ -339,41 +390,37 @@ int recv_handle(int socket, Buffer** out) {
     return import_fd(fd, wire.desc, wire.id, out);
 }
 
-// Portable sampled-image path. Keep all GL state owned by the caller intact.
-// A new bind observes updates to the shared mapping, including IPC writes.
-bool upload_texture(const Buffer* b, uint32_t target) {
-    if (!can_sample(b)) return false;
+// Rebind the same physical storage for every EGLImage sibling. Only sampled
+// buffers can fall back to an upload on hosts without image import.
+bool bind_image(Buffer* b, uint32_t target, bool renderbuffer) {
+    if (!can_image(b) || !HostEglLayer::instance().current_logical_context()) return false;
+    std::lock_guard guard(b->mu);
+    if (b->writing || b->readers) return false;
+    const bool writable = (b->desc.usage & kFramebuffer) != 0;
+    if (renderbuffer && (!writable || target != 0x8d41)) return false;
+    if (!renderbuffer && target != kGlTexture2D && target != kGlTextureExternalOes) return false;
+    if (target == kGlTextureExternalOes && !(b->desc.usage & kSampled)) return false;
+#ifdef __APPLE__
+    if (target == kGlTextureExternalOes && HostGlesDispatch::emulate_external_texture())
+        target = kGlTexture2D;
+#endif
     const auto& gl = HostGlesDispatch::instance().core();
     auto& egl = HostEglLayer::instance();
-    if (!egl.current_logical_context() || !gl.getIntegerv || !gl.texImage2D || !gl.pixelStorei)
-        return false;
-    bool external = target == kGlTextureExternalOes;
-#ifdef __APPLE__
-    if (external && HostGlesDispatch::emulate_external_texture()) external = false;
-#endif
-    if (target != kGlTexture2D && target != kGlTextureExternalOes) return false;
-    if (external && (!gl.eglImageTargetTexture2DOES || !gl.genTextures || !gl.deleteTextures ||
-                     !gl.bindTexture)) return false;
-    GLint prev = 0;
-    GLuint tex = 0;
-    if (external) {
-        gl.getIntegerv(kGlTextureBinding2D, &prev);
-        gl.genTextures(1, &tex);
-        if (!tex) return false;
-        gl.bindTexture(kGlTexture2D, tex);
+    if (!b->image && !b->transfer(true)) b->image.reset();
+    if (b->image) {
+        using Bind = void (*)(GLenum, void*);
+        Bind fn = renderbuffer ? reinterpret_cast<Bind>(HostGlesDispatch::instance().resolve_proc(
+                      "glEGLImageTargetRenderbufferStorageOES")) : gl.eglImageTargetTexture2DOES;
+        if (!fn) return false;
+        fn(target, b->image.get());
+        return true;
     }
+    if (writable || target != kGlTexture2D || !gl.getIntegerv || !gl.texImage2D || !gl.pixelStorei)
+        return false;
     ScopedRgbaUnpack unpack(gl, egl.current_context_client_version());
     gl.texImage2D(kGlTexture2D, 0, kGlRgba, b->desc.width, b->desc.height, 0, kGlRgba,
                   kGlUnsignedByte, b->pixels);
-    if (!external) return true;
-    void* img = egl.create_physical_gl_texture_image(tex);
-    if (img) {
-        gl.eglImageTargetTexture2DOES(target, img);
-        egl.destroy_physical_image(img);
-    }
-    gl.bindTexture(kGlTexture2D, prev);
-    gl.deleteTextures(1, &tex);
-    return img != nullptr;
+    return true;
 }
 
 }  // namespace artlet::gfx::ahb

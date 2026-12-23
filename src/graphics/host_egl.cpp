@@ -106,6 +106,9 @@ struct HostEglLayer::PhysEglFns {
     void* (*createContext)(void*, void*, void*, const EGLint*) = nullptr;
     EGLBoolean (*destroyContext)(void*, void*) = nullptr;
     EGLBoolean (*makeCurrent)(void*, void*, void*, void*) = nullptr;
+    EGLDisplay (*getCurrentDisplay)() = nullptr;
+    EGLContext (*getCurrentContext)() = nullptr;
+    EGLSurface (*getCurrentSurface)(EGLint) = nullptr;
     EGLBoolean (*releaseThread)(void) = nullptr;
     EGLBoolean (*waitClient)(void) = nullptr;
     EGLint (*getError)(void) = nullptr;
@@ -116,6 +119,7 @@ struct HostEglLayer::PhysEglFns {
     EGLint (*clientWaitSyncKHR)(void*, void*, EGLint, EGLTime) = nullptr;
     EGLBoolean (*getSyncAttribKHR)(void*, void*, EGLint, EGLint*) = nullptr;
     EGLint (*waitSyncKHR)(void*, void*, EGLint) = nullptr;
+    EGLint (*dupNativeFenceFDANDROID)(void*, void*) = nullptr;
 };
 
 struct HostEglLayer::VirtualConfig {
@@ -256,6 +260,9 @@ bool HostEglLayer::ensure_physical_display_locked() {
         !load_egl("eglCreateContext", &fns_->createContext) ||
         !load_egl("eglDestroyContext", &fns_->destroyContext) ||
         !load_egl("eglMakeCurrent", &fns_->makeCurrent) ||
+        !load_egl("eglGetCurrentDisplay", &fns_->getCurrentDisplay) ||
+        !load_egl("eglGetCurrentContext", &fns_->getCurrentContext) ||
+        !load_egl("eglGetCurrentSurface", &fns_->getCurrentSurface) ||
         !load_egl("eglReleaseThread", &fns_->releaseThread) ||
         !load_egl("eglWaitClient", &fns_->waitClient) ||
         !load_egl("eglGetError", &fns_->getError)) {
@@ -321,7 +328,13 @@ bool HostEglLayer::ensure_physical_display_locked() {
                 " EGL_ANDROID_get_native_client_buffer EGL_ANDROID_image_native_buffer";
     }
     if (fns_->createSyncKHR && fns_->destroySyncKHR && fns_->clientWaitSyncKHR) {
-        exts += " EGL_KHR_fence_sync EGL_KHR_wait_sync";
+        exts += " EGL_KHR_fence_sync";
+        if (fns_->waitSyncKHR) exts += " EGL_KHR_wait_sync";
+        const auto* physical = fns_->queryString(phys_display_, kEglExtensions);
+        if (physical && std::strstr(physical, "EGL_ANDROID_native_fence_sync") &&
+            load_egl("eglDupNativeFenceFDANDROID", &fns_->dupNativeFenceFDANDROID)) {
+            exts += " EGL_ANDROID_native_fence_sync";
+        }
     }
     advertised_extensions_ = std::move(exts);
 
@@ -1734,7 +1747,7 @@ EGLImage HostEglLayer::egl_create_image_khr(EGLDisplay dpy,
     constexpr EGLenum native_buffer_android = 0x3140;
     if (target == native_buffer_android) {
         auto* b = static_cast<ahb::Buffer*>(buffer);
-        if (ctx || !ahb::can_sample(b)) {
+        if (ctx || !ahb::can_image(b)) {
             set_error(ctx ? kEglBadContext : kEglBadParameter);
             return nullptr;
         }
@@ -1871,11 +1884,28 @@ EGLint HostEglLayer::egl_wait_sync_khr(EGLDisplay dpy, EGLSync sync, EGLint flag
         return kEglFalse;
     }
     if (fns_ && fns_->waitSyncKHR) {
-        set_error(kEglSuccess);
-        return fns_->waitSyncKHR(phys_display_, it->second, flags);
+        auto result = fns_->waitSyncKHR(phys_display_, it->second, flags);
+        set_error(result == kEglTrue ? kEglSuccess : fns_->getError());
+        return result;
     }
-    set_error(kEglSuccess);
-    return kEglTrue;
+    set_error(kEglBadMatch);
+    return kEglFalse;
+}
+
+EGLint HostEglLayer::egl_dup_native_fence_fd(EGLDisplay dpy, EGLSync sync) {
+    std::lock_guard guard(mu_);
+    if (!validate_display_locked(dpy, true)) {
+        set_error(kEglBadDisplay);
+        return -1;
+    }
+    auto it = syncs_.find(sync);
+    if (it == syncs_.end() || !fns_->dupNativeFenceFDANDROID) {
+        set_error(kEglBadParameter);
+        return -1;
+    }
+    int fd = fns_->dupNativeFenceFDANDROID(phys_display_, it->second);
+    set_error(fd < 0 ? fns_->getError() : kEglSuccess);
+    return fd;
 }
 
 EGLProc HostEglLayer::egl_get_proc_address(const char* procname) {
@@ -1927,6 +1957,9 @@ EGLProc HostEglLayer::egl_get_proc_address(const char* procname) {
         }
         if (std::strcmp(procname, "eglGetNativeClientBufferANDROID") == 0) {
             return reinterpret_cast<EGLProc>(&artlet_eglGetNativeClientBufferANDROID);
+        }
+        if (std::strcmp(procname, "eglDupNativeFenceFDANDROID") == 0) {
+            return reinterpret_cast<EGLProc>(&artlet_eglDupNativeFenceFDANDROID);
         }
         if (std::strcmp(procname, "eglGetPlatformDisplay") == 0) {
             return reinterpret_cast<EGLProc>(&artlet_eglGetPlatformDisplay);
@@ -1984,6 +2017,97 @@ std::shared_ptr<ahb::Buffer> HostEglLayer::native_buffer(EGLImage image) const {
     std::lock_guard guard(mu_);
     auto it = buffer_images_.find(image);
     return it == buffer_images_.end() ? nullptr : it->second;
+}
+
+bool HostEglLayer::transfer_buffer(std::shared_ptr<void>& image, int width, int height,
+                                   void* pixels, bool upload) {
+    // The physical display outlives logical eglTerminate. Never hold the guest
+    // registry lock across a GPU wait or disturb guest FBO / pixel-store state.
+    std::lock_guard transfer(transfer_mu_);
+    EGLConfig config;
+    {
+        std::lock_guard guard(mu_);
+        if (!phys_ready_ || !fns_->createImageKHR || !fns_->destroyImageKHR) return false;
+        config = configs_.front().phys_config;
+    }
+    auto& egl = *fns_;
+    const auto dpy = phys_display_;
+    auto& driver = HostGlesDispatch::instance();
+    const auto& gl = driver.core();
+    if (!gl.eglImageTargetTexture2DOES || !gl.genTextures || !gl.deleteTextures ||
+        !gl.bindTexture || !gl.texImage2D || !gl.texSubImage2D || !gl.readPixels ||
+        !gl.bindFramebuffer || !gl.finish || !gl.getError) return false;
+    auto own = [dpy, destroy = egl.destroyImageKHR](void* handle) {
+        return std::shared_ptr<void>(handle, [dpy, destroy](void* value) {
+            if (value) destroy(dpy, value);
+        });
+    };
+#ifdef __APPLE__
+    if (!image && upload) {
+        const auto* ext = egl.queryString(dpy, kEglExtensions);
+        if (ext && std::strstr(ext, "EGL_ANGLE_metal_texture_client_buffer")) {
+            image = own(ahb::create_metal_image(dpy, egl.createImageKHR, width, height, pixels));
+            return image != nullptr;
+        }
+    }
+#endif
+    if (!transfer_context_) {
+        const EGLint attrs[] = {kEglContextClientVersion, 2, kEglNone};
+        transfer_context_ = egl.createContext(dpy, config, nullptr, attrs);
+        if (!transfer_context_) return false;
+    }
+    if (!transfer_surface_) {
+        const EGLint attrs[] = {kEglWidth, 1, kEglHeight, 1, kEglNone};
+        transfer_surface_ = egl.createPbufferSurface(dpy, config, attrs);
+        if (!transfer_surface_) return false;
+    }
+    const auto prev = egl.getCurrentContext();
+    const auto display = egl.getCurrentDisplay();
+    const auto draw = egl.getCurrentSurface(kEglDraw);
+    const auto read = egl.getCurrentSurface(kEglRead);
+    if (!egl.makeCurrent(dpy, transfer_surface_, transfer_surface_, transfer_context_)) return false;
+    GLuint tex = 0;
+    gl.genTextures(1, &tex);
+    gl.bindTexture(kGlTexture2D, tex);
+    bool ok = tex != 0;
+    if (!image && upload) {
+        gl.texImage2D(kGlTexture2D, 0, kGlRgba, width, height, 0, kGlRgba, kGlUnsignedByte, pixels);
+        const EGLint attrs[] = {kEglImagePreservedKhr, kEglTrue, kEglNone};
+        image = own(egl.createImageKHR(dpy, transfer_context_, kEglGlTexture2DKhr,
+                                      reinterpret_cast<void*>(uintptr_t(tex)), attrs));
+        ok = ok && image != nullptr;
+    } else if (image) {
+        gl.eglImageTargetTexture2DOES(kGlTexture2D, image.get());
+        if (upload) {
+            gl.texSubImage2D(kGlTexture2D, 0, 0, 0, width, height, kGlRgba, kGlUnsignedByte, pixels);
+        } else {
+            auto gen = reinterpret_cast<void (*)(GLsizei, GLuint*)>(driver.resolve_proc("glGenFramebuffers"));
+            auto del = reinterpret_cast<void (*)(GLsizei, const GLuint*)>(driver.resolve_proc("glDeleteFramebuffers"));
+            auto attach = reinterpret_cast<void (*)(GLenum, GLenum, GLenum, GLuint, GLint)>(
+                driver.resolve_proc("glFramebufferTexture2D"));
+            auto status = reinterpret_cast<GLenum (*)(GLenum)>(driver.resolve_proc("glCheckFramebufferStatus"));
+            ok = ok && gen && del && attach && status;
+            if (ok) {
+                GLuint fb = 0;
+                gen(1, &fb);
+                gl.bindFramebuffer(kGlFramebuffer, fb);
+                attach(kGlFramebuffer, 0x8ce0, kGlTexture2D, tex, 0);
+                ok = fb && status(kGlFramebuffer) == 0x8cd5;
+                if (ok) gl.readPixels(0, 0, width, height, kGlRgba, kGlUnsignedByte, pixels);
+                gl.bindFramebuffer(kGlFramebuffer, 0);
+                del(1, &fb);
+            }
+        }
+    } else {
+        ok = false;
+    }
+    // Synchronous unlock returns -1. All previously bound siblings must see
+    // the new pixels before we hand ownership back to a different context.
+    if (upload) gl.finish();
+    gl.deleteTextures(1, &tex);
+    ok = gl.getError() == kGlNoError && ok;
+    if (!egl.makeCurrent(prev ? display : dpy, draw, read, prev)) return false;
+    return ok;
 }
 
 void* HostEglLayer::resolve_physical_image(EGLImage image) const {
@@ -2319,15 +2443,18 @@ EGLBoolean artlet_eglGetSyncAttribKHR(EGLDisplay dpy,
 EGLint artlet_eglWaitSyncKHR(EGLDisplay dpy, EGLSync sync, EGLint flags) {
     return HostEglLayer::instance().egl_wait_sync_khr(dpy, sync, flags);
 }
+EGLint artlet_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSync sync) {
+    return HostEglLayer::instance().egl_dup_native_fence_fd(dpy, sync);
+}
 EGLClientBuffer artlet_eglGetNativeClientBufferANDROID(const void* buffer) {
-    return ahb::can_sample(static_cast<const ahb::Buffer*>(buffer)) ? const_cast<void*>(buffer) : nullptr;
+    return ahb::can_image(static_cast<const ahb::Buffer*>(buffer)) ? const_cast<void*>(buffer) : nullptr;
 }
 EGLProc artlet_eglGetProcAddress(const char* procname) {
     return HostEglLayer::instance().egl_get_proc_address(procname);
 }
 void artlet_glEGLImageTargetTexture2DOES(uint32_t target, void* image) {
     if (auto b = HostEglLayer::instance().native_buffer(image)) {
-        ahb::upload_texture(b.get(), target);
+        ahb::bind_image(b.get(), target, false);
         return;
     }
     auto* fn = HostGlesDispatch::instance().core().eglImageTargetTexture2DOES;
@@ -2335,7 +2462,10 @@ void artlet_glEGLImageTargetTexture2DOES(uint32_t target, void* image) {
     fn(target, HostEglLayer::instance().resolve_physical_image(image));
 }
 void artlet_glEGLImageTargetRenderbufferStorageOES(uint32_t target, void* image) {
-    if (HostEglLayer::instance().native_buffer(image)) return;  // No GPU_FRAMEBUFFER allocations.
+    if (auto b = HostEglLayer::instance().native_buffer(image)) {
+        ahb::bind_image(b.get(), target, true);
+        return;
+    }
     using Fn = void (*)(GLenum, void*);
     auto* fn = reinterpret_cast<Fn>(
         HostGlesDispatch::instance().resolve_proc("glEGLImageTargetRenderbufferStorageOES"));

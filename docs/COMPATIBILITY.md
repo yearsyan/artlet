@@ -6,7 +6,7 @@ This document summarizes Artlet's current compatibility across **native librarie
 
 ## 1. Native Libraries (`.so` / NDK ABI)
 
-The matrix covers **26** public `.so` libraries in the Android NDK r28 (API 35) ARM64 sysroot. The static audit (`scripts/audit_ndk_abi.py`) finds the same **2,896** registered symbols on **Linux ARM64 (Dynarmic)** and **macOS ARM64 (Rewriter)**. The GLES libraries dispatch dynamically through `HostGlesDispatch`. Linux x86_64 (`GuestLoader`) shares the same Bionic and NDK adaptation layer.
+The matrix covers **26** public `.so` libraries in the Android NDK r28 (API 35) ARM64 sysroot. The static audit (`scripts/audit_ndk_abi.py`) finds the same **2,897** registered symbols on **Linux ARM64 (Dynarmic)** and **macOS ARM64 (Rewriter)**. The GLES libraries dispatch dynamically through `HostGlesDispatch`. Linux x86_64 (`GuestLoader`) shares the same Bionic and NDK adaptation layer.
 
 Of the 26 public NDK libraries, **11 are complete or symbol-complete**, **5 are functional**, **3 are partial**, **1 is app-bundled**, **1 is unimplemented**, and **5 are out of scope / deprecated**.
 
@@ -38,6 +38,24 @@ Of the 26 public NDK libraries, **11 are complete or symbol-complete**, **5 are 
 | `libbinder_ndk.so` | 0 / 148 (0.0%) | Out of scope | Multi-process NDK Binder IPC (Artlet is a single-process container) |
 | `libneuralnetworks.so` | 0 / 69 (0.0%) | Out of scope | NNAPI hardware delegation (deprecated in Android 15; ML frameworks fall back to CPU) |
 | `libamidi.so` | 0 / 14 (0.0%) | Out of scope | Hardware MIDI device API |
+
+### Shared graphics buffers
+
+Linux HWUI can export a single-plane DMA-BUF to the SDL GLES renderer. An
+independent GPU copy preserves the Skia surface for partial redraws. Native
+fences order the copy before sampling when available. Otherwise the producer
+finishes the copy before publishing it. Older runtime packs and drivers without
+usable DMA-BUF export use RGBA readback. Check `sharedDmaBufFrames` and
+`dmabufPresents` in `ctl status` to confirm the path in use.
+
+Single-layer RGBA8 `AHardwareBuffer` allocations support GPU sampling and
+framebuffer usage. GLES textures and renderbuffers created from the same
+allocation share an EGLImage within the process, including across independent
+contexts. Use an EGL fence between GPU producers and consumers. Hosts with
+`EGL_ANDROID_native_fence_sync` can also pass an exported acquire fence to
+`AHardwareBuffer_lock`. CPU writes complete synchronously at unlock.
+Cross-process handles transfer CPU mappings only. The SurfaceControl
+compositor still takes a CPU snapshot when it latches a buffer.
 
 ### Guest Vulkan
 

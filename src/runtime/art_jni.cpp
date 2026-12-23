@@ -943,18 +943,18 @@ void on_metal_frame(void* texture, void* ready, uint64_t number, void* userdata)
     cap->frame_number = number;
 }
 #elif defined(__linux__)
-void on_dmabuf_frame(int dmabuf_fd,
-                     int sync_fd,
-                     int32_t width,
-                     int32_t height,
-                     uint32_t drm_fourcc,
-                     uint32_t stride,
-                     uint32_t offset,
-                     uint64_t drm_modifier,
-                     uint64_t number,
-                     void* userdata) {
+int32_t on_dmabuf_frame(int dmabuf_fd,
+                        int sync_fd,
+                        int32_t width,
+                        int32_t height,
+                        uint32_t drm_fourcc,
+                        uint32_t stride,
+                        uint32_t offset,
+                        uint64_t drm_modifier,
+                        uint64_t number,
+                        void* userdata) {
     auto* cap = static_cast<GpuSurfaceFrameCapture*>(userdata);
-    if (!cap || dmabuf_fd < 0 || width <= 0 || height <= 0 || stride == 0) return;
+    if (!cap || dmabuf_fd < 0 || width <= 0 || height <= 0 || stride == 0) return 0;
     gfx::DmaBufDescriptor desc{};
     desc.dmabuf_fd = dmabuf_fd;
     desc.sync_fd = sync_fd;
@@ -965,13 +965,14 @@ void on_dmabuf_frame(int dmabuf_fd,
     desc.offset = offset;
     desc.drm_modifier = drm_modifier;
     auto image = std::make_shared<gfx::DmaBufFrame>(desc);
-    if (!image->valid()) return;
+    if (!image->valid()) return 0;
     std::lock_guard<std::mutex> lock(cap->mu);
     cap->width = width;
     cap->height = height;
     cap->frame = {};
     cap->frame.dmabuf = std::move(image);
     cap->frame_number = number;
+    return 1;
 }
 #endif
 
@@ -998,8 +999,10 @@ jobject native_bridge_create_gpu_surface(JNIEnv* env, jclass, jint width, jint h
     }
 #elif defined(__linux__)
     const char* disabled = std::getenv("ARTLET_DISABLE_DMABUF");
-    if (!disabled || std::strcmp(disabled, "1") != 0) {
-        b->hwui_bridge().set_dmabuf_callback(surf_id, on_dmabuf_frame);
+    if ((!disabled || std::strcmp(disabled, "1") != 0) && gfx::DmaBufFrame::window_compatible() &&
+        gfx::DmaBufFrame::supported()) {
+        b->hwui_bridge().set_dmabuf_callback(surf_id, on_dmabuf_frame,
+            [](auto... args) { on_dmabuf_frame(args...); });
     }
 #endif
     {

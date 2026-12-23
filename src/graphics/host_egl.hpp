@@ -231,6 +231,7 @@ public:
                                        EGLint attribute,
                                        EGLint* value);
     EGLint egl_wait_sync_khr(EGLDisplay dpy, EGLSync sync, EGLint flags);
+    EGLint egl_dup_native_fence_fd(EGLDisplay dpy, EGLSync sync);
 
     EGLProc egl_get_proc_address(const char* procname);
 
@@ -239,6 +240,9 @@ public:
     void destroy_physical_image(void* phys_image);
     void* resolve_physical_image(EGLImage image) const;
     std::shared_ptr<ahb::Buffer> native_buffer(EGLImage image) const;
+    // One isolated context for CPU access, including threads without a guest context.
+    bool transfer_buffer(std::shared_ptr<void>& image, int width, int height,
+                         void* pixels, bool upload);
     int32_t current_context_client_version() const;
     void* current_logical_context() const;
 
@@ -296,6 +300,9 @@ private:
     std::string phys_version_;
     std::string advertised_extensions_;
     std::unique_ptr<PhysEglFns> fns_;
+    std::mutex transfer_mu_;
+    EGLContext transfer_context_ = nullptr;
+    EGLSurface transfer_surface_ = nullptr;
 
     std::vector<VirtualConfig> configs_;
     std::unique_ptr<DisplayRecord> default_display_;
@@ -426,6 +433,7 @@ ARTLET_GFX_API EGLBoolean artlet_eglGetSyncAttribKHR(EGLDisplay dpy,
                                                      EGLint attribute,
                                                      EGLint* value);
 ARTLET_GFX_API EGLint artlet_eglWaitSyncKHR(EGLDisplay dpy, EGLSync sync, EGLint flags);
+ARTLET_GFX_API EGLint artlet_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSync sync);
 ARTLET_GFX_API EGLClientBuffer artlet_eglGetNativeClientBufferANDROID(const void* buffer);
 ARTLET_GFX_API EGLProc artlet_eglGetProcAddress(const char* procname);
 ARTLET_GFX_API void artlet_glEGLImageTargetTexture2DOES(uint32_t target, void* image);

@@ -8,6 +8,8 @@
 #include <GLES2/gl2ext.h>
 #include <SDL3/SDL.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -98,6 +100,9 @@ struct GlFns {
     PFNEGLGETPROCADDRESSPROC eglGetProcAddress = nullptr;
     PFNEGLCREATEIMAGEKHRPROC eglCreateImageKHR = nullptr;
     PFNEGLDESTROYIMAGEKHRPROC eglDestroyImageKHR = nullptr;
+    PFNEGLCREATESYNCKHRPROC create_sync = nullptr;
+    PFNEGLDESTROYSYNCKHRPROC destroy_sync = nullptr;
+    PFNEGLWAITSYNCKHRPROC wait_sync = nullptr;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES = nullptr;
 
     PFNGLCREATESHADERPROC glCreateShader = nullptr;
@@ -349,7 +354,6 @@ public:
 
     bool present(const std::shared_ptr<const DmaBufFrame>& frame) override {
         if (!frame || !frame->valid()) return false;
-        (void)frame->wait_until_ready(500);
 
         SDL_FlushRenderer(renderer_);
         int out_w = 0, out_h = 0;
@@ -405,7 +409,6 @@ public:
                                  uint32_t* out_blur_w,
                                  uint32_t* out_blur_h) override {
         if (!frame || !frame->valid()) return false;
-        (void)frame->wait_until_ready(500);
         SDL_FlushRenderer(renderer_);
 
         EGLImageKHR img = import_dmabuf(*frame);
@@ -490,7 +493,6 @@ public:
         EGLImageKHR live_img = EGL_NO_IMAGE_KHR;
         GLuint live_tex = 0;
         if (params.show_new_frame && live_frame && live_frame->valid()) {
-            (void)live_frame->wait_until_ready(500);
             live_img = import_dmabuf(*live_frame);
         }
 
@@ -623,7 +625,27 @@ private:
         gl_.glUniform1i(gl_.glGetUniformLocation(prog_image_, "u_tex"), 0);
         draw_quad();
     }
+    bool wait_for_frame(const DmaBufFrame& frame) const {
+        if (frame.sync_fd() < 0) return true;
+        if (gl_.create_sync && gl_.destroy_sync && gl_.wait_sync) {
+            int fd = ::fcntl(frame.sync_fd(), F_DUPFD_CLOEXEC, 0);
+            if (fd >= 0) {
+                const EGLint attrs[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd, EGL_NONE};
+                auto sync = gl_.create_sync(dpy_, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
+                if (sync != EGL_NO_SYNC_KHR) {
+                    const bool queued = gl_.wait_sync(dpy_, sync, 0) == EGL_TRUE;
+                    gl_.destroy_sync(dpy_, sync);
+                    if (queued) return true;
+                } else {
+                    ::close(fd);
+                }
+            }
+        }
+        return frame.wait_until_ready(500);
+    }
+
     EGLImageKHR import_dmabuf(const DmaBufFrame& f) {
+        if (!wait_for_frame(f)) return EGL_NO_IMAGE_KHR;
         EGLint attrs[20];
         int k = 0;
         attrs[k++] = EGL_WIDTH;
@@ -728,7 +750,7 @@ private:
 std::unique_ptr<GlPresenter> GlPresenter::create(SDL_Window* /*window*/, SDL_Renderer* renderer) {
     if (!renderer) return nullptr;
     const char* rname = SDL_GetRendererName(renderer);
-    if (!rname || (std::strcmp(rname, "opengles2") != 0 && std::strcmp(rname, "opengl") != 0)) {
+    if (!rname || std::strcmp(rname, "opengles2") != 0) {
         return nullptr;
     }
     GlFns fns{};
@@ -743,6 +765,12 @@ std::unique_ptr<GlPresenter> GlPresenter::create(SDL_Window* /*window*/, SDL_Ren
     const char* exts = fns.eglQueryString(dpy, EGL_EXTENSIONS);
     if (!exts || std::strstr(exts, "EGL_EXT_image_dma_buf_import") == nullptr) {
         return nullptr;
+    }
+    if (std::strstr(exts, "EGL_ANDROID_native_fence_sync") &&
+        std::strstr(exts, "EGL_KHR_wait_sync")) {
+        fns.create_sync = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(fns.eglGetProcAddress("eglCreateSyncKHR"));
+        fns.destroy_sync = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(fns.eglGetProcAddress("eglDestroySyncKHR"));
+        fns.wait_sync = reinterpret_cast<PFNEGLWAITSYNCKHRPROC>(fns.eglGetProcAddress("eglWaitSyncKHR"));
     }
     auto p = std::make_unique<LinuxGlPresenter>(renderer, dpy, fns);
     if (!p->init()) return nullptr;

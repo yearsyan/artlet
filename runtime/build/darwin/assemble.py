@@ -161,6 +161,7 @@ def assemble(work, pack, verify_image=check_image):
                  "art/0003-host-parallel-dex.patch",
                  "frameworks-base/0005-artlet-host-hwui-gl.patch",
                  "frameworks-base/0006-host-surface-canvas-rgba.patch",
+                 "frameworks-base/0010-host-hwui-dmabuf.patch",
                  "external-skia/0001-artlet-host-ganesh-gl.patch"):
         dst = pack / "notices/patches" / name
         dst.parent.mkdir(parents=True, exist_ok=True)
