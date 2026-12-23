@@ -153,6 +153,12 @@ artlet_status_t ArtRuntimeBackend::start_with_task(const artlet_runtime_config_t
         vm_thread_exited_ = false;
         startup_error_.clear();
         logical_uid_ = config.logical_uid >= 10000u ? config.logical_uid : 10000u;
+        if (config.headless != 0) {
+            wants_app_icon_.store(false, std::memory_order_release);
+        }
+        window_icon_width_ = 0;
+        window_icon_height_ = 0;
+        window_icon_rgba_.clear();
         display_width_ = w;
         display_height_ = h;
         display_dpi_ = config.display_dpi > 0 ? config.display_dpi : kDefaultDisplayDpi;
@@ -599,6 +605,49 @@ std::string ArtRuntimeBackend::window_title() const {
     return {};
 }
 
+bool ArtRuntimeBackend::copy_window_icon(uint32_t* out_width,
+                                         uint32_t* out_height,
+                                         std::vector<uint8_t>* out_rgba) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (window_icon_width_ == 0 || window_icon_height_ == 0 || window_icon_rgba_.empty()) {
+        return false;
+    }
+    if (out_width) *out_width = window_icon_width_;
+    if (out_height) *out_height = window_icon_height_;
+    if (out_rgba) *out_rgba = window_icon_rgba_;
+    return true;
+}
+
+void ArtRuntimeBackend::set_wants_app_icon(bool enabled) {
+    wants_app_icon_.store(enabled, std::memory_order_release);
+    if (!enabled) {
+        std::lock_guard<std::mutex> lock(mu_);
+        window_icon_width_ = 0;
+        window_icon_height_ = 0;
+        window_icon_rgba_.clear();
+    }
+}
+
+void ArtRuntimeBackend::on_java_set_app_icon(uint32_t width,
+                                             uint32_t height,
+                                             std::vector<uint8_t> rgba) {
+    if (!wants_app_icon()) return;
+    if (width == 0 || height == 0 || width > 1024u || height > 1024u) return;
+    if (rgba.size() != static_cast<size_t>(width) * static_cast<size_t>(height) * 4u) return;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        window_icon_width_ = width;
+        window_icon_height_ = height;
+        window_icon_rgba_ = std::move(rgba);
+    }
+    // Hold listener_mu_ across notification (matching notify_frame_committed) so
+    // set_app_icon_listener(nullptr) during SDL teardown waits for any in-flight call.
+    std::lock_guard<std::mutex> lock(listener_mu_);
+    if (app_icon_listener_) {
+        app_icon_listener_();
+    }
+}
+
 void ArtRuntimeBackend::on_java_error(const std::string& message) {
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -849,6 +898,11 @@ void ArtRuntimeBackend::set_clipboard_listener(ClipboardListener listener) {
 void ArtRuntimeBackend::set_display_resize_listener(DisplayResizeListener listener) {
     std::lock_guard<std::mutex> lock(listener_mu_);
     display_resize_listener_ = std::move(listener);
+}
+
+void ArtRuntimeBackend::set_app_icon_listener(AppIconListener listener) {
+    std::lock_guard<std::mutex> lock(listener_mu_);
+    app_icon_listener_ = std::move(listener);
 }
 
 bool ArtRuntimeBackend::handles_resize_in_place() const {

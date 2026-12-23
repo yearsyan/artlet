@@ -1362,6 +1362,13 @@ int main(int argc, char** argv) {
     backend->set_compat_mode(compat_mode);
     backend->set_webview(webview_choice, webview_plugins);
     backend->set_freeform_mode(freeform_mode);
+#if defined(ARTLET_ENABLE_SDL)
+    if (window) {
+        const char* vdrv_env = std::getenv("SDL_VIDEODRIVER");
+        const bool dummy_env = vdrv_env && std::strcmp(vdrv_env, "dummy") == 0;
+        backend->set_wants_app_icon(!dummy_env);
+    }
+#endif
 
     artlet_runtime_config_t cfg{};
     cfg.api_version = ARTLET_RUNTIME_API_VERSION;
@@ -1430,7 +1437,10 @@ int main(int argc, char** argv) {
 #if defined(ARTLET_ENABLE_SDL)
         // Runs on the CLI main thread, including on Cocoa. Show only after
         // the VM and control server are ready in SdlWindow::run().
-        if (window) window_ok = window->prepare(/*hidden=*/true, &sdl_err);
+        if (window) {
+            window_ok = window->prepare(/*hidden=*/true, &sdl_err);
+            backend->set_wants_app_icon(window_ok && window->supports_window_icon());
+        }
 #endif
     };
     if (backend->start_with_task(cfg, &err, prepare_window) != ARTLET_OK) {

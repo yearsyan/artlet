@@ -46,4 +46,7 @@ public:
     virtual void set_overlay(const DebugOverlayBitmap& overlay) = 0;
 };
 
+// Replaces the macOS Dock / Cmd+Tab icon from straight-alpha RGBA pixels on the main thread.
+void set_macos_app_icon(uint32_t width, uint32_t height, const uint8_t* rgba);
+
 }  // namespace artlet::gfx

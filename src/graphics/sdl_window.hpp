@@ -33,6 +33,7 @@ public:
     SdlWindow& operator=(const SdlWindow&) = delete;
 
     bool prepare(bool hidden, std::string* error);
+    bool supports_window_icon() const;
     bool run(runtime::IRuntimeBackend& backend,
              const std::function<bool()>& should_stop, std::string* error);
 

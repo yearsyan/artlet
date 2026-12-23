@@ -345,6 +345,14 @@ public:
     }
     virtual bool handles_resize_in_place() const { return false; }
     virtual std::string window_title() const { return {}; }
+    virtual bool copy_window_icon(uint32_t* out_width,
+                                  uint32_t* out_height,
+                                  std::vector<uint8_t>* out_rgba) const {
+        (void)out_width;
+        (void)out_height;
+        (void)out_rgba;
+        return false;
+    }
     virtual artlet_status_t advance_clock(int64_t delta_ms, std::string* error) = 0;
     // online_mode: -1 unchanged, 0 offline, 1 online; latency_ms: -1 unchanged, >= 0 simulated RTT ms.
     virtual artlet_status_t configure_network(int32_t online_mode,
@@ -408,6 +416,8 @@ public:
     using DisplayResizeListener =
         std::function<void(uint32_t width, uint32_t height, uint32_t dpi, bool from_ctl)>;
     virtual void set_display_resize_listener(DisplayResizeListener listener) { (void)listener; }
+    using AppIconListener = std::function<void()>;
+    virtual void set_app_icon_listener(AppIconListener listener) { (void)listener; }
     virtual void notify_display_refresh_rate(float refresh_hz) { (void)refresh_hz; }
     virtual void set_display_paused(bool paused) { (void)paused; }
     virtual bool is_controlled_clock() const { return false; }

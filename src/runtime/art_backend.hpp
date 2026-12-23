@@ -214,12 +214,18 @@ public:
     void set_ime_focus_rect_listener(ImeFocusRectListener listener) override;
     void set_clipboard_listener(ClipboardListener listener) override;
     void set_display_resize_listener(DisplayResizeListener listener) override;
+    void set_app_icon_listener(AppIconListener listener) override;
     void notify_display_refresh_rate(float refresh_hz) override;
     void set_display_paused(bool paused) override;
     void trim_memory(int32_t level);
     bool is_controlled_clock() const override;
     bool has_uncaught_error() const override;
     std::string window_title() const override;
+    bool copy_window_icon(uint32_t* out_width,
+                          uint32_t* out_height,
+                          std::vector<uint8_t>* out_rgba) const override;
+    void set_wants_app_icon(bool enabled);
+    bool wants_app_icon() const { return wants_app_icon_.load(std::memory_order_acquire); }
     json::Value status_json() const override;
     bool debug_snapshot(RuntimeDebugSnapshot* out) const override;
     bool compatibility_report(json::Value* out, std::string* error) override;
@@ -230,6 +236,7 @@ public:
     void on_java_ready(const std::string& package_name,
                        const std::string& activity_name,
                        const std::string& app_label = {});
+    void on_java_set_app_icon(uint32_t width, uint32_t height, std::vector<uint8_t> rgba);
     void on_java_error(const std::string& message);
     void on_java_runtime_error(const std::string& source, const std::string& detail);
     void on_java_activity_changed(const std::string& top_activity_name,
@@ -301,11 +308,13 @@ private:
     ImeFocusRectListener ime_focus_rect_listener_;
     ClipboardListener clipboard_listener_;
     DisplayResizeListener display_resize_listener_;
+    AppIconListener app_icon_listener_;
     mutable std::mutex clipboard_mu_;
     std::string host_clipboard_text_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> wants_app_icon_{false};
     bool standalone_process_ = false;
     std::atomic<bool> cli_stopping_{false};
     bool startup_done_ = false;
@@ -329,6 +338,9 @@ private:
     std::string entry_class_;
     std::string package_name_;
     std::string app_label_;
+    uint32_t window_icon_width_ = 0;
+    uint32_t window_icon_height_ = 0;
+    std::vector<uint8_t> window_icon_rgba_;
     std::string activity_name_;
     std::vector<std::string> activity_stack_;
 
