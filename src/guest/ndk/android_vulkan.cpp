@@ -31,6 +31,12 @@ Driver load_driver() {
     }
     if (!lib) return {};
     Driver result;
+#if defined(__linux__)
+    result.image_format = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
+        dlsym(lib, "vkGetPhysicalDeviceImageFormatProperties2"));
+    result.format = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties2>(
+        dlsym(lib, "vkGetPhysicalDeviceFormatProperties2"));
+#endif
 #define ARTLET_VK_Core(name)                                                                       \
     result.name = reinterpret_cast<PFN_##name>(dlsym(lib, #name));                                 \
     if (!result.name) {                                                                            \
@@ -64,6 +70,32 @@ constexpr VkExtensionProperties instance_extensions[] = {
 constexpr VkExtensionProperties device_extensions[] = {
     {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_SPEC_VERSION},
 };
+
+// Private transport extensions. The guest still sees the same Vulkan 1.0 WSI.
+#ifdef __APPLE__
+constexpr const char* sharing_extensions[] = {VK_EXT_METAL_OBJECTS_EXTENSION_NAME};
+#else
+constexpr const char* sharing_extensions[] = {
+    VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+    VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME};
+#endif
+
+bool can_export(VkPhysicalDevice gpu) {
+    VkPhysicalDeviceProperties props{};
+    driver().vkGetPhysicalDeviceProperties(gpu, &props);
+    if (props.apiVersion < VK_API_VERSION_1_1) return false;
+    uint32_t count = 0;
+    auto enumerate = driver().vkEnumerateDeviceExtensionProperties;
+    if (enumerate(gpu, nullptr, &count, nullptr) != VK_SUCCESS) return false;
+    std::vector<VkExtensionProperties> available(count);
+    if (enumerate(gpu, nullptr, &count, available.data()) != VK_SUCCESS) return false;
+    for (auto name : sharing_extensions) {
+        if (std::none_of(available.begin(), available.end(), [name](const auto& ext) {
+                return !std::strcmp(ext.extensionName, name);
+            })) return false;
+    }
+    return true;
+}
 
 // A guest allocation callback is not a host-callable function. Use the
 // driver's default allocation policy consistently for creation and teardown.
@@ -255,6 +287,11 @@ vkCreateInstance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks*,
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pNext = nullptr;
     app.apiVersion = VK_API_VERSION_1_0;
+    auto version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+        driver().vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"));
+    uint32_t supported = 0;
+    if (version && version(&supported) == VK_SUCCESS && supported >= VK_API_VERSION_1_1)
+        app.apiVersion = VK_API_VERSION_1_1;
     VkInstanceCreateInfo host{};
     host.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     host.pApplicationInfo = &app;
@@ -296,7 +333,16 @@ VkResult vkCreateDevice(VkPhysicalDevice gpu,
     host.enabledLayerCount = 0;
     host.ppEnabledLayerNames = nullptr;
     host.pNext = nullptr;
+    if (info->enabledExtensionCount && can_export(gpu)) {
+        host.enabledExtensionCount = std::size(sharing_extensions);
+        host.ppEnabledExtensionNames = sharing_extensions;
+    }
     auto status = driver().vkCreateDevice(gpu, &host, nullptr, out);
+    if (status != VK_SUCCESS && host.enabledExtensionCount) {
+        host.enabledExtensionCount = 0;
+        host.ppEnabledExtensionNames = nullptr;
+        status = driver().vkCreateDevice(gpu, &host, nullptr, out);
+    }
     if (status == VK_SUCCESS) add_device(gpu, *out, host, info->enabledExtensionCount != 0);
     return status;
 }

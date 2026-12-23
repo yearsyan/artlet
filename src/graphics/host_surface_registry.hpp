@@ -52,6 +52,8 @@ struct FrameSnapshot {
     uint64_t frame_number = 0;
     int64_t timestamp_ns = 0;
     std::vector<uint8_t> rgba;  // Tightly packed RGBA8888, top-left origin.
+    std::shared_ptr<ahb::Buffer> hardware_buffer;
+    bool opaque = false;
 };
 
 enum class ChildSurfaceKind {
@@ -109,6 +111,11 @@ struct SurfaceRegistryStats {
     uint64_t live_bbqs = 0;
     uint64_t live_child_surfaces = 0;
     uint64_t child_frames_published = 0;
+    uint64_t vulkan_shared_frames = 0;
+    uint64_t vulkan_readbacks = 0;
+    uint64_t gpu_buffer_draws = 0;
+    uint64_t raster_buffer_draws = 0;
+    uint64_t buffer_draw_failures = 0;
 };
 
 // Single process-wide registry (in libartlet_gfx.so) connecting AOSP SurfaceControl,
@@ -119,6 +126,12 @@ public:
     static HostSurfaceRegistry& instance();
 
     void set_hwui_ops(const HwuiSurfaceOps& ops);
+    void enable_buffer_layers(bool enabled);
+    bool accepts_buffer_layer(uint64_t surface_id) const;
+    bool publish_vulkan_buffer(uint64_t surface_id, std::shared_ptr<ahb::Buffer> buffer,
+                               bool opaque);
+    void record_vulkan_readback();
+    void record_buffer_draw(uint64_t surface_id, int32_t result);
     void clear_hwui_ops();
     bool has_hwui_ops() const;
 
@@ -269,6 +282,7 @@ private:
                                 int64_t timestamp_ns);
 
     uint64_t find_root_sc_locked(uint64_t sc_id) const;
+    bool publish_snapshot(uint64_t surface_id, std::shared_ptr<FrameSnapshot> snap);
 
     mutable std::mutex mu_;
     std::unordered_map<uint64_t, const void*> producers_;
@@ -282,6 +296,8 @@ private:
     uint64_t next_order_ = 1;
     uint64_t next_surface_generation_ = 1;
     uint64_t child_frames_published_ = 0;
+    bool buffer_layers_enabled_ = false;
+    SurfaceRegistryStats buffer_stats_{};
 
     std::unordered_map<uint64_t, std::shared_ptr<ChildSurfaceEntry>> child_surfaces_;
     mutable std::unordered_map<int64_t, uint64_t> native_ptr_to_surface_id_;

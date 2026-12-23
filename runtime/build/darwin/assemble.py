@@ -162,6 +162,7 @@ def assemble(work, pack, verify_image=check_image):
                  "frameworks-base/0005-artlet-host-hwui-gl.patch",
                  "frameworks-base/0006-host-surface-canvas-rgba.patch",
                  "frameworks-base/0010-host-hwui-dmabuf.patch",
+                 "frameworks-base/0011-host-hwui-buffer-drawable.patch",
                  "external-skia/0001-artlet-host-ganesh-gl.patch"):
         dst = pack / "notices/patches" / name
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -253,6 +254,7 @@ def assemble(work, pack, verify_image=check_image):
                                           "art/0002-host-native-bridge-handles.patch",
                                           "art/0003-host-parallel-dex.patch",
                                           "frameworks-base/0005-artlet-host-hwui-gl.patch",
+                                          "frameworks-base/0011-host-hwui-buffer-drawable.patch",
                                           "frameworks-base/0006-host-surface-canvas-rgba.patch",
                                           "external-skia/0001-artlet-host-ganesh-gl.patch")],
         "artifactsSha256": {p.relative_to(pack).as_posix(): sha256(p)

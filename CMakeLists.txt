@@ -349,6 +349,7 @@ add_library(artlet_guest STATIC
     src/guest/ndk/android_gles.cpp
     src/guest/ndk/android_egl.cpp
     src/guest/ndk/android_vulkan.cpp
+    src/guest/ndk/vulkan_buffer.cpp
     src/guest/ndk/vulkan_transfer.cpp
     src/guest/ndk/vulkan_wsi.cpp
     src/guest/ndk/android_native_window.cpp

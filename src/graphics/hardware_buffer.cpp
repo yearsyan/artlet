@@ -105,15 +105,20 @@ using FileKey = std::pair<dev_t, ino_t>;
 std::mutex imports_mu;
 std::map<FileKey, Buffer*> imports;
 
+uint64_t next_id() {
+    static std::atomic<uint32_t> next{1};
+    return (uint64_t(getpid()) << 32) | next.fetch_add(1);
+}
+
 }  // namespace
 
 struct Buffer {
     std::atomic<uint32_t> refs{1};
-    NativeHandle handle;
+    NativeHandle handle{int(offsetof(NativeHandle, fd)), 0, 0, -1};
     Desc desc;
     Layout layout;
     uint64_t id;
-    void* pixels;
+    mutable void* pixels = nullptr;
     mutable std::mutex mu;
     unsigned readers = 0;
     bool writing = false;
@@ -125,12 +130,20 @@ struct Buffer {
     }
 
     bool download() const {
+        // Only internal Vulkan snapshots can arrive without a CPU mapping.
+        // Allocate one on demand if a software canvas needs to read the layer.
+        if (!pixels) {
+            auto* mapping = mmap(nullptr, layout.bytes, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mapping == MAP_FAILED) return false;
+            pixels = mapping;
+        }
         return !(desc.usage & kFramebuffer) || !image || transfer(false);
     }
 
     ~Buffer() {
-        munmap(pixels, layout.bytes);
-        close(handle.fd);
+        if (pixels) munmap(pixels, layout.bytes);
+        if (handle.fd >= 0) close(handle.fd);
     }
 };
 
@@ -198,11 +211,30 @@ int allocate(const Desc* desc, Buffer** out) {
     if (!desc || !out || !layout(*desc, l)) return -EINVAL;
     const int fd = backing_fd(l.bytes);
     if (fd < 0) return -ENOMEM;
-    static std::atomic<uint32_t> next{1};
-    const uint64_t id = (uint64_t(getpid()) << 32) | next.fetch_add(1);
     Desc actual = *desc;
     actual.stride = actual.width;
-    return import_fd(fd, actual, id, out);
+    return import_fd(fd, actual, next_id(), out);
+}
+
+Buffer* import_image(const ExternalImage& source) {
+    Desc desc{source.width, source.height, 1, kRgba, kSampled | kFramebuffer, source.width, 0, 0};
+    Layout l;
+    if (!layout(desc, l)) return nullptr;
+    auto image = HostEglLayer::instance().import_buffer_image(source);
+    if (!image) return nullptr;
+    auto* b = new (std::nothrow) Buffer;
+    if (!b) return nullptr;
+    b->desc = desc;
+    b->layout = l;
+    b->id = next_id();
+    b->image = std::move(image);
+    return b;
+}
+
+void* gpu_image(const Buffer* b) {
+    if (!b) return nullptr;
+    std::lock_guard guard(b->mu);
+    return b->image.get();
 }
 
 void acquire(Buffer* b) {
@@ -212,7 +244,7 @@ void acquire(Buffer* b) {
 void release(Buffer* b) {
     if (!b) return;
     std::unique_lock registry(imports_mu, std::defer_lock);
-    if (b->desc.usage & kGpu) registry.lock();
+    if ((b->desc.usage & kGpu) && b->handle.fd >= 0) registry.lock();
     if (b->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     if (registry.owns_lock()) {
         imports.erase(b->file);
@@ -236,9 +268,9 @@ int get_id(const Buffer* b, uint64_t* out) {
 }
 
 size_t size(const Buffer* b) { return b ? b->layout.bytes : 0; }
-const void* native_handle(const Buffer* b) { return b ? &b->handle : nullptr; }
+const void* native_handle(const Buffer* b) { return b && b->handle.fd >= 0 ? &b->handle : nullptr; }
 int duplicate_fd(const Buffer* b) {
-    return compositor_pixels(b) ? fcntl(b->handle.fd, F_DUPFD_CLOEXEC, 0) : -1;
+    return native_handle(b) && compositor_pixels(b) ? fcntl(b->handle.fd, F_DUPFD_CLOEXEC, 0) : -1;
 }
 
 int lock(Buffer* b, uint64_t usage, int32_t fence, const Rect* rect, void** addr) {
@@ -331,7 +363,7 @@ static_assert(sizeof(WireHandle) == 56);
 
 int send_handle(const Buffer* b, int socket) {
     if (!b) return -EINVAL;
-    if (!compositor_pixels(b)) return -EIO;
+    if (!native_handle(b) || !compositor_pixels(b)) return -EIO;
     WireHandle wire{.id = b->id, .desc = b->desc};
     iovec iov{&wire, sizeof(wire)};
     alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};

@@ -838,7 +838,8 @@ jobjectArray native_bridge_snapshot_composited_layers(JNIEnv* env, jclass, jlong
             l.has_bg_color ? JNI_TRUE : JNI_FALSE,
             static_cast<jint>(l.bg_color_argb),
             fw,
-            fh);
+            fh,
+            l.frame && l.frame->hardware_buffer ? JNI_TRUE : JNI_FALSE);
         if (obj) {
             env->SetObjectArrayElement(arr, static_cast<jsize>(i), obj);
             env->DeleteLocalRef(obj);
@@ -856,7 +857,7 @@ jintArray native_bridge_read_child_surface_argb(JNIEnv* env,
     if (surface_id <= 0) return nullptr;
     auto snap =
         artlet::gfx::HostSurfaceRegistry::instance().latest_frame(static_cast<uint64_t>(surface_id));
-    if (!snap || snap->rgba.empty() || snap->width <= 0 || snap->height <= 0) {
+    if (!snap || snap->width <= 0 || snap->height <= 0) {
         return nullptr;
     }
     if (known_frame_num > 0 && static_cast<uint64_t>(known_frame_num) == snap->frame_number) {
@@ -865,13 +866,15 @@ jintArray native_bridge_read_child_surface_argb(JNIEnv* env,
     const size_t px_count =
         static_cast<size_t>(snap->width) * static_cast<size_t>(snap->height);
     if (px_count > static_cast<size_t>(std::numeric_limits<jsize>::max()) ||
-        snap->rgba.size() < px_count * 4u) return nullptr;
+        (!snap->hardware_buffer && snap->rgba.size() < px_count * 4u)) return nullptr;
+    const uint8_t* src = snap->hardware_buffer
+        ? gfx::ahb::compositor_pixels(snap->hardware_buffer.get()) : snap->rgba.data();
+    if (!src) return nullptr;
 
     // A producer may have resized since Java took its layer snapshot.
     const auto count = static_cast<jsize>(px_count);
     jintArray arr = reuse && env->GetArrayLength(reuse) == count ? reuse : env->NewIntArray(count);
     if (!arr) return nullptr;
-    const uint8_t* src = snap->rgba.data();
     // Only the color conversion runs inside this critical section.
     auto* argb = static_cast<jint*>(env->GetPrimitiveArrayCritical(arr, nullptr));
     if (!argb) return nullptr;
@@ -879,7 +882,7 @@ jintArray native_bridge_read_child_surface_argb(JNIEnv* env,
         uint32_t r = src[i * 4 + 0];
         uint32_t g = src[i * 4 + 1];
         uint32_t b = src[i * 4 + 2];
-        const uint32_t a = src[i * 4 + 3];
+        const uint32_t a = snap->opaque ? 255 : src[i * 4 + 3];
         // Android surfaces carry premultiplied RGBA. Bitmap.setPixels expects straight
         // ARGB and would otherwise multiply translucent pixels by alpha a second time.
         if (a != 255 && a != 0) {
@@ -2470,7 +2473,7 @@ bool register_native_bridge(JNIEnv* env, ArtRuntimeBackend* backend, std::string
         if (cl_local) {
             g_child_scene.child_layer_cls = static_cast<jclass>(env->NewGlobalRef(cl_local));
             g_child_scene.child_layer_ctor =
-                env->GetMethodID(cl_local, "<init>", "(JJFFFFZIIIIFFIZZIII)V");
+                env->GetMethodID(cl_local, "<init>", "(JJFFFFZIIIIFFIZZIIIZ)V");
             env->DeleteLocalRef(cl_local);
         }
         if (env->ExceptionCheck()) env->ExceptionClear();

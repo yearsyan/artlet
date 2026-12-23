@@ -118,11 +118,25 @@ or fetches a pinned header archive at configure time.
 `Window.takeSurface` uses a separate SurfaceView producer with the window's
 normal lifecycle. The surface registry allows one active EGL or Vulkan producer
 per window. A replacement swapchain can take over from its retired predecessor.
-Swapchain images use ordinary device allocations, with the presentation layout
-mapped to `GENERAL` on the host. The FIFO presenter waits on application semaphores,
-copies into a reusable mapped buffer, waits for its fence and publishes RGBA
-through the same surface registry as GLES. The Android UI renderer composites
-the layer with the rest of the window.
+Swapchain images use ordinary device allocations with the presentation layout
+mapped to `GENERAL` on the host. The FIFO presenter tries to import a dedicated
+destination image before submitting the application wait semaphores. Linux uses
+a single-plane linear DMA-BUF with its driver-reported offset and pitch. On
+Apple Silicon, MoltenVK exports a [Metal texture](https://docs.vulkan.org/refpages/latest/refpages/source/VkExportMetalTextureInfoEXT.html)
+to ANGLE. Both paths wrap the resulting EGLImage in an internal `AHardwareBuffer`.
+
+One GPU copy or channel-swizzling blit separates the layer snapshot from the
+reusable swapchain image. The presenter waits for the submission fence before
+publishing the snapshot and releasing the swapchain slot. The HWUI display
+list retains the buffer and binds a texture on RenderThread at the existing
+child layer position. The layer keeps its crop, rounded corners, alpha and
+stacking order. The EGLImage owns the backing storage across swapchain teardown.
+
+If export is unavailable, the same submission copies into a mapped staging
+buffer. The drawable can sample a CPU-backed snapshot without a Java pixel
+array or Bitmap conversion. A software renderer or older runtime pack uses
+the existing RGBA surface callback. Output from HWUI to SDL is negotiated
+separately from the guest-to-HWUI transfer.
 
 ---
 

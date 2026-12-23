@@ -2,6 +2,9 @@
 
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_ANDROID_KHR
+#ifdef __APPLE__
+#define VK_USE_PLATFORM_METAL_EXT
+#endif
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -14,6 +17,10 @@ namespace artlet::guest::vk {
 // to the desktop loader, even if it happens to export the same symbols.
 struct Driver {
     bool available = false;
+#if defined(__linux__)
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 image_format = nullptr;
+    PFN_vkGetPhysicalDeviceFormatProperties2 format = nullptr;
+#endif
 #define ARTLET_VK_Core(name) PFN_##name name = nullptr;
 #define ARTLET_VK_Bridge(name) ARTLET_VK_Core(name)
 #define ARTLET_VK_Local(name)

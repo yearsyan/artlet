@@ -50,6 +50,7 @@ struct Queue {
 struct Device {
     VkPhysicalDevice gpu;
     bool swapchain;
+    bool export_images;
     std::shared_ptr<Queue> signal;
 };
 
@@ -168,6 +169,7 @@ void add_device(VkPhysicalDevice gpu,
     auto state = std::make_shared<Device>();
     state->gpu = gpu;
     state->swapchain = swapchain;
+    state->export_images = info.enabledExtensionCount != 0;
     auto props = families(gpu);
     auto& registry = objects();
     for (uint32_t i = 0; i < info.queueCreateInfoCount; ++i) {
@@ -346,7 +348,7 @@ VkResult vkCreateSwapchainKHR(VkDevice device,
     if (!gfx::HostSurfaceRegistry::instance().replace_producer(surface->id, previous.get(),
                                                                chain.get()))
         return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
-    status = chain->images.create(*info);
+    status = chain->images.create(*info, state->export_images);
     if (status != VK_SUCCESS) return status;
     *out = reinterpret_cast<VkSwapchainKHR>(chain.get());
     {
@@ -444,10 +446,14 @@ VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
         // on the same queue. Consume waits even when a window has resized.
         std::lock_guard transfer(chain->transfer);
         VkResult status;
+        auto& registry = gfx::HostSurfaceRegistry::instance();
+        const auto id = chain->surface->id;
+        const bool layer = registry.accepts_buffer_layer(id);
+        std::shared_ptr<gfx::ahb::Buffer> frame;
         {
             std::lock_guard lock(q->mutex);
-            status =
-                chain->images.readback(queue, q->family, index, wait_count, info->pWaitSemaphores);
+            status = chain->images.present(queue, q->family, index, wait_count,
+                                            info->pWaitSemaphores, layer, frame);
         }
         wait_count = 0;
         if (status != VK_SUCCESS) {
@@ -457,8 +463,11 @@ VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
         status = chain->check_size();
         if (status == VK_SUCCESS) {
             auto [w, h] = chain->extent;
-            if (!gfx::HostSurfaceRegistry::instance().publish_rgba(
-                    chain->surface->id, chain->images.pixels(), w, h, w * 4))
+            if (!frame || !gfx::ahb::gpu_image(frame.get())) registry.record_vulkan_readback();
+            bool published = frame
+                ? registry.publish_vulkan_buffer(id, std::move(frame), chain->images.opaque())
+                : registry.publish_rgba(id, chain->images.pixels(), w, h, w * 4);
+            if (!published)
                 status = VK_ERROR_SURFACE_LOST_KHR;
             else if (!pacing)
                 pacing = chain->pacing;

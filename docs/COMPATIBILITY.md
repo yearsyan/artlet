@@ -54,8 +54,8 @@ allocation share an EGLImage within the process, including across independent
 contexts. Use an EGL fence between GPU producers and consumers. Hosts with
 `EGL_ANDROID_native_fence_sync` can also pass an exported acquire fence to
 `AHardwareBuffer_lock`. CPU writes complete synchronously at unlock.
-Cross-process handles transfer CPU mappings only. The SurfaceControl
-compositor still takes a CPU snapshot when it latches a buffer.
+Cross-process handles transfer CPU mappings only. Explicit
+`SurfaceControl.Transaction.setBuffer` submissions still take a CPU snapshot.
 
 ### Guest Vulkan
 
@@ -70,11 +70,21 @@ measures registered entry points. It does not measure Vulkan conformance.
   (`brew install molten-vk`) is supported. The loader and driver are optional for GLES apps.
 - `--renderer` selects the Android UI renderer. `ARTLET_ANGLE_BACKEND` selects the
   macOS guest GLES backend. Neither setting forces an APK to use Vulkan.
-- FIFO swapchains support 2–4 single-layer RGBA8 or BGRA8 images. Presentation
-  waits for the GPU copy and reads the image back for composition. No Android
-  hardware buffer import/export, external synchronization or zero-copy presentation
-  is provided. Guest validation layers and custom allocation callbacks are
-  unsupported. The bridge uses the driver's default allocator.
+- FIFO swapchains support 2–4 single-layer RGBA8 or BGRA8 images. The GPU
+  renderer can composite SurfaceView layers through an internal `AHardwareBuffer`
+  on Linux with linear DMA-BUF export and EGL import, or on macOS with Metal
+  texture export and ANGLE Metal. Presentation still waits for one GPU copy
+  or blit. BGRA8 sRGB, unsupported formats or drivers, CPU rendering and older
+  runtime packs use readback.
+- In `artlet ctl status`, check `graphics.vulkanSharedFrames` and
+  `graphics.gpuBufferDraws` for GPU publication and HWUI sampling.
+  `vulkanReadbacks` counts staged presentations. `rasterBufferDraws` counts
+  CPU-backed drawable samples and `bufferDrawFailures` counts failed imports.
+  The compositor can skip or replay a frame. These counts can differ.
+  Set `ARTLET_VULKAN_SHARING=0` to force the original RGBA path.
+- Guest Vulkan hardware buffer import/export extensions, external synchronization,
+  validation layers and custom allocation callbacks remain unsupported. The
+  bridge uses the driver's default allocator.
 
 ### Key Native Subsystem Notes
 

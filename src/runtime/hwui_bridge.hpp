@@ -134,6 +134,8 @@ public:
             libhwui.symbol("artlet_hwui_create_host_surface", nullptr));
         set_metal_ = reinterpret_cast<SetMetalCallback>(
             libhwui.symbol("artlet_hwui_set_metal_frame_callback", nullptr));
+        draw_hardware_buffer_ = reinterpret_cast<DrawHardwareBuffer>(
+            libhwui.symbol("artlet_hwui_draw_hardware_buffer", nullptr));
         set_dmabuf_ = reinterpret_cast<SetDmaBufCallback<void>>(
             libhwui.symbol("artlet_hwui_set_dmabuf_frame_callback", nullptr));
         set_dmabuf_v2_ = reinterpret_cast<SetDmaBufCallback<int32_t>>(
@@ -202,6 +204,7 @@ public:
         configure_renderer_ = nullptr;
         create_host_surface_ = nullptr;
         set_metal_ = nullptr;
+        draw_hardware_buffer_ = nullptr;
         set_dmabuf_ = nullptr;
         set_dmabuf_v2_ = nullptr;
         resize_host_surface_ = nullptr;
@@ -228,6 +231,10 @@ public:
 
     // Optional Darwin extension. Older v2 packs keep publishing RGBA.
     using MetalCallback = void (*)(void*, void*, uint64_t, void*);
+    using DrawHardwareBuffer = int32_t (*)(void*, int32_t, int32_t, float, float, float,
+                                          int32_t, void*, void*, const void* (*)(void*),
+                                          void (*)(void*), void (*)(void*, int32_t));
+    DrawHardwareBuffer raw_draw_hardware_buffer() const { return draw_hardware_buffer_; }
     using SetMetalCallback = int32_t (*)(uint64_t, MetalCallback);
     bool set_metal_callback(uint64_t id, MetalCallback cb) const {
         return bound_ && set_metal_ && set_metal_(id, cb);
@@ -405,6 +412,7 @@ public:
 
 private:
     SetMetalCallback set_metal_ = nullptr;
+    DrawHardwareBuffer draw_hardware_buffer_ = nullptr;
     SetDmaBufCallback<void> set_dmabuf_ = nullptr;
     SetDmaBufCallback<int32_t> set_dmabuf_v2_ = nullptr;
     bool bound_ = false;

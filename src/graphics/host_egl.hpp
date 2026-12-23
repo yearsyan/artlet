@@ -14,7 +14,7 @@
 
 namespace artlet::gfx {
 
-namespace ahb { struct Buffer; }
+namespace ahb { struct Buffer; struct ExternalImage; }
 
 // Portable Khronos EGL 1.5 ABI types (exact ABI match with Android NDK & Linux libEGL).
 using EGLBoolean = uint32_t;
@@ -240,6 +240,7 @@ public:
     void destroy_physical_image(void* phys_image);
     void* resolve_physical_image(EGLImage image) const;
     std::shared_ptr<ahb::Buffer> native_buffer(EGLImage image) const;
+    std::shared_ptr<void> import_buffer_image(const ahb::ExternalImage&);
     // One isolated context for CPU access, including threads without a guest context.
     bool transfer_buffer(std::shared_ptr<void>& image, int width, int height,
                          void* pixels, bool upload);

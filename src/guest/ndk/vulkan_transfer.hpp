@@ -1,13 +1,15 @@
 #pragma once
 
 #include "guest/ndk/vulkan_dispatch.hpp"
+#include "graphics/hardware_buffer.hpp"
 
+#include <memory>
 #include <vector>
 
 namespace artlet::guest::vk {
 
-// One set of ordinary device-local images and a persistent, CPU-visible
-// transfer buffer per swapchain. The compositor copies the pixels on publish.
+// Present immutable snapshots. A guest can immediately reacquire a swapchain
+// image, while HWUI can replay an older display list for an arbitrary time.
 class SwapchainImages {
 public:
     SwapchainImages(VkDevice device, VkPhysicalDevice gpu);
@@ -15,22 +17,33 @@ public:
     SwapchainImages(const SwapchainImages&) = delete;
     SwapchainImages& operator=(const SwapchainImages&) = delete;
 
-    VkResult create(const VkSwapchainCreateInfoKHR& info);
+    VkResult create(const VkSwapchainCreateInfoKHR& info, bool export_images);
     VkResult enumerate_images(uint32_t* count, VkImage* out) const;
-    VkResult readback(VkQueue queue,
-                      uint32_t family,
-                      uint32_t index,
-                      uint32_t wait_count,
-                      const VkSemaphore* waits);
+    using Frame = std::shared_ptr<gfx::ahb::Buffer>;
+    VkResult present(VkQueue queue, uint32_t family, uint32_t index, uint32_t wait_count,
+                     const VkSemaphore* waits, bool layer, Frame& frame);
+    bool opaque() const { return opaque_; }
     const uint8_t* pixels() const { return static_cast<const uint8_t*>(mapped_); }
 
 private:
     VkResult allocate(const VkMemoryRequirements& requirements,
                       VkMemoryPropertyFlags required,
                       VkMemoryPropertyFlags preferred,
-                      VkDeviceMemory* memory);
-    VkResult record(uint32_t family, uint32_t index);
+                      VkDeviceMemory* memory, const void* next = nullptr);
+    struct Export {
+        VkDevice device;
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        ~Export();
+    };
+    static bool supports_export(VkPhysicalDevice gpu, const VkSwapchainCreateInfoKHR& info);
+    Frame export_image(Export& dst);
+    Frame raster_frame();
+    VkResult create_staging();
+    void destroy_staging();
+    VkResult record(uint32_t family, uint32_t index, VkImage target);
     VkDevice device_;
+    VkPhysicalDevice gpu_;
     VkPhysicalDeviceMemoryProperties properties_{};
     VkExtent2D extent_{};
     std::vector<VkImage> images_;
@@ -41,7 +54,10 @@ private:
     VkFence fence_ = VK_NULL_HANDLE;
     uint32_t family_ = VK_QUEUE_FAMILY_IGNORED;
     VkCommandPool pool_ = VK_NULL_HANDLE;
+    VkCommandBuffer export_copy_ = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> copies_;
+    std::vector<Frame> raster_pool_;
+    bool export_images_ = false;
     bool bgra_ = false;
     bool opaque_ = false;
 };

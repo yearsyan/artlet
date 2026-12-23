@@ -25,6 +25,7 @@ From the repository root, run `bash runtime/build/apply-patches.sh <aosp-work-di
   - `0008-host-ndk-looper.patch`: Skip kernel Binder driver flush calls when polling a local host `Looper`.
   - `0009-host-ndk-input.patch`: Register framework `InputQueue` JNI methods and compile AOSP's NDK input API into the shared host runtime library.
   - `0010-host-hwui-dmabuf.patch`: Export Linux HWUI frames as independent single-plane DMA-BUFs with acquire fences when supported. Retain the RGBA callback for older clients and drivers without sharing support.
+  - `0011-host-hwui-buffer-drawable.patch`: Record hardware buffer layers in a Skia display list and sample their EGL images on RenderThread. Darwin builds the same drawable through CMake.
 - `frameworks-native/`
   - `0001-host-choreographer.patch`: Connect `libgui` `Choreographer` to the host display clock and `Looper` message dispatch while leaving device `SurfaceFlinger` builds unchanged.
 

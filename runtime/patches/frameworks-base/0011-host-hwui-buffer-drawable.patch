@@ -1,0 +1,130 @@
+diff --git a/libs/hwui/Android.bp b/libs/hwui/Android.bp
+index d1687ec..340bc32 100644
+--- a/libs/hwui/Android.bp
++++ b/libs/hwui/Android.bp
+@@ -797,6 +797,7 @@ cc_library_host_shared {
+     srcs: [
+         "platform/artlet/HostEglManager.cpp",
+         "platform/artlet/DmaBufTarget.cpp",
++        "platform/artlet/HardwareBufferDrawable.cpp",
+         "platform/artlet/HostGraphicsBridge.cpp",
+         "platform/artlet/HostSkiaOpenGLPipeline.cpp",
+         "platform/artlet/renderthread/RenderThread.cpp",
+diff --git a/libs/hwui/platform/artlet/HardwareBufferDrawable.cpp b/libs/hwui/platform/artlet/HardwareBufferDrawable.cpp
+new file mode 100644
+index 0000000..088a396
+--- /dev/null
++++ b/libs/hwui/platform/artlet/HardwareBufferDrawable.cpp
+@@ -0,0 +1,112 @@
++#include "HostEglManager.h"
++#include "HostRuntimeState.h"
++#include "hwui/Canvas.h"
++
++#include <SkCanvas.h>
++#include <SkData.h>
++#include <SkDrawable.h>
++#include <SkImage.h>
++#include <SkPaint.h>
++#include <include/gpu/ganesh/GrBackendSurface.h>
++#include <include/gpu/ganesh/SkImageGanesh.h>
++#include <include/gpu/ganesh/gl/GrGLBackendSurface.h>
++
++namespace android::uirenderer::artlet {
++namespace {
++
++using Release = void (*)(void*);
++using Pixels = const void* (*)(void*);
++using Sampled = void (*)(void*, int32_t);
++
++// The display list owns a snapshot, never a pointer to a reusable swapchain
++// image. Import it only when the RenderThread has made its GLES context current.
++class HardwareBufferDrawable final : public SkDrawable {
++public:
++    HardwareBufferDrawable(int w, int h, float dw, float dh, float alpha, bool opaque,
++                           void* image, void* owner, Pixels pixels, Release release, Sampled sampled)
++          : mWidth(w), mHeight(h), mDst(SkRect::MakeWH(dw, dh)), mAlpha(alpha),
++            mOpaque(opaque), mImage(image), mOwner(owner), mPixels(pixels), mRelease(release),
++            mSampled(sampled) {}
++    ~HardwareBufferDrawable() override { mRelease(mOwner); }
++
++private:
++    SkRect onGetBounds() override { return mDst; }
++
++    sk_sp<SkImage> raster() {
++        const void* pixels = mPixels(mOwner);
++        if (!pixels) return nullptr;
++        auto info = SkImageInfo::Make(mWidth, mHeight, kRGBA_8888_SkColorType,
++                                      mOpaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType);
++        // A deferred upload can outlive this display list. Keep the underlying
++        // buffer alive until Skia has finished with the pixel data.
++        ref();
++        auto data = SkData::MakeWithProc(pixels, info.computeMinByteSize(),
++                [](const void*, void* p) { static_cast<HardwareBufferDrawable*>(p)->unref(); }, this);
++        return SkImages::RasterFromData(info, std::move(data), info.minRowBytes());
++    }
++
++    sk_sp<SkImage> importTexture(SkCanvas* canvas) {
++        const auto alpha = mOpaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType;
++        auto* egl = getRenderThreadEglManager();
++        auto* ctx = GrAsDirectContext(canvas->recordingContext());
++        if (!egl || !egl->isCurrent() || !ctx || ctx->abandoned()) return nullptr;
++        using BindImage = void (*)(GLenum, void*);
++        auto target = reinterpret_cast<BindImage>(egl->resolve("glEGLImageTargetTexture2DOES"));
++        auto gen = reinterpret_cast<decltype(&glGenTextures)>(egl->resolve("glGenTextures"));
++        auto bind = reinterpret_cast<decltype(&glBindTexture)>(egl->resolve("glBindTexture"));
++        auto remove = reinterpret_cast<decltype(&glDeleteTextures)>(egl->resolve("glDeleteTextures"));
++        auto error = reinterpret_cast<decltype(&glGetError)>(egl->resolve("glGetError"));
++        if (!target || !gen || !bind || !remove || !error) return nullptr;
++        GLuint name = 0;
++        gen(1, &name);
++        if (!name) return nullptr;
++        bind(GL_TEXTURE_2D, name);
++        target(GL_TEXTURE_2D, mImage);
++        ctx->resetContext(kTextureBinding_GrGLBackendState);
++        if (error() != GL_NO_ERROR) {
++            remove(1, &name);
++            return nullptr;
++        }
++        GrGLTextureInfo info{GL_TEXTURE_2D, name, GL_RGBA8};
++        auto texture = GrBackendTextures::MakeGL(mWidth, mHeight, skgpu::Mipmapped::kNo, info);
++        auto result = SkImages::AdoptTextureFrom(ctx, texture, kTopLeft_GrSurfaceOrigin,
++                                                  kRGBA_8888_SkColorType, alpha);
++        if (!result) remove(1, &name);
++        return result;
++    }
++
++    void onDraw(SkCanvas* canvas) override {
++        auto image = mImage ? importTexture(canvas) : raster();
++        mSampled(mOwner, image ? (mImage ? 1 : 0) : -1);
++        if (!image && mImage) image = raster();
++        if (!image) return;
++        SkPaint paint;
++        paint.setAlphaf(mAlpha);
++        canvas->drawImageRect(image, mDst, SkSamplingOptions(SkFilterMode::kLinear), &paint);
++    }
++
++    const int mWidth, mHeight;
++    const SkRect mDst;
++    const float mAlpha;
++    const bool mOpaque;
++    void* const mImage;
++    void* const mOwner;
++    Pixels mPixels;
++    Release mRelease;
++    Sampled mSampled;
++};
++}  // namespace
++
++extern "C" __attribute__((visibility("default")))
++int32_t artlet_hwui_draw_hardware_buffer(void* nativeCanvas, int32_t width, int32_t height,
++                                         float dw, float dh, float alpha, int32_t opaque,
++                                         void* image, void* owner, Pixels pixels,
++                                         Release release, Sampled sampled) {
++    auto* canvas = nativeCanvas ? static_cast<Canvas*>(nativeCanvas)->asSkCanvas() : nullptr;
++    if (!canvas || width <= 0 || height <= 0 || !owner || !pixels || !release || !sampled) return 0;
++    auto drawable = sk_make_sp<HardwareBufferDrawable>(width, height, dw, dh, alpha, opaque != 0,
++                                                       image, owner, pixels, release, sampled);
++    canvas->drawDrawable(drawable.get());
++    return 1;
++}
++}  // namespace android::uirenderer::artlet

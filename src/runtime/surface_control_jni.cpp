@@ -333,6 +333,44 @@ jstring sc_native_get_name(JNIEnv* env, jclass, jlong /*sc*/) {
     return env->NewStringUTF("ArtletSurfaceControl");
 }
 
+static jboolean draw_buffer(JNIEnv* env, jclass, jobject canvas, jlong surface_id,
+                            jfloat width, jfloat height, jfloat alpha) {
+    const auto* hwui = g_hwui_bridge.load(std::memory_order_acquire);
+    auto draw = hwui ? hwui->raw_draw_hardware_buffer() : nullptr;
+    if (!draw || !canvas) return JNI_FALSE;
+    auto snap = HostSurfaceRegistry::instance().latest_frame(surface_id);
+    if (!snap || !snap->hardware_buffer) return JNI_FALSE;
+    jclass cls = env->GetObjectClass(canvas);
+    if (!cls) return JNI_FALSE;
+    auto field = env->GetFieldID(cls, "mNativeCanvasWrapper", "J");
+    env->DeleteLocalRef(cls);
+    if (!field) return JNI_FALSE;
+    auto* wrapper = reinterpret_cast<void*>(env->GetLongField(canvas, field));
+    if (!wrapper) return JNI_FALSE;
+    auto* image = gfx::ahb::gpu_image(snap->hardware_buffer.get());
+
+    // The display list may survive both this frame and the Vulkan swapchain.
+    struct Owner {
+        uint64_t surface;
+        std::shared_ptr<gfx::ahb::Buffer> buffer;
+    };
+    auto* owner = new Owner{static_cast<uint64_t>(surface_id), snap->hardware_buffer};
+    if (draw(wrapper, snap->width, snap->height, width, height, alpha, snap->opaque,
+             image, owner,
+             [](void* p) -> const void* {
+                 return gfx::ahb::compositor_pixels(static_cast<Owner*>(p)->buffer.get());
+             },
+             [](void* p) { delete static_cast<Owner*>(p); },
+             [](void* p, int32_t result) {
+                 HostSurfaceRegistry::instance().record_buffer_draw(
+                     static_cast<Owner*>(p)->surface, result);
+             })) {
+        return JNI_TRUE;
+    }
+    delete owner;
+    return JNI_FALSE;
+}
+
 static jlong begin_window_frame(JNIEnv*, jclass) {
     return static_cast<jlong>(HostSurfaceRegistry::instance().begin_frame());
 }
@@ -343,6 +381,8 @@ static void window_frame_committed(JNIEnv*, jclass, jlong serial) {
 
 bool register_surface_control(JNIEnv* env, std::string* error) {
     const JNINativeMethod frame_methods[] = {
+        make_method("nativeDrawBuffer", "(Landroid/graphics/Canvas;JFFF)Z",
+                    reinterpret_cast<void*>(&draw_buffer)),
         make_method("nativeBeginFrame", "()J", reinterpret_cast<void*>(&begin_window_frame)),
         make_method("nativeFrameCommitted", "(J)V", reinterpret_cast<void*>(&window_frame_committed)),
     };

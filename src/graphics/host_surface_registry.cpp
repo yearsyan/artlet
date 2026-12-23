@@ -67,6 +67,7 @@ struct HostSurfaceRegistry::ChildSurfaceEntry {
     void* hook_userdata = nullptr;
     std::shared_ptr<const FrameSnapshot> latest_frame;
     int64_t pending_timestamp_ns = 0;
+    bool buffer_draw_failed = false;
     bool destroyed = false;
 };
 
@@ -236,6 +237,7 @@ void HostSurfaceRegistry::on_child_surface_frame(uint64_t surface_id,
     snap->width = width;
     snap->height = height;
     snap->frame_number = frame_number;
+    snap->timestamp_ns = timestamp_ns;
     const size_t row_bytes = static_cast<size_t>(width) * 4u;
     if (static_cast<size_t>(stride_bytes) == row_bytes) {
         // Allocate and copy once. Keep the published snapshot immutable.
@@ -249,6 +251,55 @@ void HostSurfaceRegistry::on_child_surface_frame(uint64_t surface_id,
         }
     }
 
+    publish_snapshot(surface_id, std::move(snap));
+}
+
+void HostSurfaceRegistry::enable_buffer_layers(bool enabled) {
+    std::lock_guard lock(mu_);
+    buffer_layers_enabled_ = enabled;
+}
+
+bool HostSurfaceRegistry::accepts_buffer_layer(uint64_t id) const {
+    std::lock_guard lock(mu_);
+    auto it = child_surfaces_.find(id);
+    return buffer_layers_enabled_ &&
+           it != child_surfaces_.end() && it->second && !it->second->destroyed &&
+           !it->second->buffer_draw_failed &&
+           it->second->kind == ChildSurfaceKind::SurfaceViewLayer && !it->second->hook;
+}
+
+void HostSurfaceRegistry::record_vulkan_readback() {
+    std::lock_guard lock(mu_);
+    ++buffer_stats_.vulkan_readbacks;
+}
+
+void HostSurfaceRegistry::record_buffer_draw(uint64_t id, int32_t result) {
+    std::lock_guard lock(mu_);
+    if (result < 0) {
+        ++buffer_stats_.buffer_draw_failures;
+        auto it = child_surfaces_.find(id);
+        if (it != child_surfaces_.end() && it->second) it->second->buffer_draw_failed = true;
+    } else if (result) {
+        ++buffer_stats_.gpu_buffer_draws;
+    } else {
+        ++buffer_stats_.raster_buffer_draws;
+    }
+}
+
+bool HostSurfaceRegistry::publish_vulkan_buffer(uint64_t id, std::shared_ptr<ahb::Buffer> buffer,
+                                                 bool opaque) {
+    if (!buffer) return false;
+    ahb::Desc desc{};
+    ahb::describe(buffer.get(), &desc);
+    auto snap = std::make_shared<FrameSnapshot>();
+    snap->width = desc.width;
+    snap->height = desc.height;
+    snap->opaque = opaque;
+    snap->hardware_buffer = std::move(buffer);
+    return publish_snapshot(id, std::move(snap));
+}
+
+bool HostSurfaceRegistry::publish_snapshot(uint64_t surface_id, std::shared_ptr<FrameSnapshot> snap) {
     ChildSurfaceFrameHook hook = nullptr;
     void* hook_ud = nullptr;
     uint64_t owner_id = 0;
@@ -261,10 +312,18 @@ void HostSurfaceRegistry::on_child_surface_frame(uint64_t surface_id,
         std::lock_guard<std::mutex> lock(mu_);
         auto it = child_surfaces_.find(surface_id);
         if (it == child_surfaces_.end() || !it->second || it->second->destroyed) {
-            return;
+            return false;
         }
         auto& entry = *it->second;
-        int64_t ts = timestamp_ns;
+        if (snap->hardware_buffer) {
+            if (entry.kind != ChildSurfaceKind::SurfaceViewLayer || entry.hook) return false;
+            if (ahb::gpu_image(snap->hardware_buffer.get())) ++buffer_stats_.vulkan_shared_frames;
+        }
+        // Native window callbacks and direct buffer publications share a sequence.
+        if (entry.latest_frame && snap->frame_number <= entry.latest_frame->frame_number)
+            snap->frame_number = entry.latest_frame->frame_number + 1;
+        if (!snap->frame_number) snap->frame_number = 1;
+        int64_t ts = snap->timestamp_ns;
         if (ts == 0 && entry.pending_timestamp_ns != 0) {
             ts = entry.pending_timestamp_ns;
             entry.pending_timestamp_ns = 0;
@@ -284,7 +343,7 @@ void HostSurfaceRegistry::on_child_surface_frame(uint64_t surface_id,
         if (kind == ChildSurfaceKind::SurfaceViewLayer && owner_id != 0) {
             auto bit = bbqs_.find(owner_id);
             if (bit != bbqs_.end() && bit->second) {
-                bit->second->last_frame_num = frame_number;
+                bit->second->last_frame_num = snap->frame_number;
                 if (bit->second->sc_id != 0) {
                     root_sc_id = find_root_sc_locked(bit->second->sc_id);
                 }
@@ -300,6 +359,7 @@ void HostSurfaceRegistry::on_child_surface_frame(uint64_t surface_id,
     if (kind == ChildSurfaceKind::SurfaceViewLayer && scene_hook) {
         scene_hook(root_sc_id, surface_id, scene_ud);
     }
+    return true;
 }
 
 uint64_t HostSurfaceRegistry::create_child_surface(int32_t width,
@@ -1602,7 +1662,7 @@ std::vector<CompositedLayer> HostSurfaceRegistry::snapshot_composited_layers(
 
 SurfaceRegistryStats HostSurfaceRegistry::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
-    SurfaceRegistryStats st;
+    SurfaceRegistryStats st = buffer_stats_;
     st.live_surface_controls = surface_controls_.size();
     st.live_transactions = transactions_.size();
     st.live_bbqs = bbqs_.size();

@@ -1,4 +1,5 @@
 #include "agent/json.hpp"
+#include "graphics/host_surface_registry.hpp"
 #include "platform/startup_trace.hpp"
 #include "platform/system_properties.hpp"
 #include "runtime/art_jni.hpp"
@@ -754,6 +755,10 @@ bool ArtRuntimeBackend::init_vm_and_host_runtime(const std::filesystem::path& fr
             }
         }
 
+        const char* sharing = std::getenv("ARTLET_VULKAN_SHARING");
+        gfx::HostSurfaceRegistry::instance().enable_buffer_layers(
+            graphics_telemetry_.selected == "gpu" && hwui_bridge_.raw_draw_hardware_buffer() &&
+            (!sharing || std::string_view(sharing) != "0"));
         artlet::startup::mark("renderer_configured");
         // Seed ro.system.product.cpu.abilist64 in shared libbase.so BEFORE HostRuntime JNI_OnLoad
         // so upstream property_initialize_ro_cpu_abilist() generates ro.product.cpu.abilist*

@@ -20,6 +20,16 @@ struct Planes { uint32_t planeCount; Plane planes[4]; };
 static_assert(sizeof(Desc) == 40 && offsetof(Desc, usage) == 16 && sizeof(Planes) == 72);
 
 struct Buffer;
+// A single-plane RGBA8 snapshot. The EGL import retains the native allocation
+// independently of the producer's VkImage and VkDevice.
+struct ExternalImage {
+    uint32_t width = 0, height = 0;
+    int fd = -1;
+    uint32_t stride = 0, offset = 0;
+    void* metal_texture = nullptr;
+};
+ARTLET_GFX_API Buffer* import_image(const ExternalImage&);
+ARTLET_GFX_API void* gpu_image(const Buffer*);
 ARTLET_GFX_API int supported(const Desc*);
 ARTLET_GFX_API int allocate(const Desc*, Buffer**);
 ARTLET_GFX_API void acquire(Buffer*);
@@ -41,7 +51,7 @@ ARTLET_GFX_API int duplicate_fd(const Buffer*);
 ARTLET_GFX_API int import_fd(int owned_fd, const Desc&, uint64_t id, Buffer**);
 
 bool can_image(const Buffer*);
-const uint8_t* compositor_pixels(const Buffer*);
+ARTLET_GFX_API const uint8_t* compositor_pixels(const Buffer*);
 bool bind_image(Buffer*, uint32_t target, bool renderbuffer);
 #if defined(__APPLE__)
 void* create_metal_image(void* display, void* (*create)(void*, void*, uint32_t, void*, const int32_t*),

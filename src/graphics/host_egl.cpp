@@ -1,5 +1,10 @@
 #include "graphics/host_egl.hpp"
 
+#if defined(__linux__)
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#endif
+
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #endif
@@ -2017,6 +2022,35 @@ std::shared_ptr<ahb::Buffer> HostEglLayer::native_buffer(EGLImage image) const {
     std::lock_guard guard(mu_);
     auto it = buffer_images_.find(image);
     return it == buffer_images_.end() ? nullptr : it->second;
+}
+
+std::shared_ptr<void> HostEglLayer::import_buffer_image(const ahb::ExternalImage& source) {
+    std::lock_guard guard(mu_);
+    if (!ensure_physical_display_locked() || !fns_->createImageKHR || !fns_->destroyImageKHR)
+        return {};
+    auto dpy = phys_display_;
+    const char* extensions = fns_->queryString(dpy, kEglExtensions);
+    if (!extensions) return {};
+    void* image = nullptr;
+#if defined(__APPLE__)
+    if (!source.metal_texture || !std::strstr(extensions, "EGL_ANGLE_metal_texture_client_buffer"))
+        return {};
+    constexpr EGLenum kMetalTextureAngle = 0x34a7;
+    image = fns_->createImageKHR(dpy, nullptr, kMetalTextureAngle, source.metal_texture, nullptr);
+#elif defined(__linux__)
+    if (source.fd < 0 || !std::strstr(extensions, "EGL_EXT_image_dma_buf_import_modifiers"))
+        return {};
+    constexpr EGLint kAbgr8888 = 0x34324241;  // DRM_FORMAT_ABGR8888 (RGBA byte order)
+    const EGLint attrs[] = {
+        EGL_WIDTH, EGLint(source.width), EGL_HEIGHT, EGLint(source.height),
+        EGL_LINUX_DRM_FOURCC_EXT, kAbgr8888, EGL_DMA_BUF_PLANE0_FD_EXT, source.fd,
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGLint(source.offset),
+        EGL_DMA_BUF_PLANE0_PITCH_EXT, EGLint(source.stride),
+        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0, EGL_NONE};
+    image = fns_->createImageKHR(dpy, nullptr, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
+#endif
+    if (!image) return {};
+    return {image, [dpy, destroy = fns_->destroyImageKHR](void* value) { destroy(dpy, value); }};
 }
 
 bool HostEglLayer::transfer_buffer(std::shared_ptr<void>& image, int width, int height,

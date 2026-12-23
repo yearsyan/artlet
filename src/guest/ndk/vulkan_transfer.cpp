@@ -1,5 +1,7 @@
 #include "guest/ndk/vulkan_transfer.hpp"
 
+#include <cstdio>
+
 namespace artlet::guest::vk {
 namespace {
 
@@ -73,7 +75,8 @@ void vkCmdWaitEvents(VkCommandBuffer cmd,
                              translate(images, ni, scratch));
 }
 
-SwapchainImages::SwapchainImages(VkDevice device, VkPhysicalDevice gpu) : device_(device) {
+SwapchainImages::SwapchainImages(VkDevice device, VkPhysicalDevice gpu)
+    : device_(device), gpu_(gpu) {
     driver().vkGetPhysicalDeviceMemoryProperties(gpu, &properties_);
 }
 
@@ -81,9 +84,7 @@ SwapchainImages::~SwapchainImages() {
     const auto& vk = driver();
     if (pool_) vk.vkDestroyCommandPool(device_, pool_, nullptr);
     if (fence_) vk.vkDestroyFence(device_, fence_, nullptr);
-    if (mapped_) vk.vkUnmapMemory(device_, memory_);
-    if (buffer_) vk.vkDestroyBuffer(device_, buffer_, nullptr);
-    if (memory_) vk.vkFreeMemory(device_, memory_, nullptr);
+    destroy_staging();
     for (auto image : images_)
         if (image) vk.vkDestroyImage(device_, image, nullptr);
     for (auto mem : backing_)
@@ -93,9 +94,10 @@ SwapchainImages::~SwapchainImages() {
 VkResult SwapchainImages::allocate(const VkMemoryRequirements& requirements,
                                    VkMemoryPropertyFlags required,
                                    VkMemoryPropertyFlags preferred,
-                                   VkDeviceMemory* memory) {
+                                   VkDeviceMemory* memory, const void* next) {
     VkMemoryAllocateInfo alloc{};
     alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc.pNext = next;
     alloc.allocationSize = requirements.size;
     alloc.memoryTypeIndex = UINT32_MAX;
     for (uint32_t i = 0; i < properties_.memoryTypeCount; ++i) {
@@ -110,12 +112,13 @@ VkResult SwapchainImages::allocate(const VkMemoryRequirements& requirements,
     return driver().vkAllocateMemory(device_, &alloc, nullptr, memory);
 }
 
-VkResult SwapchainImages::create(const VkSwapchainCreateInfoKHR& info) {
+VkResult SwapchainImages::create(const VkSwapchainCreateInfoKHR& info, bool export_images) {
     const auto& vk = driver();
     extent_ = info.imageExtent;
     opaque_ = info.compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     bgra_ =
         info.imageFormat == VK_FORMAT_B8G8R8A8_UNORM || info.imageFormat == VK_FORMAT_B8G8R8A8_SRGB;
+    export_images_ = export_images && supports_export(gpu_, info);
     images_.resize(info.minImageCount);
     backing_.resize(info.minImageCount);
     copies_.resize(info.minImageCount);
@@ -143,6 +146,24 @@ VkResult SwapchainImages::create(const VkSwapchainCreateInfoKHR& info) {
         if (status != VK_SUCCESS) return status;
     }
 
+    VkFenceCreateInfo fence{};
+    fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    return vk.vkCreateFence(device_, &fence, nullptr, &fence_);
+}
+
+void SwapchainImages::destroy_staging() {
+    const auto& vk = driver();
+    if (mapped_) vk.vkUnmapMemory(device_, memory_);
+    if (buffer_) vk.vkDestroyBuffer(device_, buffer_, nullptr);
+    if (memory_) vk.vkFreeMemory(device_, memory_, nullptr);
+    mapped_ = nullptr;
+    buffer_ = VK_NULL_HANDLE;
+    memory_ = VK_NULL_HANDLE;
+}
+
+VkResult SwapchainImages::create_staging() {
+    const auto& vk = driver();
+    VkMemoryRequirements req{};
     VkBufferCreateInfo buffer{};
     buffer.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     buffer.size = VkDeviceSize(extent_.width) * extent_.height * 4;
@@ -156,79 +177,135 @@ VkResult SwapchainImages::create(const VkSwapchainCreateInfoKHR& info) {
     if (status != VK_SUCCESS) return status;
     status = vk.vkBindBufferMemory(device_, buffer_, memory_, 0);
     if (status != VK_SUCCESS) return status;
-    status = vk.vkMapMemory(device_, memory_, 0, VK_WHOLE_SIZE, 0, &mapped_);
-    if (status != VK_SUCCESS) return status;
-    VkFenceCreateInfo fence{};
-    fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    return vk.vkCreateFence(device_, &fence, nullptr, &fence_);
+    return vk.vkMapMemory(device_, memory_, 0, VK_WHOLE_SIZE, 0, &mapped_);
 }
 
 VkResult SwapchainImages::enumerate_images(uint32_t* count, VkImage* out) const {
     return enumerate(count, out, images_.data(), images_.size());
 }
 
-VkResult SwapchainImages::record(uint32_t family, uint32_t index) {
+VkResult SwapchainImages::record(uint32_t family, uint32_t index, VkImage target) {
     const auto& vk = driver();
     if (family_ != family) {
         if (pool_) vk.vkDestroyCommandPool(device_, pool_, nullptr);
         pool_ = VK_NULL_HANDLE;
         family_ = VK_QUEUE_FAMILY_IGNORED;
         std::fill(copies_.begin(), copies_.end(), VK_NULL_HANDLE);
+        export_copy_ = VK_NULL_HANDLE;
         VkCommandPoolCreateInfo pool{};
         pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         pool.queueFamilyIndex = family;
+        pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         auto status = vk.vkCreateCommandPool(device_, &pool, nullptr, &pool_);
         if (status != VK_SUCCESS) return status;
         family_ = family;
     }
-    if (copies_[index]) return VK_SUCCESS;
-    VkCommandBufferAllocateInfo alloc{};
-    alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    alloc.commandPool = pool_;
-    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    alloc.commandBufferCount = 1;
-    VkCommandBuffer cmd{};
-    auto status = vk.vkAllocateCommandBuffers(device_, &alloc, &cmd);
+    // Staging destinations are fixed and their commands can be replayed.
+    // Exported destinations change with every presentation.
+    if (!target && copies_[index]) return VK_SUCCESS;
+    auto cmd = target ? export_copy_ : VK_NULL_HANDLE;
+    VkResult status;
+    if (!cmd) {
+        VkCommandBufferAllocateInfo alloc{};
+        alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        alloc.commandPool = pool_;
+        alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        alloc.commandBufferCount = 1;
+        status = vk.vkAllocateCommandBuffers(device_, &alloc, &cmd);
+    } else {
+        status = vk.vkResetCommandBuffer(cmd, 0);
+    }
     if (status != VK_SUCCESS) return status;
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     status = vk.vkBeginCommandBuffer(cmd, &begin);
     if (status != VK_SUCCESS) return status;
 
-    VkImageMemoryBarrier barrier{};
-    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.image = images_[index];
-    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    VkImageMemoryBarrier barriers[2]{};
+    auto& src = barriers[0];
+    src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    src.srcQueueFamilyIndex = src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    src.image = images_[index];
+    src.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    src.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    src.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    auto& dst = barriers[1];
+    dst = src;
+    dst.image = target;
+    dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    dst.srcAccessMask = 0;
+    dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            0, 0, nullptr, 0, nullptr, 1, &barrier);
-    VkBufferImageCopy region{};
-    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {extent_.width, extent_.height, 1};
-    vk.vkCmdCopyImageToBuffer(cmd, images_[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer_, 1,
-                              &region);
-    std::swap(barrier.oldLayout, barrier.newLayout);
-    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    barrier.dstAccessMask = 0;
+                            0, 0, nullptr, 0, nullptr, target ? 2 : 1, barriers);
+    const VkImageSubresourceLayers color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    const VkExtent3D size{extent_.width, extent_.height, 1};
+    if (target) {
+        if (bgra_) {
+            const VkOffset3D end{int32_t(size.width), int32_t(size.height), 1};
+            const VkImageBlit blit{color, {{}, end}, color, {{}, end}};
+            vk.vkCmdBlitImage(cmd, src.image, src.newLayout, target, dst.newLayout, 1, &blit,
+                              VK_FILTER_NEAREST);
+        } else {
+            const VkImageCopy region{color, {}, color, {}, size};
+            vk.vkCmdCopyImage(cmd, src.image, src.newLayout, target, dst.newLayout, 1, &region);
+        }
+        dst.oldLayout = dst.newLayout;
+        dst.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        dst.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        dst.dstAccessMask = 0;
+#ifndef __APPLE__
+        dst.srcQueueFamilyIndex = family;
+        dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+#endif
+    } else {
+        VkBufferImageCopy region{};
+        region.imageSubresource = color;
+        region.imageExtent = size;
+        vk.vkCmdCopyImageToBuffer(cmd, src.image, src.newLayout, buffer_, 1, &region);
+    }
+    std::swap(src.oldLayout, src.newLayout);
+    src.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    src.dstAccessMask = 0;
     VkMemoryBarrier host{};
     host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
-                            &host, 0, nullptr, 1, &barrier);
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            target ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_HOST_BIT,
+                            0, target ? 0 : 1, &host, 0, nullptr, target ? 2 : 1, barriers);
     status = vk.vkEndCommandBuffer(cmd);
-    if (status == VK_SUCCESS) copies_[index] = cmd;
+    if (status == VK_SUCCESS) {
+        if (target) export_copy_ = cmd;
+        else copies_[index] = cmd;
+    }
     return status;
 }
 
-VkResult SwapchainImages::readback(
-    VkQueue queue, uint32_t family, uint32_t index, uint32_t wait_count, const VkSemaphore* waits) {
+VkResult SwapchainImages::present(VkQueue queue, uint32_t family, uint32_t index,
+                                  uint32_t wait_count, const VkSemaphore* waits, bool layer,
+                                  Frame& frame) {
     const auto& vk = driver();
-    auto status = record(family, index);
+    Export dst{device_};
+    // Negotiate before submitting. A failed import must not consume a binary
+    // semaphore twice or require the guest to submit another frame.
+    if (layer && export_images_) {
+        frame = export_image(dst);
+        if (!frame) {
+            export_images_ = false;
+            std::fprintf(stderr, "[Artlet][Vulkan] image export unavailable, using staging\n");
+        }
+    }
+    if (!frame && !mapped_) {
+        auto status = create_staging();
+        if (status != VK_SUCCESS) {
+            destroy_staging();
+            return status;
+        }
+    }
+    auto status = record(family, index, frame ? dst.image : VK_NULL_HANDLE);
     if (status != VK_SUCCESS) return status;
     status = vk.vkResetFences(device_, 1, &fence_);
     if (status != VK_SUCCESS) return status;
@@ -239,23 +316,29 @@ VkResult SwapchainImages::readback(
     submit.pWaitSemaphores = waits;
     submit.pWaitDstStageMask = stages.data();
     submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &copies_[index];
+    submit.pCommandBuffers = frame ? &export_copy_ : &copies_[index];
     status = vk.vkQueueSubmit(queue, 1, &submit, fence_);
     if (status != VK_SUCCESS) return status;
     status = vk.vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
     if (status != VK_SUCCESS) return status;
+    // The fence covers the guest waits, copy and release. The imported EGL
+    // image now owns its storage independently of this queue and device.
+    if (frame) return VK_SUCCESS;
     VkMappedMemoryRange range{};
     range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
     range.memory = memory_;
     range.size = VK_WHOLE_SIZE;
     status = vk.vkInvalidateMappedMemoryRanges(device_, 1, &range);
     if (status != VK_SUCCESS) return status;
-    if (bgra_ || opaque_) {
+    if (bgra_) {
         auto* p = static_cast<uint8_t*>(mapped_);
-        for (size_t i = 0; i < size_t(extent_.width) * extent_.height; ++i, p += 4) {
-            if (bgra_) std::swap(p[0], p[2]);
-            if (opaque_) p[3] = 255;
-        }
+        for (size_t i = 0; i < size_t(extent_.width) * extent_.height; ++i, p += 4)
+            std::swap(p[0], p[2]);
+    }
+    if (layer) frame = raster_frame();
+    if (!frame && opaque_) {
+        auto* p = static_cast<uint8_t*>(mapped_);
+        for (size_t i = 0; i < size_t(extent_.width) * extent_.height; ++i) p[4 * i + 3] = 255;
     }
     return VK_SUCCESS;
 }
