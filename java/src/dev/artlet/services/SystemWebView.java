@@ -9,6 +9,7 @@ import android.os.Build;
 import android.view.View;
 import android.webkit.WebView;
 import dalvik.system.PathClassLoader;
+import dev.artlet.bootstrap.NativeBridge;
 
 import java.io.File;
 import java.io.IOException;
@@ -77,11 +78,19 @@ final class SystemWebView implements InvocationHandler {
                 WebView view = (WebView) args[0];
                 // The framework assigns mProvider only after createWebView returns.
                 // At attach time setLayerType can safely notify the real provider.
-                // Only this view needs a software canvas, not the containing window.
+                // Fall back independently of the rest of the window on old packs
+                // and drawing libraries without the RenderThread callback bridge.
                 view.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
                     @Override public void onViewAttachedToWindow(View v) {
                         v.removeOnAttachStateChangeListener(this);
-                        if (v.isHardwareAccelerated()) v.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+                        boolean eligible = v.isHardwareAccelerated()
+                                && v.getLayerType() != View.LAYER_TYPE_SOFTWARE;
+                        boolean hardware = eligible && NativeBridge.nativeWebViewDrawAvailable()
+                                && !"software".equals(System.getenv("ARTLET_WEBVIEW_DRAW"));
+                        if (eligible && !hardware) v.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+                        if ("1".equals(System.getenv("ARTLET_TRACE_WEBVIEW")))
+                            System.err.println("[Artlet][WebView] drawing=" +
+                                    (hardware ? "DrawFunctor" : "software"));
                     }
                     @Override public void onViewDetachedFromWindow(View v) {}
                 });

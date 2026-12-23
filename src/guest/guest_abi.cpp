@@ -60,6 +60,7 @@
 #include "guest/abi/guest_tls.hpp"
 #include "guest/guest_loader.hpp"
 #include "guest/ndk/ndk_apis.hpp"
+#include "graphics/webview_functor.hpp"
 #include "platform/pal.hpp"
 #include "platform/system_properties.hpp"
 
@@ -1264,6 +1265,10 @@ void GuestAbi::register_all_symbols() {
 
         // NDK graphics (libEGL.so, ANativeWindow_*).
         register_ndk_egl_symbols(add_raw);
+        gfx::webview::register_guest(add_raw, [](uintptr_t pc, uintptr_t state, int id, int event,
+                                               const void* args) {
+            reinterpret_cast<void (*)(uintptr_t, int, int, const void*)>(pc)(state, id, event, args);
+        });
         register_ndk_vulkan_symbols([&](const VulkanSymbol& symbol) {
             add_raw(symbol.name, symbol.native);
         });

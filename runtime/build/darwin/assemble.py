@@ -165,6 +165,7 @@ def assemble(work, pack, verify_image=check_image):
                  "frameworks-base/0011-host-hwui-buffer-drawable.patch",
                  "frameworks-base/0012-host-hwui-egl-sharing.patch",
                  "frameworks-base/0013-host-webview-single-process.patch",
+                 "frameworks-base/0014-host-webview-functor.patch",
                  "external-skia/0001-artlet-host-ganesh-gl.patch"):
         dst = pack / "notices/patches" / name
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -259,6 +260,7 @@ def assemble(work, pack, verify_image=check_image):
                                           "frameworks-base/0011-host-hwui-buffer-drawable.patch",
                                           "frameworks-base/0012-host-hwui-egl-sharing.patch",
                                           "frameworks-base/0013-host-webview-single-process.patch",
+                                          "frameworks-base/0014-host-webview-functor.patch",
                                           "frameworks-base/0006-host-surface-canvas-rgba.patch",
                                           "external-skia/0001-artlet-host-ganesh-gl.patch")],
         "artifactsSha256": {p.relative_to(pack).as_posix(): sha256(p)

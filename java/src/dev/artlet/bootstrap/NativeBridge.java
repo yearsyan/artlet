@@ -53,6 +53,7 @@ public final class NativeBridge {
     public static final int GPU_EVENT_REJECTED_STALE_FRAME = 5;
 
     public static native boolean nativeIsGpuRendererSelected();
+    public static native boolean nativeWebViewDrawAvailable();
     public static native void nativeSetRequiredGlEsVersion(int version);
 
     /** Guest Vulkan API version and Android hardware level, or null without qualifying hardware. */

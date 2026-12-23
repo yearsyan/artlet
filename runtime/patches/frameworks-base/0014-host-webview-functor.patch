@@ -1,0 +1,337 @@
+diff --git a/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp b/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp
+index 89e98f4..d4d22c6 100644
+--- a/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp
++++ b/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp
+@@ -40,6 +40,9 @@
+ #include "LayerDrawable.h"
+ #endif
+ #include "NinePatchUtils.h"
++#ifdef ARTLET_HOST_ART
++#include "WebViewDrawable.h"
++#endif
+ #include "RenderNode.h"
+ #include "pipeline/skia/AnimatedDrawables.h"
+ #include "pipeline/skia/BackdropFilterDrawable.h"
+@@ -203,7 +206,13 @@ void SkiaRecordingCanvas::drawRenderNode(uirenderer::RenderNode* renderNode) {
+ }
+ 
+ void SkiaRecordingCanvas::drawWebViewFunctor(int functor) {
+-#ifdef __ANDROID__ // Layoutlib does not support GL, Vulcan etc.
++#ifdef ARTLET_HOST_ART
++    auto handle = WebViewFunctorManager::instance().handleFor(functor);
++    if (!handle) return;
++    auto* canvas = asSkCanvas();
++    auto drawable = sk_make_sp<artlet::WebViewDrawable>(std::move(handle), canvas->getLocalClipBounds());
++    canvas->drawDrawable(drawable.get());
++#elif defined(__ANDROID__) // Layoutlib does not support GL, Vulcan etc.
+     FunctorDrawable* functorDrawable;
+     if (Properties::getRenderPipelineType() == RenderPipelineType::SkiaVulkan) {
+         functorDrawable = mDisplayList->allocateDrawable<VkFunctorDrawable>(functor, asSkCanvas());
+diff --git a/libs/hwui/platform/artlet/WebViewDrawable.h b/libs/hwui/platform/artlet/WebViewDrawable.h
+new file mode 100644
+index 0000000..3bf0db8
+--- /dev/null
++++ b/libs/hwui/platform/artlet/WebViewDrawable.h
+@@ -0,0 +1,75 @@
++#pragma once
++
++#include "HostRuntimeState.h"
++#include "WebViewFunctorManager.h"
++
++#include <SkCanvas.h>
++#include <SkColorSpace.h>
++#include <SkDrawable.h>
++#include <SkImage.h>
++#include <SkSurface.h>
++#include <include/gpu/ganesh/GrBackendSurface.h>
++#include <include/gpu/ganesh/SkSurfaceGanesh.h>
++#include <include/gpu/ganesh/gl/GrGLBackendSurface.h>
++
++namespace android::uirenderer::artlet {
++
++// Recording holds a strong HWUI handle. The Android provider can release its
++// reference as soon as the view detaches, before RenderThread replays this list.
++class WebViewDrawable final : public SkDrawable {
++public:
++    WebViewDrawable(sp<WebViewFunctor::Handle> handle, SkRect bounds)
++            : mHandle(std::move(handle)), mBounds(bounds) {}
++private:
++    SkRect onGetBounds() override { return mBounds; }
++
++    void onDraw(SkCanvas* canvas) override {
++        auto* egl = getRenderThreadEglManager();
++        auto* ctx = GrAsDirectContext(canvas->recordingContext());
++        if (!egl || !egl->isCurrent() || !ctx || ctx->abandoned()) return;
++        const auto clip = canvas->getDeviceClipBounds();
++        if (clip.isEmpty()) return;
++        auto bind = reinterpret_cast<decltype(&glBindFramebuffer)>(egl->resolve("glBindFramebuffer"));
++        auto viewport = reinterpret_cast<decltype(&glViewport)>(egl->resolve("glViewport"));
++        auto disable = reinterpret_cast<decltype(&glDisable)>(egl->resolve("glDisable"));
++        if (!bind || !viewport || !disable) return;
++
++        // Chromium draws into a bottom-left GL target. Keep the original
++        // top-left canvas, layer stack and arbitrary clip intact. Ganesh can
++        // recycle this texture after the composite, with no CPU pixel transfer.
++        const auto info = SkImageInfo::Make(clip.width(), clip.height(), kRGBA_8888_SkColorType,
++                                            kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
++        auto surface = SkSurfaces::RenderTarget(ctx, skgpu::Budgeted::kYes, info, 0,
++                                                 kBottomLeft_GrSurfaceOrigin, nullptr);
++        if (!surface) return;
++        mHandle->sync({false});
++        surface->getCanvas()->clear(SK_ColorTRANSPARENT);
++        auto target = SkSurfaces::GetBackendRenderTarget(
++                surface.get(), SkSurfaces::BackendHandleAccess::kFlushWrite);
++        GrGLFramebufferInfo fbo{};
++        if (!GrBackendRenderTargets::GetGLFramebufferInfo(target, &fbo)) return;
++        ctx->flushAndSubmit();
++        bind(GL_FRAMEBUFFER, fbo.fFBOID);
++        viewport(0, 0, clip.width(), clip.height());
++        disable(GL_STENCIL_TEST);
++        disable(GL_SCISSOR_TEST);
++        disable(GL_DEPTH_TEST);
++        DrawGlInfo frame{};
++        frame.width = frame.clipRight = clip.width();
++        frame.height = frame.clipBottom = clip.height();
++        frame.isLayer = true;
++        SkM44 matrix = canvas->getLocalToDevice();
++        matrix.postTranslate(-clip.left(), -clip.top());
++        matrix.getColMajor(frame.transform);
++        mHandle->drawGl(frame);
++        ctx->resetContext();
++        SkAutoCanvasRestore restore(canvas, true);
++        canvas->resetMatrix();
++        surface->draw(canvas, clip.left(), clip.top(), SkSamplingOptions(), nullptr);
++    }
++
++    sp<WebViewFunctor::Handle> mHandle;
++    SkRect mBounds;
++};
++
++}  // namespace android::uirenderer::artlet
+diff --git a/libs/hwui/platform/artlet/renderthread/RenderThread.cpp b/libs/hwui/platform/artlet/renderthread/RenderThread.cpp
+index 1bc7e8c..71d538d 100644
+--- a/libs/hwui/platform/artlet/renderthread/RenderThread.cpp
++++ b/libs/hwui/platform/artlet/renderthread/RenderThread.cpp
+@@ -107,6 +107,7 @@ void RenderThread::destroyRenderingContext() {
+         gHostEglManager->makeCurrent(nullptr);
+     }
+     if (mGrContext) {
++        mFunctorManager.onContextDestroyed();
+         mGrContext->releaseResourcesAndAbandonContext();
+         mGrContext.reset();
+     }
+@@ -144,6 +145,7 @@ Readback& RenderThread::readback() {
+ 
+ void RenderThread::setGrContext(sk_sp<GrDirectContext> context) {
+     if (mGrContext) {
++        mFunctorManager.onContextDestroyed();
+         mGrContext->releaseResourcesAndAbandonContext();
+     }
+     mGrContext = std::move(context);
+diff --git a/libs/hwui/platform/host/WebViewFunctorManager.cpp b/libs/hwui/platform/host/WebViewFunctorManager.cpp
+index 66646b2..a25cc63 100644
+--- a/libs/hwui/platform/host/WebViewFunctorManager.cpp
++++ b/libs/hwui/platform/host/WebViewFunctorManager.cpp
+@@ -16,6 +16,197 @@
+ 
+ #include "WebViewFunctorManager.h"
+ 
++#ifdef ARTLET_HOST_ART
++#include "renderthread/RenderThread.h"
++#include <include/gpu/ganesh/GrDirectContext.h>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace android::uirenderer {
++
++WebViewFunctor::WebViewFunctor(void* data, const WebViewFunctorCallbacks& callbacks,
++                               RenderMode functorMode)
++        : mCallbacks(callbacks), mData(data), mMode(functorMode) {
++    static std::atomic_int next{1};
++    mFunctor = next.fetch_add(1);
++}
++
++WebViewFunctor::~WebViewFunctor() {
++    destroyContext();
++    mCallbacks.onDestroyed(mFunctor, mData);
++}
++
++void WebViewFunctor::sync(const WebViewSyncData& syncData) const {
++    mCallbacks.onSync(mFunctor, mData, syncData);
++}
++
++void WebViewFunctor::onRemovedFromTree() {}
++
++bool WebViewFunctor::prepareRootSurfaceControl() {
++    return true;
++}
++
++void WebViewFunctor::drawGl(const DrawGlInfo& drawInfo) {
++    mHasContext = true;
++    mCallbacks.gles.draw(mFunctor, mData, drawInfo, {OverlaysMode::Disabled, nullptr, nullptr});
++}
++
++void WebViewFunctor::initVk(const VkFunctorInitParams& params) {}
++
++void WebViewFunctor::drawVk(const VkFunctorDrawParams& params) {}
++
++void WebViewFunctor::postDrawVk() {}
++
++void WebViewFunctor::destroyContext() {
++    if (!mHasContext) return;
++    mHasContext = false;
++    mCallbacks.onContextDestroyed(mFunctor, mData);
++    // Destroying Chromium's resources changes GL bindings just like a draw.
++    auto* ctx = renderthread::RenderThread::getInstance().getGrContext();
++    if (ctx) ctx->resetContext();
++}
++
++void WebViewFunctor::removeOverlays() {}
++
++ASurfaceControl* WebViewFunctor::getSurfaceControl() {
++    return nullptr;
++}
++
++void WebViewFunctor::mergeTransaction(ASurfaceTransaction* transaction) {}
++
++void WebViewFunctor::reportRenderingThreads(const pid_t* thread_ids, size_t size) {}
++
++void WebViewFunctor::reparentSurfaceControl(ASurfaceControl* parent) {}
++
++WebViewFunctorManager& WebViewFunctorManager::instance() {
++    // RenderThread owns destruction. Don't dispatch into a guest VM from
++    // C++ static destructors when an application exits with live handles.
++    static auto* manager = new WebViewFunctorManager();
++    return *manager;
++}
++
++int WebViewFunctorManager::createFunctor(void* data, const WebViewFunctorCallbacks& callbacks,
++                                         RenderMode functorMode) {
++    if (functorMode != RenderMode::OpenGL_ES || !callbacks.onSync ||
++        !callbacks.onContextDestroyed || !callbacks.onDestroyed || !callbacks.gles.draw) return 0;
++    auto item = std::make_unique<WebViewFunctor>(data, callbacks, functorMode);
++    int id = item->id();
++    std::lock_guard lock(mLock);
++    mActiveFunctors.push_back(item->createHandle());
++    mFunctors.push_back(std::move(item));
++    return id;
++}
++
++void WebViewFunctorManager::releaseFunctor(int functor) {
++    // The last Handle (including any recorded display lists) queues destruction
++    // on RenderThread. Never call back into the guest under the manager lock.
++    sp<WebViewFunctor::Handle> released;
++    std::lock_guard lock(mLock);
++    for (auto it = mActiveFunctors.begin(); it != mActiveFunctors.end(); ++it) {
++        if ((*it)->id() != functor) continue;
++        released = std::move(*it);
++        mActiveFunctors.erase(it);
++        break;
++    }
++}
++
++void WebViewFunctorManager::onContextDestroyed() {
++    // Only RenderThread removes objects from mFunctors.
++    std::vector<WebViewFunctor*> live;
++    {
++        std::lock_guard lock(mLock);
++        for (const auto& item : mFunctors) live.push_back(item.get());
++    }
++    for (auto* item : live) item->destroyContext();
++}
++
++void WebViewFunctorManager::destroyFunctor(int functor) {
++    std::unique_ptr<WebViewFunctor> released;
++    std::lock_guard lock(mLock);
++    for (auto it = mFunctors.begin(); it != mFunctors.end(); ++it) {
++        if ((*it)->id() != functor) continue;
++        released = std::move(*it);
++        mFunctors.erase(it);
++        break;
++    }
++}
++
++void WebViewFunctorManager::reportRenderingThreads(int functor, const pid_t* thread_ids,
++                                                   size_t size) {}
++
++std::vector<pid_t> WebViewFunctorManager::getRenderingThreadsForActiveFunctors() {
++    return {};
++}
++
++sp<WebViewFunctor::Handle> WebViewFunctorManager::handleFor(int functor) {
++    std::lock_guard lock(mLock);
++    for (const auto& handle : mActiveFunctors) {
++        if (handle->id() == functor) return handle;
++    }
++    return nullptr;
++}
++
++// The guest bridge owns all ABI translation, including invocation of rewritten
++// code. Only a host entry point may be called directly by HWUI.
++namespace {
++struct Frame {
++    int width, height;
++    float transform[16];
++};
++using Invoke = void (*)(uintptr_t, uintptr_t, int, int, const void*);
++struct Client {
++    uintptr_t callback, state;
++    Invoke invoke;
++    unsigned draws = 0;
++    bool trace = [] {
++        const char* value = std::getenv("ARTLET_TRACE_WEBVIEW");
++        return value && !std::strcmp(value, "1");
++    }();
++    void send(int id, int event, const void* params = nullptr) {
++        invoke(callback, state, id, event, params);
++        if (event == 2 && ++draws == 1 && trace) {
++            auto* frame = static_cast<const Frame*>(params);
++            std::fprintf(stderr, "[DrawFunctor] drawGL id=%d target=%dx%d\n",
++                         id, frame->width, frame->height);
++        }
++        if (event == 4 && trace) {
++            std::fprintf(stderr, "[DrawFunctor] destroyed id=%d draws=%u\n", id, draws);
++        }
++    }
++};
++}  // namespace
++
++extern "C" __attribute__((visibility("default")))
++int artlet_hwui_webview_functor_v1(int id, uintptr_t callback, uintptr_t state, Invoke invoke) {
++    auto& manager = WebViewFunctorManager::instance();
++    if (id) {
++        manager.releaseFunctor(id);
++        return 0;
++    }
++    if (!callback || !state || !invoke) return 0;
++    WebViewFunctorCallbacks hooks{};
++    hooks.onSync = [](int id, void* obj, const WebViewSyncData& sync) {
++        static_cast<Client*>(obj)->send(id, 1, &sync.applyForceDark);
++    };
++    hooks.gles.draw = [](int id, void* obj, const DrawGlInfo& info, const WebViewOverlayData&) {
++        Frame frame{info.width, info.height, {}};
++        memcpy(frame.transform, info.transform, sizeof(frame.transform));
++        static_cast<Client*>(obj)->send(id, 2, &frame);
++    };
++    hooks.onContextDestroyed = [](int id, void* obj) { static_cast<Client*>(obj)->send(id, 3); };
++    hooks.onDestroyed = [](int id, void* obj) {
++        std::unique_ptr<Client> client(static_cast<Client*>(obj));
++        client->send(id, 4);
++    };
++    auto client = std::make_unique<Client>(Client{callback, state, invoke});
++    int result = manager.createFunctor(client.get(), hooks, RenderMode::OpenGL_ES);
++    if (result) client.release();
++    return result;
++}
++}  // namespace android::uirenderer
++#else
+ namespace android::uirenderer {
+ 
+ WebViewFunctor::WebViewFunctor(void* data, const WebViewFunctorCallbacks& callbacks,
+@@ -82,3 +273,4 @@ sp<WebViewFunctor::Handle> WebViewFunctorManager::handleFor(int functor) {
+ }
+ 
+ }  // namespace android::uirenderer
++#endif  // ARTLET_HOST_ART

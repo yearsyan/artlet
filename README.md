@@ -19,7 +19,7 @@ Both tools run Android 17 Host ART with in-process system services in a single h
 | **License** | Open source (MIT + AOSP patch recipes) | Closed-source binary (experimental in Android CLI) |
 | **Native Libraries (`.so`)** | Linux `x86_64` + Dynarmic `arm64-v8a` translation; macOS `arm64-v8a` binary rewriter | Host-ABI ELF loading (`x86_64` on Linux, `arm64-v8a` on macOS) |
 | **Graphics & Media** | Skia CPU, host GPU (EGL/GLES, ANGLE Metal), guest Vulkan 1.0 with FIFO presentation, optional hardware AVC/HEVC | Desktop window + ANGLE GPU rendering |
-| **WebView** | Optional standalone Android WebView APK, single process, software canvas | Bundles Android `webview.apk` and loads `libwebviewchromium.so` over ANGLE |
+| **WebView** | Optional standalone Android WebView APK, single process, HWUI GPU drawing or software fallback | Bundles Android `webview.apk` and loads `libwebviewchromium.so` over ANGLE |
 | **Control & Testing** | Local JSON-RPC + shared-memory UI tree/frame snapshots, basic ADB / `scrcpy` (no `am instrument`) | Built-in `adbd` supporting `adb install` and `am instrument` |
 | **App Compatibility** | Partial system services, no multi-process or DRM support, packed commercial APKs often fail | Higher; official Google AOSP fakes & real WebView, though Linux requires `x86_64` `.so` |
 

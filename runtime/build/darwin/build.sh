@@ -24,12 +24,13 @@ dex_batch="$src/../../patches/art/0003-host-parallel-dex.patch"
 hwui="$src/../../patches/frameworks-base/0005-artlet-host-hwui-gl.patch"
 drawable="$src/../../patches/frameworks-base/0011-host-hwui-buffer-drawable.patch"
 sharing="$src/../../patches/frameworks-base/0012-host-hwui-egl-sharing.patch"
+functor="$src/../../patches/frameworks-base/0014-host-webview-functor.patch"
 canvas="$src/../../patches/frameworks-base/0006-host-surface-canvas-rgba.patch"
 skia="$src/../../patches/external-skia/0001-artlet-host-ganesh-gl.patch"
 looper="$src/../../patches/frameworks-base/0008-host-ndk-looper.patch"
 choreo="$src/../../patches/frameworks-native/0001-host-choreographer.patch"
 input="$src/../../patches/frameworks-base/0009-host-ndk-input.patch"
-key=$(printf '%s\n' "$checksum" "$(cd "$src" && shasum -a 256 patches/*.patch "../../patches/frameworks-base/${input##*/}" "../../patches/frameworks-base/${looper##*/}" "../../patches/frameworks-native/${choreo##*/}" "../../patches/art/${handles##*/}" "../../patches/art/${dex_batch##*/}" "../../patches/art/${art_image##*/}" "../../patches/frameworks-base/${hwui##*/}" "../../patches/frameworks-base/${drawable##*/}" "../../patches/frameworks-base/${sharing##*/}" "../../patches/frameworks-base/${canvas##*/}" "../../patches/external-skia/${skia##*/}")" | shasum -a 256)
+key=$(printf '%s\n' "$checksum" "$(cd "$src" && shasum -a 256 patches/*.patch "../../patches/frameworks-base/${input##*/}" "../../patches/frameworks-base/${looper##*/}" "../../patches/frameworks-native/${choreo##*/}" "../../patches/art/${handles##*/}" "../../patches/art/${dex_batch##*/}" "../../patches/art/${art_image##*/}" "../../patches/frameworks-base/${hwui##*/}" "../../patches/frameworks-base/${drawable##*/}" "../../patches/frameworks-base/${sharing##*/}" "../../patches/frameworks-base/${functor##*/}" "../../patches/frameworks-base/${canvas##*/}" "../../patches/external-skia/${skia##*/}")" | shasum -a 256)
 if [[ ! -f .prepared ]]; then
     mkdir source
     tar -xzf "$archive" -C source
@@ -56,6 +57,7 @@ if [[ ! -f .prepared ]]; then
     git -C source/aosp/frameworks/base apply "$src/patches/iosurface-darwin.patch"
     git -C source/aosp/frameworks/base apply --include=libs/hwui/platform/artlet/HardwareBufferDrawable.cpp "$drawable"
     git -C source/aosp/frameworks/base apply --include=libs/hwui/platform/artlet/HardwareBufferDrawable.cpp "$sharing"
+    git -C source/aosp/frameworks/base apply "$functor"
     tz=source/input/com.android.tzdata/etc/tz
     data=source/aosp/system/timezone/output_data
     mkdir -p "$tz/versioned/10/icu"

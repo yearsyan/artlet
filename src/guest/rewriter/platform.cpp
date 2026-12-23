@@ -16,6 +16,7 @@
 #include "guest/rewriter/platform.hpp"
 #include "guest/rewriter/jni.hpp"
 #include "guest/ndk/ndk_apis.hpp"
+#include "graphics/webview_functor.hpp"
 #include "guest/translate/aapcs64.hpp"
 #include "platform/app_paths.hpp"
 #include "platform/resource_limits.hpp"
@@ -332,6 +333,13 @@ void install_platform(Rewriter& engine, Imports& imports) {
     register_ndk_media_format_symbols(add, data);
     register_ndk_media_codec_symbols(add);
     register_ndk_egl_symbols(add);
+    gfx::webview::register_guest(add, [](uintptr_t pc, uintptr_t state, int id, int event,
+                                       const void* args) {
+        std::string error;
+        Loader::call_native4(pc, state, uint32_t(id), uint32_t(event),
+                             reinterpret_cast<uintptr_t>(args), error);
+        if (!error.empty()) std::fprintf(stderr, "[DrawFunctor] %s\n", error.c_str());
+    });
     auto vulkan = std::make_shared<Imports>();
     register_ndk_vulkan_symbols([&](const VulkanSymbol& symbol) {
         auto token = engine.add_import([symbol, vulkan](Registers& r, std::string&) {

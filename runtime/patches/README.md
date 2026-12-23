@@ -28,6 +28,7 @@ From the repository root, run `bash runtime/build/apply-patches.sh <aosp-work-di
   - `0011-host-hwui-buffer-drawable.patch`: Record hardware buffer layers in a Skia display list and sample their EGL images on RenderThread. Darwin builds the same drawable through CMake.
   - `0012-host-hwui-egl-sharing.patch` lets Linux HWUI use an SDL display for EGLImage presentation. Its optional buffer acquire callback orders GPU work on RenderThread on both platforms.
   - `0013-host-webview-single-process.patch` lets the Android provider run in the app process when the engine selects system WebView. The Java framework JAR is shared by both hosts.
+  - `0014-host-webview-functor.patch` lets RenderThread invoke the Android WebView GLES callbacks and composite a GPU texture on Linux and Darwin. It builds on the host HWUI backend from `0005`.
 - `frameworks-native/`
   - `0001-host-choreographer.patch`: Connect `libgui` `Choreographer` to the host display clock and `Looper` message dispatch while leaving device `SurfaceFlinger` builds unchanged.
 

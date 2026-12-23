@@ -20,6 +20,7 @@ The build uses the NDK toolchain to produce `libwebviewchromium_plat_support.so`
 | Host | Guest ABI tested | Standalone APK in the Android 17 source tree |
 | --- | --- | --- |
 | Linux x86-64 | `x86_64` | `external/chromium-webview/140.0.7339.4/x86_64/webview.apk` |
+| Linux x86-64 with Dynarmic | `arm64-v8a` | `external/chromium-webview/140.0.7339.4/arm64/webview.apk` |
 | macOS Apple Silicon | `arm64-v8a` | `external/chromium-webview/140.0.7339.4/arm64/webview.apk` |
 
 These builds are for local compatibility testing. The renderer shares the application process and its access to app data. Use trusted content only. The package name and library metadata checks do not authenticate a provider. Split packages, Trichrome and isolated renderers are unsupported. The 149.0.7827.5 standalone build also needs `libbinder_ndk.so`.
@@ -35,9 +36,13 @@ These builds are for local compatibility testing. The renderer shares the applic
 
 `ARTLET_WEBVIEW` and `ARTLET_WEBVIEW_PLUGINS` supply the corresponding CLI defaults. See [CLI path resolution](CLI.md). Missing files, a missing ABI or an older framework trigger the no-op provider. Once Chromium initialization starts, an incompatible provider can fail the app. Artlet does not switch engines mid-initialization.
 
-The host registers the selected package with PackageManager. On first use, a separate class loader loads the provider's DEX and native libraries. Its resources are attached as a shared library. The platform drawing library requests Chromium's software bitmap path. In hardware-accelerated windows the WebView uses a software layer and HWUI composites it with the rest of the window. This does not implement a Chromium GPU draw functor, WebGL or accelerated video.
+The host registers the selected package with PackageManager. On first use, a separate class loader loads the provider's DEX and native libraries. Its resources are attached as a shared library.
 
-A local HTML page rendered in both CPU and GPU windows on both hosts. JavaScript evaluation, a DOM update from a tap and the resulting pixels were checked. This does not establish support for remote sign-in, complex sites or media playback.
+For GPU drawing, rebuild the NDK library above and use a pack with the [HWUI functor bridge](../runtime/patches/frameworks-base/0014-host-webview-functor.patch). The engine checks both capabilities before enabling hardware drawing. CPU windows, software layers and older single-process packs or drawing libraries use Chromium's bitmap path. Set `ARTLET_WEBVIEW_DRAW=software` to force that path independently of the window renderer.
+
+In GPU windows HWUI retains the functor in the display list. RenderThread calls Chromium through the guest ABI and draws into a clip-sized sRGB GLES target. Skia composites the texture on the GPU. ANGLE Metal shares level-zero RGBA8 textures through native Metal storage. The bridge supports GLES drawing without surface overlays. WebGL, Vulkan functors and accelerated video are separate capabilities.
+
+Set `ARTLET_TRACE_WEBVIEW=1` to log the selected path, first completed `drawGL` callback and draw count at destruction. Creation alone does not confirm GPU drawing. To compare frame timings, start with `ARTLET_VSYNC_DIAG=1`, wait for navigation to finish, run `artlet ctl frame-stats --reset`, scroll the page and run `artlet ctl frame-stats --samples`. Use the same data directory for the app and its control commands.
 
 ## Custom Java engine API v1
 
