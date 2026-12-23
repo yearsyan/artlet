@@ -83,12 +83,12 @@ std::string base_path(int base) {
 // Do not follow host links below a mount, including dangling links on create.
 // Checking weakly_canonical alone misses that case. Validate the link count of
 // regular files as well, since a preexisting hard link can alias outside data.
-bool inspect(const std::string& path, size_t start, bool allow_hardlinks = false) {
+bool inspect(const std::string& path, size_t start) {
     for (;;) {
         size_t end = path.find('/', start);
         struct stat st{};
         if (lstat(path.substr(0, end).c_str(), &st)) return errno == ENOENT;
-        if (S_ISLNK(st.st_mode) || (!allow_hardlinks && S_ISREG(st.st_mode) && st.st_nlink > 1)) {
+        if (S_ISLNK(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink > 1)) {
             errno = EACCES;
             return false;
         }
@@ -300,6 +300,26 @@ bool install(std::string pkg, std::string apk, std::string data, std::string pac
         }
     }
     input(apk, app, false, false);
+    // Chromium reopens its APK for resources after plugin discovery has ended.
+    // Keep the provider read-only without exposing the rest of the plugin tree.
+    if (!next.plugins.empty()) {
+        const auto provider = next.plugins + "/webview-system";
+        const auto archive = provider + "/webview.apk";
+        std::error_code ec;
+        if (fs::is_directory(fs::symlink_status(provider, ec)) &&
+            fs::is_regular_file(fs::symlink_status(archive, ec))) {
+            mount(archive, archive, false, false);
+            mount("/system/app/WebView/WebView.apk", archive, false, false);
+            for (auto abi : {"x86_64", "arm64-v8a"}) {
+                auto dir = provider + "/lib/" + abi;
+                auto glue = dir + "/libwebviewchromium_plat_support.so";
+                if (physical(glue) == glue && fs::is_regular_file(glue, ec)) {
+                    mount(glue, glue, false, false);
+                    next.dirs[dir].push_back({"libwebviewchromium_plat_support.so", S_IFREG | 0444});
+                }
+            }
+        }
+    }
     mount(app_dir + "/base.apk", app, false, false);
     mount(app_dir + "/lib/arm64", next.container + "/host/code/lib/arm64-v8a", false);
     mount(app_dir + "/lib", next.container + "/host/code/lib", false);
@@ -448,10 +468,8 @@ std::string resolve(int base, const char* name, Intent intent, bool preserve_inp
     if (discovering_plugins && intent == Intent::Read && under(path, view.plugins)) {
         auto suffix = std::string_view(path).substr(view.plugins.size());
         // Trusted host plugin trees are read-only and outside the container.
-        // Allow hardlinks (macOS Chromium CodeSignCloneManager hardlinks the
-        // helper executable while running) while still rejecting symlinks.
         if (suffix.empty() || suffix.starts_with("/webview-"))
-            return inspect(path, view.plugins.size(), /*allow_hardlinks=*/true) ? path : std::string{};
+            return inspect(path, view.plugins.size()) ? path : std::string{};
     }
     if (under(path, "/mnt/obb")) {
         if (intent != Intent::Read) return denied(EROFS);
@@ -541,7 +559,7 @@ std::string readable_file_path(int fd, bool writable) {
     return checked;
 }
 
-static int open_checked(const std::string& path, int flags, mode_t mode, bool allow_hardlinks = false) {
+static int open_checked(const std::string& path, int flags, mode_t mode) {
     // Walk canonical components through directory FDs, so replacing a parent
     // by a symlink during open cannot redirect a write. Delay truncation until
     // we have checked the opened inode.
@@ -579,7 +597,7 @@ static int open_checked(const std::string& path, int flags, mode_t mode, bool al
             if (fstat(next, &st))
                 error = errno;
             else if (S_ISLNK(st.st_mode) ||
-                     (!allow_hardlinks && S_ISREG(st.st_mode) && st.st_nlink > 1))
+                     (S_ISREG(st.st_mode) && st.st_nlink > 1))
                 error = EACCES;
             else if (S_ISREG(st.st_mode) && (flags & O_TRUNC)) {
                 if ((flags & O_ACCMODE) == O_RDONLY) {
@@ -649,9 +667,7 @@ int open_host(int base, const char* name, int flags, mode_t mode) {
     auto path = resolve(base, name, write ? Intent::Write : Intent::Read, false,
                         keep ? AT_SYMLINK_NOFOLLOW : 0);
     if (path.empty()) return -1;
-    const bool plugin_read =
-        !write && discovering_plugins && !view.plugins.empty() && under(path, view.plugins);
-    return open_checked(path, flags, mode, plugin_read);
+    return open_checked(path, flags, mode);
 }
 
 static std::string entry(int base, const char* name) {

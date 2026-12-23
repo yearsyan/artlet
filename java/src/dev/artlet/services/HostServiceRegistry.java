@@ -609,7 +609,6 @@ public final class HostServiceRegistry {
         registerLocalAidlService("connectivity", "android.net.IConnectivityManager",
                 HostNetworkController::handleConnectivityServiceCall);
         HostSystemManagers.registerAll();
-        HostWebViewSupport.install(state);
 
         registerLocalAidlService("input_method", "com.android.internal.view.IInputMethodManager",
                 HostInputMethodService::invoke);

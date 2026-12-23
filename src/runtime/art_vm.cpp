@@ -553,11 +553,15 @@ bool ArtRuntimeBackend::init_vm_and_host_runtime(const std::filesystem::path& fr
     opt_strings.push_back("-Dartlet.compat=" + compat_mode_);
     opt_strings.push_back("-Dartlet.host_abi=" + manifest_.host_abi);
     opt_strings.push_back("-Dartlet.android_api=" + std::to_string(manifest_.android_api_level));
-    opt_strings.push_back("-Dartlet.webview=" + webview_engine_);
+    std::string webview = webview_engine_;
     if (!webview_plugins_.empty() || !exe_dir.empty()) {
         const auto plugins = webview_plugins_.empty() ? exe_dir.parent_path() / "plugins" : webview_plugins_;
         opt_strings.push_back("-Dartlet.webview.plugins=" + plugins.string());
+        std::error_code ec;
+        if (webview == "auto" && std::filesystem::is_regular_file(
+                plugins / "webview-system" / "webview.apk", ec)) webview = "system";
     }
+    opt_strings.push_back("-Dartlet.webview=" + webview);
     if (!packages_dir_.empty()) {
         opt_strings.push_back("-Dartlet.packages_dir=" + packages_dir_.string());
     }

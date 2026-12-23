@@ -285,6 +285,9 @@ public final class ArtletBootstrap {
 
             // Lock down the guest VFS & install AppSecrets before creating the app ClassLoader.
             HostProcfs.install(deviceState);
+            // Select providers only after the VFS has accepted read-only plugin
+            // mounts and before any application class can affect discovery.
+            dev.artlet.services.HostWebViewSupport.install(deviceState);
 
             ClassLoader appClassLoader = createAppLoader(apkPath, nativeLibPath, dex);
             bindResourceClassLoader(appResources, appClassLoader);

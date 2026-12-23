@@ -48,6 +48,11 @@ public final class HostWebViewSupport {
             Class<?> staticsIface = Class.forName("android.webkit.WebViewFactoryProvider$Statics");
             ClassLoader cl = providerIface.getClassLoader();
 
+            if (SystemWebView.configured()) {
+                SystemWebView.install(factoryCls, providerField, providerIface);
+                return;
+            }
+
             final Object staticsProxy = Proxy.newProxyInstance(cl, new Class<?>[]{staticsIface},
                     (proxy, method, args) -> {
                         String name = method.getName();
