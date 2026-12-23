@@ -310,6 +310,9 @@ private:
     int required_gles_ = 0;
     bool phys_loaded_ = false;
     bool phys_ready_ = false;
+#ifdef __APPLE__
+    bool metal_texture_export_ = false;
+#endif
     void* phys_display_ = nullptr;
     EGLint phys_major_ = 1;
     EGLint phys_minor_ = 5;

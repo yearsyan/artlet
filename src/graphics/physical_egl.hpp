@@ -44,6 +44,12 @@ struct PhysEglFns {
     EGLint (*dupNativeFenceFDANDROID)(void*, void*) = nullptr;
 };
 
+#ifdef __APPLE__
+// Give a level-zero GL texture and its EGLImage the same Metal storage.
+EGLImage export_metal_texture(const PhysEglFns& egl, EGLDisplay display, EGLClientBuffer texture,
+                              const EGLint* attributes, EGLint& error);
+#endif
+
 // Attach a physical EGL fence to an immutable buffer. RenderThread and SDL
 // can enqueue a display-local wait. CPU access uses a client wait.
 void attach_image_fence(ahb::Buffer* buffer, const PhysEglFns& egl, EGLDisplay display,

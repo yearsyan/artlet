@@ -393,8 +393,20 @@ bool HostEglLayer::ensure_physical_display_locked() {
         "EGL_ANDROID_framebuffer_target EGL_KHR_swap_buffers_with_damage "
         "EGL_EXT_swap_buffers_with_damage EGL_KHR_partial_update";
     if (fns_->createImageKHR && fns_->destroyImageKHR) {
-        exts += " EGL_KHR_image_base EGL_KHR_image EGL_KHR_gl_texture_2D_image"
+        exts += " EGL_KHR_image_base"
                 " EGL_ANDROID_get_native_client_buffer EGL_ANDROID_image_native_buffer";
+        const auto* physical = fns_->queryString(phys_display_, kEglExtensions);
+        bool texture2d = physical && std::strstr(physical, "EGL_KHR_gl_texture_2D_image");
+#ifdef __APPLE__
+        // ANGLE Metal imports native textures but lacks direct GL texture
+        // export. Other displays (including ANGLE Vulkan) use the driver.
+        metal_texture_export_ = !texture2d && physical &&
+                std::strstr(physical, "EGL_ANGLE_metal_texture_client_buffer") &&
+                fns_->getProcAddress("glGetTexLevelParameterivANGLE") &&
+                fns_->getProcAddress("glEGLImageTargetTexture2DOES");
+        texture2d |= metal_texture_export_;
+#endif
+        if (texture2d) exts += " EGL_KHR_image EGL_KHR_gl_texture_2D_image";
     }
     if (fns_->createSyncKHR && fns_->destroySyncKHR && fns_->clientWaitSyncKHR) {
         exts += " EGL_KHR_fence_sync";
@@ -1815,10 +1827,27 @@ EGLImage HostEglLayer::egl_create_image_khr(EGLDisplay dpy,
         }
         phys_ctx = cit->second->phys_ctx;
     }
-    void* phys_img = fns_->createImageKHR(phys_display_, phys_ctx, target, buffer, attrib_list);
-    if (!phys_img) {
-        set_error(fns_->getError ? fns_->getError() : kEglBadAlloc);
-        return nullptr;
+    void* phys_img;
+#ifdef __APPLE__
+    if (target == kEglGlTexture2DKhr && metal_texture_export_) {
+        if (!phys_ctx || phys_ctx != fns_->getCurrentContext()) {
+            set_error(kEglBadContext);
+            return nullptr;
+        }
+        EGLint error = kEglBadParameter;
+        phys_img = export_metal_texture(*fns_, phys_display_, buffer, attrib_list, error);
+        if (!phys_img) {
+            set_error(error);
+            return nullptr;
+        }
+    } else
+#endif
+    {
+        phys_img = fns_->createImageKHR(phys_display_, phys_ctx, target, buffer, attrib_list);
+        if (!phys_img) {
+            set_error(fns_->getError ? fns_->getError() : kEglBadAlloc);
+            return nullptr;
+        }
     }
     const EGLImage handle = reinterpret_cast<EGLImage>(kImageHandleMask | (next_handle_id_++));
     images_.emplace(handle, phys_img);

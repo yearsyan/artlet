@@ -231,6 +231,87 @@ std::shared_ptr<ahb::Buffer> copy_gles_frame(const PhysEglFns& egl, EGLDisplay d
 
 }  // namespace
 
+#ifdef __APPLE__
+EGLImage export_metal_texture(const PhysEglFns& egl, EGLDisplay display, EGLClientBuffer buffer,
+                              const EGLint* attributes, EGLint& error) {
+    constexpr EGLint kTextureLevel = 0x30bc;
+    constexpr GLenum kWidth = 0x1000, kHeight = 0x1001, kInternalFormat = 0x1003;
+    bool preserve = false;
+    for (auto* a = attributes; a && *a != kEglNone; a += 2) {
+        if (*a == kTextureLevel) {
+            if (a[1] != 0) return nullptr;
+        } else if (*a == kEglImagePreservedKhr && (a[1] == kEglTrue || a[1] == kEglFalse)) {
+            preserve = a[1] == kEglTrue;
+        } else {
+            error = kEglBadAttribute;
+            return nullptr;
+        }
+    }
+
+    auto& driver = HostGlesDispatch::instance();
+    const auto& gl = driver.core();
+    static const BlitFunctions fb(driver);
+    using Level = void (*)(GLenum, GLint, GLenum, GLint*);
+    using Copy = void (*)(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei);
+    using IsTexture = GLboolean (*)(GLuint);
+    static auto level = reinterpret_cast<Level>(egl.getProcAddress("glGetTexLevelParameterivANGLE"));
+    static auto copy = reinterpret_cast<Copy>(egl.getProcAddress("glCopyTexSubImage2D"));
+    static auto valid = reinterpret_cast<IsTexture>(egl.getProcAddress("glIsTexture"));
+    const auto name = reinterpret_cast<uintptr_t>(buffer);
+    if (!level || !valid || !gl.eglImageTargetTexture2DOES || !gl.getIntegerv || !gl.bindTexture ||
+        !name || name > UINT32_MAX || !valid(name)) return nullptr;
+    if (preserve && (!copy || !fb.gen || !fb.attach || !fb.check || !fb.remove ||
+                     !gl.genTextures || !gl.deleteTextures || !gl.bindFramebuffer)) return nullptr;
+
+    GLint old = 0, bound = 0, width = 0, height = 0, format = 0;
+    gl.getIntegerv(kGlTextureBinding2D, &old);
+    gl.bindTexture(kGlTexture2D, name);
+    // A valid name may belong to another target. Never export the
+    // previously bound 2D texture when that bind was rejected.
+    gl.getIntegerv(kGlTextureBinding2D, &bound);
+    if (static_cast<GLuint>(bound) != name) return nullptr;
+    level(kGlTexture2D, 0, kWidth, &width);
+    level(kGlTexture2D, 0, kHeight, &height);
+    level(kGlTexture2D, 0, kInternalFormat, &format);
+    if (width <= 0 || height <= 0 || (format != kRgba8 && format != kGlRgba)) {
+        gl.bindTexture(kGlTexture2D, old);
+        error = kEglBadMatch;
+        return nullptr;
+    }
+
+    // ANGLE can import a shared Metal texture into both GL names. When
+    // requested, preserve the initial pixels once, entirely on the GPU.
+    auto image = ahb::create_metal_image(display, egl.createImageKHR, width, height, nullptr);
+    if (image && preserve) {
+        GLint read = 0;
+        GLuint fbo = 0, temp = 0;
+        gl.getIntegerv(kGlReadFramebufferBinding, &read);
+        fb.gen(1, &fbo);
+        gl.genTextures(1, &temp);
+        if (fbo && temp) {
+            gl.bindFramebuffer(kGlReadFramebuffer, fbo);
+            fb.attach(kGlReadFramebuffer, kColorAttachment, kGlTexture2D, name, 0);
+        }
+        if (fbo && temp && fb.check(kGlReadFramebuffer) == kComplete) {
+            gl.bindTexture(kGlTexture2D, temp);
+            gl.eglImageTargetTexture2DOES(kGlTexture2D, image);
+            copy(kGlTexture2D, 0, 0, 0, 0, 0, width, height);
+            gl.bindTexture(kGlTexture2D, name);
+        } else {
+            egl.destroyImageKHR(display, image);
+            image = nullptr;
+        }
+        gl.bindFramebuffer(kGlReadFramebuffer, read);
+        fb.remove(1, &fbo);
+        gl.deleteTextures(1, &temp);
+    }
+    if (image) gl.eglImageTargetTexture2DOES(kGlTexture2D, image);
+    else error = kEglBadAlloc;
+    gl.bindTexture(kGlTexture2D, old);
+    return image;
+}
+#endif
+
 void attach_image_fence(ahb::Buffer* buffer, const PhysEglFns& egl, EGLDisplay display,
                         const std::shared_ptr<void>& fence, std::shared_ptr<void> event) {
     ahb::set_acquire_wait(buffer, [display, fence, &egl, event = std::move(event)](bool gpu) {
