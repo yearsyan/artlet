@@ -25,6 +25,8 @@ Both tools run Android 17 Host ART with in-process system services in a single h
 
 APKs using Vulkan need a Vulkan loader and driver on Linux, or MoltenVK on Apple Silicon (`brew install molten-vk`). Artlet loads these libraries on demand. On supported drivers and runtime packs, HWUI samples [GLES](docs/COMPATIBILITY.md#guest-gles) and Vulkan SurfaceView frames through shared GPU images. On Linux, SDL can present through [DMA-BUF or a display-local EGLImage](docs/COMPATIBILITY.md#shared-graphics-buffers). Other configurations can use pixel readback. See [Vulkan support and limits](docs/COMPATIBILITY.md#guest-vulkan).
 
+Run `artlet doctor` to check the guest Vulkan version, device type and Android hardware level. Artlet uses the installed Vulkan driver and ships no software Vulkan implementation. During an APK run, `artlet ctl status` reports the guest rendering and window presentation paths separately.
+
 ## Quick Start
 
 Install the latest prebuilt CLI and matching Runtime Pack from GitHub Releases (CLI and Runtime Pack versions sharing the same `major.minor` `x.y.*` series are mutually compatible):

@@ -24,7 +24,9 @@
 #include "graphics/swap_timeline.hpp"
 #include "graphics/host_vsync.hpp"
 #include "graphics/host_egl.hpp"
+#include "graphics/graphics_policy.hpp"
 #include "graphics/resize_transition.hpp"
+#include "guest/ndk/vulkan_dispatch.hpp"
 #include "platform/app_paths.hpp"
 #include "platform/pal.hpp"
 
@@ -38,6 +40,89 @@
     } while (0)
 
 namespace {
+
+void test_vulkan_capabilities() {
+    using namespace artlet;
+    // Supply host properties without initializing a driver on the test machine.
+    struct Device {
+        VkPhysicalDeviceType type;
+        VkPhysicalDeviceFeatures features{};
+        VkQueueFlags queues = VK_QUEUE_GRAPHICS_BIT;
+    };
+    static std::vector<Device> devices;
+    guest::vk::Driver vk;
+    vk.vkEnumeratePhysicalDevices = [](VkInstance, uint32_t* count, VkPhysicalDevice* out) {
+        if (out) {
+            for (size_t i = 0; i < devices.size(); ++i)
+                out[i] = reinterpret_cast<VkPhysicalDevice>(&devices[i]);
+        }
+        *count = static_cast<uint32_t>(devices.size());
+        return VK_SUCCESS;
+    };
+    vk.vkGetPhysicalDeviceQueueFamilyProperties =
+        [](VkPhysicalDevice gpu, uint32_t* count, VkQueueFamilyProperties* out) {
+            *count = 1;
+            if (out) {
+                out->queueCount = 1;
+                out->queueFlags = reinterpret_cast<Device*>(gpu)->queues;
+            }
+        };
+    vk.vkGetPhysicalDeviceProperties = [](VkPhysicalDevice gpu, VkPhysicalDeviceProperties* out) {
+        out->deviceType = reinterpret_cast<Device*>(gpu)->type;
+        out->apiVersion = VK_API_VERSION_1_1;
+    };
+    vk.vkGetPhysicalDeviceFeatures = [](VkPhysicalDevice gpu, VkPhysicalDeviceFeatures* out) {
+        *out = reinterpret_cast<Device*>(gpu)->features;
+    };
+    const auto inspect = [&] { return guest::vk::inspect_devices(vk, VK_NULL_HANDLE); };
+    ARTLET_CHECK(!inspect().api_version);
+    devices.push_back({VK_PHYSICAL_DEVICE_TYPE_CPU});
+    auto& f = devices.front().features;
+    f.textureCompressionETC2 = f.fullDrawIndexUint32 = f.imageCubeArray = f.independentBlend =
+        f.geometryShader = f.tessellationShader = f.sampleRateShading = f.textureCompressionASTC_LDR =
+        f.fragmentStoresAndAtomics = f.shaderImageGatherExtended =
+        f.shaderUniformBufferArrayDynamicIndexing = f.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+    auto caps = inspect();
+    ARTLET_CHECK(caps.api_version == VK_API_VERSION_1_0 && caps.hardware_level == -1);
+    ARTLET_CHECK(std::string_view(caps.reason) == "software_device");
+    devices.push_back({VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, f, VK_QUEUE_COMPUTE_BIT});
+    ARTLET_CHECK(inspect().hardware_level == -1);
+    devices[1].queues = VK_QUEUE_GRAPHICS_BIT;
+    devices[1].features.textureCompressionETC2 = VK_FALSE;
+    ARTLET_CHECK(std::string_view(inspect().reason) == "missing_etc2");
+    devices.push_back({VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU});
+    devices[2].features.textureCompressionETC2 = VK_TRUE;
+    ARTLET_CHECK(inspect().hardware_level == 0);  // No union of features across devices.
+    devices[1].features.textureCompressionETC2 = VK_TRUE;
+    caps = inspect();
+    ARTLET_CHECK(caps.hardware_level == 1 && caps.api_version == VK_API_VERSION_1_0);
+    ARTLET_CHECK(std::string_view(caps.type) == "discrete");
+    ARTLET_CHECK(!gfx::probed_vulkan_capabilities());
+}
+
+void test_graphics_policy() {
+    using namespace artlet::gfx;
+    GraphicsPolicy p;
+    const auto gles = BufferProducer::Gles;
+    ARTLET_CHECK(!p.layer_fallback(true, true, gles));
+    ARTLET_CHECK(std::string_view(p.layer_fallback(false, true, gles)) == "cpu_renderer");
+    ARTLET_CHECK(std::string_view(p.layer_fallback(true, false, gles)) == "pack_missing_buffer_draw");
+    p.gles_sharing = false;
+    ARTLET_CHECK(std::string_view(p.layer_fallback(true, true, gles)) == "sharing_disabled");
+    ARTLET_CHECK(!p.layer_fallback(true, true, BufferProducer::Vulkan));
+    p.gles_sharing = true;
+    auto mesa = p.workarounds("D3D12 (GPU)", "OpenGL ES 3.1 Mesa 23.2.1", "");
+    ARTLET_CHECK(mesa.filter_shadow_lod && mesa.readback_on_shadow);
+    ARTLET_CHECK(!p.workarounds("D3D12 (GPU)", "Mesa 24.0.0", "").readback_on_shadow);
+    ARTLET_CHECK(!p.workarounds("Intel", "Mesa 23.2.1", "").filter_shadow_lod);
+    p.force_gles_sharing = true;
+    ARTLET_CHECK(!p.workarounds("D3D12 (GPU)", "Mesa 23.2.1", "").readback_on_shadow);
+    ARTLET_CHECK(!p.use_angle_vulkan(0x30000) && p.use_angle_vulkan(0x30001));
+    auto metal = p.workarounds("ANGLE Metal", "", "GL_OES_EGL_image_external_essl3");
+    ARTLET_CHECK(metal.finish_offscreen_pass && metal.emulate_external_texture);
+    auto vk = p.workarounds("ANGLE Vulkan", "", "GL_A GL_OES_EGL_image_external GL_B");
+    ARTLET_CHECK(!vk.finish_offscreen_pass && !vk.emulate_external_texture);
+}
 
 void test_shared_frame_lifetime() {
     uint8_t pixels[] = {3, 2, 1, 255, 40, 50, 60, 255};
@@ -1477,6 +1562,8 @@ void test_vfs_container_host_isolation() {
 }  // namespace
 
 int main() {
+    test_vulkan_capabilities();
+    test_graphics_policy();
     test_shared_frame_lifetime();
     test_pal_and_clock();
     test_json_roundtrip();

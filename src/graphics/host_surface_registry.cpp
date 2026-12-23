@@ -254,24 +254,34 @@ void HostSurfaceRegistry::on_child_surface_frame(uint64_t surface_id,
     publish_snapshot(surface_id, std::move(snap), BufferProducer::Gles);
 }
 
-void HostSurfaceRegistry::enable_buffer_layers(bool vulkan, bool gles) {
+void HostSurfaceRegistry::configure_buffer_layers(bool gpu, bool pack_support) {
     std::lock_guard lock(mu_);
-    vulkan_layers_enabled_ = vulkan;
-    gles_layers_enabled_ = gles;
+    const auto& policy = GraphicsPolicy::instance();
+    vulkan_fallback_ = policy.layer_fallback(gpu, pack_support, BufferProducer::Vulkan);
+    gles_fallback_ = policy.layer_fallback(gpu, pack_support, BufferProducer::Gles);
 }
 
-bool HostSurfaceRegistry::accepts_buffer_layer(uint64_t id, BufferProducer producer) const {
+const char* HostSurfaceRegistry::layer_fallback(uint64_t id, BufferProducer producer) const {
     std::lock_guard lock(mu_);
-    if (!(producer == BufferProducer::Gles ? gles_layers_enabled_ : vulkan_layers_enabled_))
-        return false;
+    if (auto reason = producer == BufferProducer::Gles ? gles_fallback_ : vulkan_fallback_)
+        return reason;
     auto it = child_surfaces_.find(id);
-    return it != child_surfaces_.end() && it->second && !it->second->destroyed &&
-           !it->second->buffer_draw_failed &&
-           it->second->kind == ChildSurfaceKind::SurfaceViewLayer && !it->second->hook;
+    if (it == child_surfaces_.end() || !it->second || it->second->destroyed ||
+        it->second->kind != ChildSurfaceKind::SurfaceViewLayer || it->second->hook)
+        return "surface_not_eligible";
+    return it->second->buffer_draw_failed ? "buffer_draw_failed" : nullptr;
 }
 
-void HostSurfaceRegistry::record_vulkan_readback() {
+void HostSurfaceRegistry::record_vulkan_device(const char* name, const char* type) {
     std::lock_guard lock(mu_);
+    buffer_stats_.vulkan_device = name;
+    buffer_stats_.vulkan_type = type;
+}
+
+void HostSurfaceRegistry::record_vulkan_readback(bool staged_buffer, const char* reason) {
+    std::lock_guard lock(mu_);
+    buffer_stats_.vulkan.path = staged_buffer ? "staging_ahb" : "readback_rgba";
+    buffer_stats_.vulkan.fallback = reason;
     ++buffer_stats_.vulkan_readbacks;
 }
 
@@ -284,8 +294,10 @@ bool HostSurfaceRegistry::acquire_buffer(const ahb::Buffer* buffer, bool gpu) {
     return queued != ahb::AcquireResult::Failed;
 }
 
-void HostSurfaceRegistry::record_gles_readback() {
+void HostSurfaceRegistry::record_gles_readback(const char* reason) {
     std::lock_guard lock(mu_);
+    buffer_stats_.gles.path = "readback_rgba";
+    buffer_stats_.gles.fallback = reason;
     ++buffer_stats_.gles_readbacks;
 }
 
@@ -345,10 +357,12 @@ bool HostSurfaceRegistry::publish_snapshot(uint64_t surface_id, std::shared_ptr<
             if (entry.kind != ChildSurfaceKind::SurfaceViewLayer || entry.hook) return false;
             if (ahb::has_gpu_image(snap->hardware_buffer.get())) {
                 if (producer == BufferProducer::Gles) {
+                    buffer_stats_.gles = {"gpu_shared", ""};
                     ++buffer_stats_.gles_shared_frames;
                     if (ahb::has_acquire_wait(snap->hardware_buffer.get()))
                         ++buffer_stats_.gles_async_frames;
                 } else {
+                    buffer_stats_.vulkan = {"gpu_shared", ""};
                     ++buffer_stats_.vulkan_shared_frames;
                 }
             }

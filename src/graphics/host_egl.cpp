@@ -231,6 +231,8 @@ struct HostEglLayer::ContextRecord {
     EGLint client_version = 2;
     EGLenum client_api = kEglOpenglEsApi;
     bool prefer_pixels = false;
+    bool driver_checked = false;
+    GlesWorkarounds rules;
     uint32_t bound_threads = 0;
     bool pending_destroy = false;
 };
@@ -262,6 +264,7 @@ struct HostEglLayer::SurfaceRecord {
 };
 
 struct HostEglLayer::ThreadEglState {
+    GlesWorkarounds rules;
     EGLint last_error = kEglSuccess;
     EGLenum bound_api = kEglOpenglEsApi;
     EGLDisplay current_display = nullptr;
@@ -346,8 +349,7 @@ bool HostEglLayer::ensure_physical_display_locked() {
     if (fns_->getPlatformDisplayEXT) {
         // Metal exposes ES 3.0. ANGLE over a local Vulkan ICD can provide
         // ES 3.1 for guest pbuffers without changing HWUI's Metal display.
-        const auto* backend = std::getenv("ARTLET_ANGLE_BACKEND");
-        const bool vulkan = backend ? std::strcmp(backend, "vulkan") == 0 : required_gles_ >= 0x30001;
+        const bool vulkan = GraphicsPolicy::instance().use_angle_vulkan(required_gles_);
         if (vulkan && !std::getenv("VK_DRIVER_FILES") && !std::getenv("VK_ICD_FILENAMES")) {
             // Homebrew's ICD directory isn't searched by every bundled Vulkan loader.
             constexpr auto icd = "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json";
@@ -1246,6 +1248,7 @@ EGLBoolean HostEglLayer::egl_release_thread() {
             const EGLSurface old_read = st.current_read;
             st.current_display = nullptr;
             st.current_context = nullptr;
+            st.rules = {};
             st.current_draw = nullptr;
             st.current_read = nullptr;
 
@@ -1502,6 +1505,21 @@ EGLBoolean HostEglLayer::egl_make_current(EGLDisplay dpy,
     st.current_draw = draw;
     st.current_read = read;
 
+    if (new_ctx && !new_ctx->driver_checked) {
+        const auto get = HostGlesDispatch::instance().core().getString;
+        const auto query = [get](GLenum key) {
+            const auto* value = get ? reinterpret_cast<const char*>(get(key)) : nullptr;
+            return value ? value : "";
+        };
+        renderer_ = query(0x1f01);  // GL_RENDERER
+        version_ = query(0x1f02);   // GL_VERSION
+        const auto* extensions = renderer_.starts_with("ANGLE") ? query(0x1f03) : "";
+        rules_ = GraphicsPolicy::instance().workarounds(renderer_, version_, extensions);
+        new_ctx->rules = rules_;
+        new_ctx->driver_checked = true;
+    }
+    st.rules = new_ctx ? new_ctx->rules : GlesWorkarounds{};
+
     if (old_ctx) {
         auto it = contexts_.find(old_ctx);
         if (it != contexts_.end() && it->second) {
@@ -1655,8 +1673,8 @@ EGLBoolean HostEglLayer::egl_swap_buffers(EGLDisplay dpy, EGLSurface surface) {
 
     auto& registry = HostSurfaceRegistry::instance();
     std::shared_ptr<ahb::Buffer> frame;
-    if (copier && registry.accepts_buffer_layer(host_surface_id, BufferProducer::Gles) &&
-        !copier->capture(phys_draw_pb, w, h, frame)) {
+    const auto* fallback = registry.layer_fallback(host_surface_id, BufferProducer::Gles);
+    if (copier && !fallback && !copier->capture(phys_draw_pb, w, h, frame)) {
         return set_error(kEglBadAccess);
     }
     if (frame) {
@@ -1674,7 +1692,6 @@ EGLBoolean HostEglLayer::egl_swap_buffers(EGLDisplay dpy, EGLSurface surface) {
             return set_error(kEglBadAccess);
 
         if (!read_ok) return set_error(kEglBadAlloc);
-        registry.record_gles_readback();
         static startup::First first_readback;
         first_readback.mark("guest_readback_ready");
 
@@ -1682,6 +1699,8 @@ EGLBoolean HostEglLayer::egl_swap_buffers(EGLDisplay dpy, EGLSurface surface) {
                 host_surface_id, top_down.data(), w, h, w * 4, pres_time_ns)) {
             return set_error(kEglBadNativeWindow);
         }
+        if (!fallback) fallback = copier ? "image_copy_failed" : "mesa_d3d12_shadow";
+        registry.record_gles_readback(fallback);
     }
 
     // Check for dynamic window surface resize after swap and update backing Pbuffer if needed.
@@ -2251,8 +2270,11 @@ int32_t HostEglLayer::current_context_client_version() const {
     return (it != contexts_.end() && it->second) ? it->second->client_version : 0;
 }
 
+GlesWorkarounds HostEglLayer::current_workarounds() {
+    return tls().rules;
+}
+
 void HostEglLayer::prefer_pixel_swaps() {
-    if (std::getenv("ARTLET_GLES_SHARING")) return;
     std::lock_guard lock(mu_);
     const auto it = contexts_.find(tls().current_context);
     if (it == contexts_.end() || it->second->prefer_pixels) return;
@@ -2267,6 +2289,9 @@ void* HostEglLayer::current_logical_context() const {
 HostEglStats HostEglLayer::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
     HostEglStats s{};
+    s.renderer = renderer_;
+    s.version = version_;
+    s.rules = rules_;
     s.live_displays = (default_display_ && default_display_->init_count > 0) ? 1u : 0u;
     s.live_contexts = contexts_.size();
     s.live_surfaces = surfaces_.size();

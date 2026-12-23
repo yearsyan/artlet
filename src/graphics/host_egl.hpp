@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "graphics/gfx_export.hpp"
+#include "graphics/graphics_policy.hpp"
 #include "graphics/swap_timeline.hpp"
 
 namespace artlet::gfx {
@@ -126,6 +127,9 @@ constexpr EGLint kEglGlColorspaceSrgb = 0x3089;
 constexpr EGLint kEglGlColorspaceLinear = 0x308A;
 
 struct HostEglStats {
+    std::string renderer;
+    std::string version;
+    GlesWorkarounds rules;
     uint64_t live_displays = 0;
     uint64_t live_contexts = 0;
     uint64_t live_surfaces = 0;
@@ -254,6 +258,7 @@ public:
     int32_t current_context_client_version() const;
     void* current_logical_context() const;
     void prefer_pixel_swaps();
+    static GlesWorkarounds current_workarounds();
 
     HostEglStats stats() const;
     void notify_shutdown();
@@ -318,6 +323,9 @@ private:
 
     uint64_t next_handle_id_ = 1;
     uint64_t swap_count_ = 0;
+    std::string renderer_;
+    std::string version_;
+    GlesWorkarounds rules_;
 
     std::unordered_map<EGLContext, std::unique_ptr<ContextRecord>> contexts_;
     std::unordered_map<EGLSurface, std::unique_ptr<SurfaceRecord>> surfaces_;

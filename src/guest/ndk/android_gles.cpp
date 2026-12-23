@@ -11,7 +11,8 @@ namespace artlet::guest {
 namespace {
 void bind_guest_framebuffer(gfx::GLenum target, gfx::GLuint framebuffer) {
     const auto& gl = gfx::HostGlesDispatch::instance().core();
-    if (!framebuffer && (target == gfx::kGlFramebuffer || target == gfx::kGlDrawFramebuffer)) {
+    if (!framebuffer && (target == gfx::kGlFramebuffer || target == gfx::kGlDrawFramebuffer) &&
+        gfx::HostEglLayer::current_workarounds().finish_offscreen_pass) {
         // On ANGLE Metal an offscreen pass followed by a draw to the window
         // Pbuffer can leave stale pixels even after the final swap readback.
         // Finish only on the transition back from a non-default draw FBO.

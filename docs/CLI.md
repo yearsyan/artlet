@@ -235,6 +235,15 @@ artlet doctor [--runtime-pack <dir>] [--webview-plugins <dir>]
 
 Prints build version/ABI/features, executable directory, resolved Runtime Pack metadata (`hostAbi`, `androidApiLevel`, `aospTag`, `capabilities`), discovered WebView plugins, default apps root, and all currently active standard `ARTLET_*` environment variables. Exits `0` if a valid Runtime Pack is found, `1` otherwise (or `2` on invalid arguments).
 
+The optional Vulkan check creates a temporary instance and checks the graphics
+queues on the available devices. It reports the guest API version, the selected
+probe device and its Android hardware level. An unavailable driver leaves the
+exit code unchanged. A system software driver is identified as `cpu`.
+
+During an APK run, `artlet ctl status` reports the last graphics paths in
+`graphics.guestGles`, `graphics.guestVulkan` and `graphics.presentPath`.
+Reading status does not initialize Vulkan. See [graphics diagnostics](COMPATIBILITY.md#graphics-diagnostics).
+
 ### `artlet prepare` (macOS only)
 
 ```bash

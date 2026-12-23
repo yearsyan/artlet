@@ -49,6 +49,8 @@ endif()
 # HostSurfaceRegistry, HostSurfaceTextureRegistry) linked by BOTH artlet_core and
 # libartlet_nb.so so Java OpenGL/SurfaceView and Guest NDK libEGL/libGLES share ONE state.
 add_library(artlet_gfx SHARED
+    src/graphics/graphics_policy.cpp
+    src/guest/ndk/vulkan_host.cpp
     src/platform/startup_trace.cpp
     # One view for the ART executable, shell and dynamically loaded NativeBridge.
     src/guest/proc_maps.cpp
@@ -383,9 +385,7 @@ if(NOT ARTLET_VULKAN_HEADERS)
     set(ARTLET_VULKAN_HEADERS "${artlet_vulkan_headers_SOURCE_DIR}/include")
 endif()
 target_include_directories(artlet_guest SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
-if(APPLE)
-    target_include_directories(artlet_gfx SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
-endif()
+target_include_directories(artlet_gfx SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
 target_link_libraries(artlet_guest PRIVATE artlet_audio_decoder)
 target_link_libraries(artlet_guest PUBLIC artlet_gfx artlet_warnings ${CMAKE_DL_LIBS} Threads::Threads resolv)
 target_link_libraries(artlet_guest PRIVATE framework_connectivity_jni)
@@ -529,6 +529,7 @@ if(ARTLET_BUILD_TESTS)
         tests/fake_backend.cpp
     )
     target_link_libraries(artlet_tests PRIVATE artlet_core)
+    target_include_directories(artlet_tests SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
     if(APPLE)
         set_target_properties(artlet_tests PROPERTIES BUILD_RPATH "@loader_path")
     else()
@@ -575,8 +576,12 @@ if(ARTLET_BUILD_TESTS)
             tests/test_guest_loader.cpp
         )
         target_link_libraries(artlet_guest_tests PRIVATE artlet_guest artlet_core)
+        target_include_directories(artlet_guest_tests SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
         set_target_properties(artlet_guest_tests PROPERTIES BUILD_RPATH "$ORIGIN")
         add_test(NAME artlet_guest_tests COMMAND artlet_guest_tests)
+        add_test(NAME artlet_no_vulkan_driver COMMAND artlet_guest_tests --no-vulkan-driver)
+        set_tests_properties(artlet_no_vulkan_driver PROPERTIES
+            ENVIRONMENT "VK_DRIVER_FILES=/dev/null;VK_ICD_FILENAMES=/dev/null")
     endif()
 endif()
 

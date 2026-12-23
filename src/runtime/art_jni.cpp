@@ -15,6 +15,7 @@
 #include "graphics/host_egl.hpp"
 #include "graphics/host_surface_registry.hpp"
 #include "graphics/host_vsync.hpp"
+#include "graphics/vulkan_capabilities.hpp"
 #include "runtime/opengl_jni.hpp"
 #include "runtime/surface_control_jni.hpp"
 #include "shell/shell_host.hpp"
@@ -1023,11 +1024,10 @@ jobject native_bridge_create_gpu_surface(JNIEnv* env, jclass, jint width, jint h
         b->hwui_bridge().set_metal_callback(surf_id, on_metal_frame);
     }
 #elif defined(__linux__)
-    const char* disabled = std::getenv("ARTLET_DISABLE_DMABUF");
     if (gfx::WindowImage::sdl_display.load()) {
         b->hwui_bridge().set_egl_callback(surf_id, on_egl_frame);
-    } else if ((!disabled || std::strcmp(disabled, "1") != 0) && gfx::DmaBufFrame::window_compatible() &&
-        gfx::DmaBufFrame::supported()) {
+    } else if (gfx::GraphicsPolicy::instance().dmabuf && gfx::DmaBufFrame::window_compatible() &&
+               gfx::DmaBufFrame::supported()) {
         b->hwui_bridge().set_dmabuf_callback(surf_id, on_dmabuf_frame,
             [](auto... args) { on_dmabuf_frame(args...); });
     }
@@ -1073,6 +1073,15 @@ void native_bridge_destroy_gpu_surface(JNIEnv*, jclass, jlong surface_id) {
     if (auto* b = g_active_backend.load(std::memory_order_acquire)) {
         b->hwui_bridge().destroy_host_surface(static_cast<uint64_t>(surface_id));
     }
+}
+
+jintArray vulkan_features(JNIEnv* env, jclass) {
+    const auto& caps = gfx::vulkan_capabilities();
+    if (caps.hardware_level < 0) return nullptr;
+    const jint features[] = {static_cast<jint>(caps.api_version), caps.hardware_level};
+    auto result = env->NewIntArray(2);
+    if (result) env->SetIntArrayRegion(result, 0, 2, features);
+    return result;
 }
 
 void set_required_gles(JNIEnv*, jclass, jint version) {
@@ -2361,6 +2370,7 @@ bool register_native_bridge(JNIEnv* env, ArtRuntimeBackend* backend, std::string
                         reinterpret_cast<void*>(&native_bridge_close_fd)),
         make_jni_method("nativeSetRequiredGlEsVersion", "(I)V",
                         reinterpret_cast<void*>(&set_required_gles)),
+        make_jni_method("nativeVulkanFeatures", "()[I", reinterpret_cast<void*>(&vulkan_features)),
         make_jni_method("nativeSetApplicationTargetSdk", "(I)V",
                         reinterpret_cast<void*>(&set_application_target_sdk)),
         make_jni_method("nativeIsGpuRendererSelected", "()Z",

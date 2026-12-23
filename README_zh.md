@@ -25,6 +25,8 @@ Artlet 不启动虚拟机或容器，也不依赖内核 `/dev/binder` 驱动与�
 
 使用 Vulkan 的 APK 在 Linux 上需要 Vulkan 加载器和驱动，在 Apple Silicon 上需要 MoltenVK（`brew install molten-vk`）。Artlet 按需加载这些库。驱动和运行时包支持时，HWUI 会通过共享 GPU 图像采样 [GLES](docs/COMPATIBILITY.md#guest-gles) 和 Vulkan 的 SurfaceView 画面。Linux 上的 SDL 可通过 [DMA-BUF 或同一显示连接上的 EGLImage](docs/COMPATIBILITY.md#shared-graphics-buffers) 呈现画面。其他配置可回退到像素读回。详见 [Vulkan 支持范围](docs/COMPATIBILITY.md#guest-vulkan)。
 
+用 `artlet doctor` 查看应用可用的 Vulkan 版本、设备类型和 Android 硬件等级。Artlet 使用宿主已安装的驱动，发行包不包含软件 Vulkan 实现。应用运行时，`artlet ctl status` 会分别显示应用渲染和窗口呈现路径。
+
 ## 基本用法
 
 通过安装脚本从 GitHub Releases 自动下载最新的 CLI 与兼容的 Runtime Pack（版本号 `x.y.z` 前两位 `x.y` 相同的 CLI 与 Runtime Pack 互相兼容）：

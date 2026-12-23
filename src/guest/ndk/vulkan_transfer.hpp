@@ -23,6 +23,7 @@ public:
     VkResult present(VkQueue queue, uint32_t family, uint32_t index, uint32_t wait_count,
                      const VkSemaphore* waits, bool layer, Frame& frame);
     bool opaque() const { return opaque_; }
+    const char* export_fallback() const { return export_fallback_; }
     const uint8_t* pixels() const { return static_cast<const uint8_t*>(mapped_); }
 
 private:
@@ -57,7 +58,7 @@ private:
     VkCommandBuffer export_copy_ = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> copies_;
     std::vector<Frame> raster_pool_;
-    bool export_images_ = false;
+    const char* export_fallback_ = nullptr;
     bool bgra_ = false;
     bool opaque_ = false;
 };

@@ -243,9 +243,11 @@ public:
                                   const std::string& backstack_json);
     void on_java_teardown_complete(const std::string& remaining_non_daemon_threads);
     gfx::PixelPool& cpu_pixel_pool() { return cpu_pixel_pool_; }
-    void record_metal_present() override { ++metal_presents_; }
-    void record_egl_present(bool window_image) override {
-        ++(window_image ? egl_image_presents_ : dmabuf_presents_);
+    void record_present(PresentPath path) override {
+        present_path_.store(path, std::memory_order_relaxed);
+        if (path == PresentPath::Metal) ++metal_presents_;
+        if (path == PresentPath::EglImage) ++egl_image_presents_;
+        if (path == PresentPath::DmaBuf) ++dmabuf_presents_;
     }
     bool on_java_commit_frame(gfx::SharedFrame frame,
                               uint32_t width,
@@ -378,6 +380,7 @@ private:
     std::atomic<uint64_t> egl_image_presents_{0};
     std::atomic<uint64_t> metal_presents_{0};
     std::atomic<uint64_t> dmabuf_presents_{0};
+    std::atomic<PresentPath> present_path_{PresentPath::Inactive};
     const uint8_t* current_pixels_locked() const;
     // Serialize inspection requests, never ordinary frame publication. The
     // Java main thread publishes the requested pair under mu_ only.

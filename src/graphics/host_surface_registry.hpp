@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "graphics/gfx_export.hpp"
+#include "graphics/graphics_policy.hpp"
 #include "graphics/surface_transaction.hpp"
 
 namespace artlet::gfx {
@@ -45,8 +46,6 @@ struct HwuiSurfaceOps {
                                      int32_t* out_height) = nullptr;
     int32_t (*is_host_surface_valid)(uint64_t surface_id) = nullptr;
 };
-
-enum class BufferProducer { Vulkan, Gles };
 
 struct FrameSnapshot {
     int32_t width = 0;
@@ -107,7 +106,16 @@ struct CompositedLayer {
     std::shared_ptr<const FrameSnapshot> frame;
 };
 
+struct TransferStats {
+    const char* path = "inactive";
+    std::string fallback;
+};
+
 struct SurfaceRegistryStats {
+    TransferStats vulkan;
+    TransferStats gles;
+    std::string vulkan_device;
+    std::string vulkan_type;
     uint64_t live_surface_controls = 0;
     uint64_t live_transactions = 0;
     uint64_t live_bbqs = 0;
@@ -134,12 +142,13 @@ public:
     static HostSurfaceRegistry& instance();
 
     void set_hwui_ops(const HwuiSurfaceOps& ops);
-    void enable_buffer_layers(bool vulkan, bool gles);
-    bool accepts_buffer_layer(uint64_t surface_id, BufferProducer producer) const;
+    void configure_buffer_layers(bool gpu, bool pack_support);
+    const char* layer_fallback(uint64_t surface_id, BufferProducer producer) const;
+    void record_vulkan_device(const char* name, const char* type);
     bool publish_buffer(uint64_t surface_id, std::shared_ptr<ahb::Buffer> buffer,
                         bool opaque, BufferProducer producer, int64_t timestamp_ns = 0);
-    void record_vulkan_readback();
-    void record_gles_readback();
+    void record_vulkan_readback(bool staged_buffer, const char* reason);
+    void record_gles_readback(const char* reason);
     bool acquire_buffer(const ahb::Buffer* buffer, bool gpu);
     const uint8_t* read_buffer_pixels(const ahb::Buffer* buffer);
     void record_buffer_draw(uint64_t surface_id, int32_t result);
@@ -308,8 +317,8 @@ private:
     uint64_t next_order_ = 1;
     uint64_t next_surface_generation_ = 1;
     uint64_t child_frames_published_ = 0;
-    bool vulkan_layers_enabled_ = false;
-    bool gles_layers_enabled_ = false;
+    const char* vulkan_fallback_ = "unconfigured";
+    const char* gles_fallback_ = "unconfigured";
     SurfaceRegistryStats buffer_stats_{};
 
     std::unordered_map<uint64_t, std::shared_ptr<ChildSurfaceEntry>> child_surfaces_;

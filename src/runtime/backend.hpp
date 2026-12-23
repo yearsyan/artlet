@@ -52,6 +52,8 @@ struct TreeJsonOptions {
     bool compact = false;
 };
 
+enum class PresentPath { Inactive, Metal, DmaBuf, EglImage, RgbaUpload, PresenterFallback, Resize };
+
 enum class TouchAction : int32_t {
     Down = 0,
     Move = 1,
@@ -403,8 +405,7 @@ public:
                                      uint32_t* out_stride,
                                      std::vector<uint8_t>* out_rgba,
                                      gfx::SharedFrame* out_shared = nullptr) const = 0;
-    virtual void record_metal_present() {}
-    virtual void record_egl_present(bool /*window_image*/) {}
+    virtual void record_present(PresentPath) {}
     using FrameCommitListener = std::function<void(uint64_t frame_id)>;
     virtual void set_frame_commit_listener(FrameCommitListener listener) { (void)listener; }
     using PointerIconListener = std::function<void(int32_t pointer_icon_type)>;

@@ -64,6 +64,25 @@ contexts. Use an EGL fence between GPU producers and consumers. Hosts with
 Cross-process handles transfer CPU mappings only. Explicit
 `SurfaceControl.Transaction.setBuffer` submissions still take a CPU snapshot.
 
+### Graphics diagnostics
+
+`artlet doctor` checks the host Vulkan driver. In a running process,
+`artlet ctl status` reports separate stages under `graphics`.
+
+| Field | Meaning |
+| --- | --- |
+| `guestVulkan.probed` | A feature query or Vulkan operation has initialized the probe. Reading status alone leaves this false. |
+| `guestVulkan.probeDevice`, `probeType`, `probeReason` | Device used for capability reporting and the reason for any missing hardware declaration. |
+| `guestVulkan.device`, `type` | Device used for the most recent successful swapchain creation. An empty name means the APK has yet to create a swapchain. |
+| `guestGles.renderer`, `version` | GL strings from a guest EGL context. The workaround flags describe the driver policy for that context. |
+| `guestGles.transfer`, `guestVulkan.transfer` | Most recent publication for each API. Values are `gpu_shared`, `staging_ahb` (CPU-backed buffer), `readback_rgba` or `inactive`. |
+| `guestGles.fallbackReason`, `guestVulkan.fallbackReason` | Reason for staging or readback, such as `sharing_disabled`, `pack_missing_buffer_draw`, `surface_not_eligible` or `mesa_d3d12_shadow`. |
+| `presentPath`, `presentFallbackReason` | Last successful window delivery through `metal`, `dma_buf`, `egl_image`, `sdl_upload` or `sdl_resize`. An SDL upload distinguishes an incoming RGBA frame from a failed direct presentation. |
+
+These fields summarize the process. Counters include all surfaces, including
+earlier transfers that used a different path. For example, software Vulkan can
+publish a CPU-backed buffer while the final window uses an EGLImage.
+
 ### Guest GLES
 
 On the GPU renderer, eligible EGL window surfaces publish a GPU copy to HWUI
@@ -108,9 +127,21 @@ copy synchronously on the producer.
 
 ### Guest Vulkan
 
-Artlet provides a virtual `libvulkan.so` for APKs. It reports Vulkan 1.0 and exposes
+Artlet provides a virtual `libvulkan.so` for APKs. With a working host graphics
+queue it reports Vulkan 1.0 and exposes
 `VK_KHR_surface`, `VK_KHR_android_surface` and `VK_KHR_swapchain`. The NDK count
 measures registered entry points. It does not measure Vulkan conformance.
+
+The first Vulkan query checks the host driver. If the loader, instance or
+graphics queue is unavailable, guest instance creation returns
+`VK_ERROR_INCOMPATIBLE_DRIVER`. Artlet ships no software Vulkan driver.
+An installed CPU driver can run guest Vulkan without advertising hardware
+acceleration. Android `PackageManager` exposes `android.hardware.vulkan.level`
+and `android.hardware.vulkan.version` only when one GPU satisfies the
+[Android hardware level requirements](https://developer.android.com/reference/android/content/pm/PackageManager#FEATURE_VULKAN_HARDWARE_LEVEL).
+Level 0 requires ETC2. Level 1 requires the additional feature set on that same
+device. The advertised version is capped at 1.0. Compute and dEQP levels are
+unadvertised.
 
 - Linux loads `libvulkan.so.1`. The selected ICD can be a GPU driver or a software
   implementation such as Mesa lavapipe. Check the device name in the

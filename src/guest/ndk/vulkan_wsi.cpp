@@ -357,6 +357,8 @@ VkResult vkCreateSwapchainKHR(VkDevice device,
     }
     VkPhysicalDeviceProperties props{};
     driver().vkGetPhysicalDeviceProperties(state->gpu, &props);
+    gfx::HostSurfaceRegistry::instance().record_vulkan_device(props.deviceName,
+                                                              device_type(props.deviceType));
     std::fprintf(stderr, "[Artlet][Vulkan] %s: %ux%u, %u images, FIFO, surface=%llu\n",
                  props.deviceName, extent.width, extent.height, info->minImageCount,
                  static_cast<unsigned long long>(surface->id));
@@ -448,12 +450,12 @@ VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
         VkResult status;
         auto& registry = gfx::HostSurfaceRegistry::instance();
         const auto id = chain->surface->id;
-        const bool layer = registry.accepts_buffer_layer(id, gfx::BufferProducer::Vulkan);
+        const auto* fallback = registry.layer_fallback(id, gfx::BufferProducer::Vulkan);
         std::shared_ptr<gfx::ahb::Buffer> frame;
         {
             std::lock_guard lock(q->mutex);
             status = chain->images.present(queue, q->family, index, wait_count,
-                                            info->pWaitSemaphores, layer, frame);
+                                            info->pWaitSemaphores, !fallback, frame);
         }
         wait_count = 0;
         if (status != VK_SUCCESS) {
@@ -463,15 +465,18 @@ VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
         status = chain->check_size();
         if (status == VK_SUCCESS) {
             auto [w, h] = chain->extent;
-            if (!frame || !gfx::ahb::gpu_image(frame.get())) registry.record_vulkan_readback();
+            if (!fallback) fallback = chain->images.export_fallback();
+            const bool staged = fallback && frame;
             bool published = frame
                 ? registry.publish_buffer(id, std::move(frame), chain->images.opaque(),
                                           gfx::BufferProducer::Vulkan)
                 : registry.publish_rgba(id, chain->images.pixels(), w, h, w * 4);
-            if (!published)
+            if (!published) {
                 status = VK_ERROR_SURFACE_LOST_KHR;
-            else if (!pacing)
-                pacing = chain->pacing;
+            } else {
+                if (fallback) registry.record_vulkan_readback(staged, fallback);
+                if (!pacing) pacing = chain->pacing;
+            }
         }
         chain->release(index);
         if (info->pResults) info->pResults[i] = status;

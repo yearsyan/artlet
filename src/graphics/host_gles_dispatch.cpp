@@ -108,19 +108,6 @@ void* external_texture_proc(std::string_view name, void* raw) {
 #if defined(__linux__)
 using ShaderSource = void (*)(GLuint, GLsizei, const GLchar* const*, const GLint*);
 
-std::string_view mesa_d3d12_version() {
-    const auto get = HostGlesDispatch::instance().core().getString;
-    if (!get) return {};
-    const auto* renderer = reinterpret_cast<const char*>(get(0x1f01));  // GL_RENDERER
-    if (!renderer || !std::string_view(renderer).starts_with("D3D12 (")) return {};
-    const auto* version = reinterpret_cast<const char*>(get(0x1f02));   // GL_VERSION
-    if (!version) return {};
-    constexpr std::string_view marker = "Mesa ";
-    const std::string_view value(version);
-    const auto pos = value.find(marker);
-    return pos == value.npos ? std::string_view{} : value.substr(pos + marker.size());
-}
-
 // Mesa D3D12 lowers explicit-LOD shadow comparisons to point samples. For
 // level-zero reads of single-level shadow maps, an implicit lookup lets the
 // hardware apply the sampler's comparison filter. Leave other samplers and
@@ -211,14 +198,12 @@ void submit_shader(ShaderSource submit, GLuint id, GLsizei count, const GLchar* 
         sizes[i] = static_cast<GLint>(changed ? storage[i].size() : src.size());
     }
     std::string joined;
-    if (const auto mesa = mesa_d3d12_version(); !mesa.empty()) {
+    const auto rules = HostEglLayer::current_workarounds();
+    if (rules.filter_shadow_lod || rules.readback_on_shadow) {
         for (int i = 0; i < count; ++i) joined.append(strings[i], sizes[i]);
         if (filter_shadow_lookups(joined)) {
-            // Independently of filtering, the Mesa 23.2 D3D12 path can lose
-            // geometry in multi-pass shadow scenes with shared presentation.
-            if (mesa.starts_with("23.2.")) HostEglLayer::instance().prefer_pixel_swaps();
-            const auto* filter = std::getenv("ARTLET_D3D12_SHADOW_FILTER");
-            if (filter && std::string_view(filter) == "0")
+            if (rules.readback_on_shadow) HostEglLayer::instance().prefer_pixel_swaps();
+            if (!rules.filter_shadow_lod)
                 return submit(id, count, strings.data(), sizes.data());
             size_t offset = 0;
             for (int i = 0; i < count; ++i) {
@@ -273,18 +258,7 @@ bool HostGlesDispatch::ensure_loaded(std::string* error) {
 
 #if defined(__APPLE__)
 bool HostGlesDispatch::emulate_external_texture() {
-    const auto ctx = HostEglLayer::instance().current_logical_context();
-    if (!ctx) return false;
-    static thread_local void* cached_context = nullptr;
-    static thread_local bool fallback = false;
-    if (cached_context != ctx) {
-        const auto get = instance().core().getString;
-        const auto* exts = get ? reinterpret_cast<const char*>(get(0x1F03)) : nullptr;
-        if (!exts) return false;
-        fallback = !std::strstr(exts, "GL_OES_EGL_image_external");
-        cached_context = ctx;
-    }
-    return fallback;
+    return HostEglLayer::current_workarounds().emulate_external_texture;
 }
 
 void HostGlesDispatch::set_driver_directory(std::string directory) {

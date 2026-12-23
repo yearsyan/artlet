@@ -13,6 +13,7 @@ import com.android.internal.compat.CompatibilityRules;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -97,6 +98,7 @@ final class HostPackageBinder {
             case "getNameForUid": return pm.getNameForUid((int) args[0]);
             case "getPackagesForUid": return pm.getPackagesForUid((int) args[0]);
             case "hasSystemFeature": return pm.hasSystemFeature((String) args[0], (int) args[1]);
+            case "getSystemAvailableFeatures": return slice(method, Arrays.asList(pm.getSystemAvailableFeatures()));
             case "getSystemSharedLibraryNames": return pm.getSystemSharedLibraryNames();
             case "isPackageAvailable": case "getPackageUid": case "getPackageInfo":
             case "getApplicationInfo": case "getPackageInfoVersioned":

@@ -1,11 +1,10 @@
+#include "graphics/vulkan_capabilities.hpp"
 #include "guest/ndk/ndk_apis.hpp"
 #include "guest/ndk/vulkan_dispatch.hpp"
 #include "guest/translate/aapcs64.hpp"
 
 #include <bit>
-#include <cstdio>
 #include <cstring>
-#include <dlfcn.h>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
@@ -14,47 +13,6 @@
 
 namespace artlet::guest::vk {
 namespace {
-
-Driver load_driver() {
-#if defined(__APPLE__)
-    // Use the Metal ICD directly. It needs neither an SDK install nor changes
-    // to the process-wide ICD selection used by ANGLE.
-    constexpr const char* paths[] = {"@loader_path/libMoltenVK.dylib",
-                                     "/opt/homebrew/lib/libMoltenVK.dylib", "libMoltenVK.dylib"};
-#else
-    constexpr const char* paths[] = {"libvulkan.so.1"};
-#endif
-    void* lib = nullptr;
-    for (auto path : paths) {
-        lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (lib) break;
-    }
-    if (!lib) return {};
-    Driver result;
-#if defined(__linux__)
-    result.image_format = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
-        dlsym(lib, "vkGetPhysicalDeviceImageFormatProperties2"));
-    result.format = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties2>(
-        dlsym(lib, "vkGetPhysicalDeviceFormatProperties2"));
-#endif
-#define ARTLET_VK_Core(name)                                                                       \
-    result.name = reinterpret_cast<PFN_##name>(dlsym(lib, #name));                                 \
-    if (!result.name) {                                                                            \
-        std::fprintf(stderr, "[Artlet][Vulkan] missing driver entry %s\n", #name);                 \
-        dlclose(lib);                                                                              \
-        return {};                                                                                 \
-    }
-#define ARTLET_VK_Bridge(name) ARTLET_VK_Core(name)
-#define ARTLET_VK_Local(name)
-#define ARTLET_VK(scope, kind, name) ARTLET_VK_##kind(name)
-#include "guest/ndk/vulkan_commands.inc"
-#undef ARTLET_VK
-#undef ARTLET_VK_Core
-#undef ARTLET_VK_Bridge
-#undef ARTLET_VK_Local
-    result.available = true;
-    return result;
-}
 
 struct Instance {
     bool surface = false;
@@ -111,7 +69,15 @@ template <auto Member, typename Fn>
 struct Forward;
 template <auto Member, typename R, typename... Args>
 struct Forward<Member, R (*)(Args...)> {
-    static R call(Args... args) { return (driver().*Member)(host_arg(args)...); }
+    static R call(Args... args) {
+        auto fn = driver().*Member;
+        if (fn) return fn(host_arg(args)...);
+        if constexpr (std::is_same_v<R, VkResult>) {
+            return VK_ERROR_INCOMPATIBLE_DRIVER;
+        } else if constexpr (!std::is_void_v<R>) {
+            return R{};
+        }
+    }
 };
 
 // Android LP64 and the two host ABIs share Vulkan data layouts, not calling
@@ -123,7 +89,9 @@ T argument(const VulkanArgs& args) {
         static_assert(I >= 1 && I <= 3);
         return std::bit_cast<float>(args.fp[I - 1]);
     } else {
-        uint64_t raw = I < 8 ? args.x[I] : args.stack[I - 8];
+        uint64_t raw;
+        if constexpr (I < 8) raw = args.x[I];
+        else raw = args.stack[I - 8];
         if constexpr (std::is_pointer_v<T>) {
             // Opaque Vulkan handles can contain all 64 bits (including
             // validation-layer IDs). Only normalize actual data pointers.
@@ -200,11 +168,6 @@ const Entry* lookup(const char* name) {
 
 }  // namespace
 
-const Driver& driver() {
-    static const Driver value = load_driver();
-    return value;
-}
-
 bool has_android_surface(VkInstance instance) {
     std::lock_guard lock(instances_mutex);
     auto it = instances.find(instance);
@@ -213,7 +176,7 @@ bool has_android_surface(VkInstance instance) {
 
 PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char* name) {
     auto* cmd = lookup(name);
-    if (!cmd) return nullptr;
+    if (!cmd || !gfx::vulkan_capabilities().api_version) return nullptr;
     if (!instance && cmd->scope != Scope::Global) return nullptr;
     if (instance) {
         std::lock_guard lock(instances_mutex);
@@ -227,20 +190,22 @@ PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char* name) 
 
 PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice device, const char* name) {
     auto* cmd = lookup(name);
-    if (!device || !cmd) return nullptr;
+    if (!device || !cmd || !gfx::vulkan_capabilities().api_version) return nullptr;
     if (cmd->scope != Scope::Device && !(cmd->scope == Scope::Swapchain && has_swapchain(device)))
         return nullptr;
     return reinterpret_cast<PFN_vkVoidFunction>(cmd->symbol.native);
 }
 
 VkResult vkEnumerateInstanceVersion(uint32_t* version) {
-    *version = VK_API_VERSION_1_0;
-    return VK_SUCCESS;
+    if (!version) return VK_ERROR_INITIALIZATION_FAILED;
+    *version = gfx::vulkan_capabilities().api_version;
+    return *version ? VK_SUCCESS : VK_ERROR_INCOMPATIBLE_DRIVER;
 }
 
 VkResult vkEnumerateInstanceLayerProperties(uint32_t* count, VkLayerProperties*) {
+    if (!count) return VK_ERROR_INITIALIZATION_FAILED;
     *count = 0;
-    return VK_SUCCESS;
+    return gfx::vulkan_capabilities().api_version ? VK_SUCCESS : VK_ERROR_INCOMPATIBLE_DRIVER;
 }
 
 VkResult
@@ -252,7 +217,10 @@ VkResult vkEnumerateInstanceExtensionProperties(const char* layer,
                                                 uint32_t* count,
                                                 VkExtensionProperties* out) {
     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
-    if (!driver().available) return VK_ERROR_INCOMPATIBLE_DRIVER;
+    if (!gfx::vulkan_capabilities().api_version) {
+        if (count) *count = 0;
+        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    }
     return enumerate(count, out, instance_extensions, std::size(instance_extensions));
 }
 
@@ -267,7 +235,8 @@ VkResult vkEnumerateDeviceExtensionProperties(VkPhysicalDevice,
 VkResult
 vkCreateInstance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks*, VkInstance* out) {
     if (!info || !out) return VK_ERROR_INITIALIZATION_FAILED;
-    if (!driver().available) return VK_ERROR_INCOMPATIBLE_DRIVER;
+    *out = VK_NULL_HANDLE;
+    if (!gfx::vulkan_capabilities().api_version) return VK_ERROR_INCOMPATIBLE_DRIVER;
     if (info->enabledLayerCount) return VK_ERROR_LAYER_NOT_PRESENT;
     Instance extensions;
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
@@ -284,18 +253,7 @@ vkCreateInstance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks*,
     if (info->pApplicationInfo) app = *info->pApplicationInfo;
     if (VK_VERSION_MAJOR(app.apiVersion) > 1 || VK_VERSION_MINOR(app.apiVersion) > 0)
         return VK_ERROR_INCOMPATIBLE_DRIVER;
-    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    app.pNext = nullptr;
-    app.apiVersion = VK_API_VERSION_1_0;
-    auto version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
-        driver().vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"));
-    uint32_t supported = 0;
-    if (version && version(&supported) == VK_SUCCESS && supported >= VK_API_VERSION_1_1)
-        app.apiVersion = VK_API_VERSION_1_1;
-    VkInstanceCreateInfo host{};
-    host.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    host.pApplicationInfo = &app;
-    auto status = driver().vkCreateInstance(&host, nullptr, out);
+    auto status = create_host_instance(app, out);
     if (status == VK_SUCCESS) {
         std::lock_guard lock(instances_mutex);
         instances.emplace(*out, extensions);

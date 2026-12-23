@@ -118,7 +118,8 @@ VkResult SwapchainImages::create(const VkSwapchainCreateInfoKHR& info, bool expo
     opaque_ = info.compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     bgra_ =
         info.imageFormat == VK_FORMAT_B8G8R8A8_UNORM || info.imageFormat == VK_FORMAT_B8G8R8A8_SRGB;
-    export_images_ = export_images && supports_export(gpu_, info);
+    if (!export_images) export_fallback_ = "export_extensions_unavailable";
+    else if (!supports_export(gpu_, info)) export_fallback_ = "image_format_unsupported";
     images_.resize(info.minImageCount);
     backing_.resize(info.minImageCount);
     copies_.resize(info.minImageCount);
@@ -291,10 +292,10 @@ VkResult SwapchainImages::present(VkQueue queue, uint32_t family, uint32_t index
     Export dst{device_};
     // Negotiate before submitting. A failed import must not consume a binary
     // semaphore twice or require the guest to submit another frame.
-    if (layer && export_images_) {
+    if (layer && !export_fallback_) {
         frame = export_image(dst);
         if (!frame) {
-            export_images_ = false;
+            export_fallback_ = "image_export_failed";
             std::fprintf(stderr, "[Artlet][Vulkan] image export unavailable, using staging\n");
         }
     }
