@@ -28,6 +28,7 @@ jobs:
           done
           python3 -B runtime/tests/test_darwin_pack.py
           python3 scripts/audit_ndk_abi.py
+          python3 scripts/generate_release_manifest.py --validate-only
 
   linux:
     name: Linux x86_64 (SDL3 + Dynarmic)

@@ -24,9 +24,15 @@ On Linux, `webview-cef` generates a temporary private Fontconfig file merging ho
 
 ---
 
-## 2. Building `webview-cef`
+## 2. Installing or Building `webview-cef`
 
-Download the matching [CEF Minimal Distribution](https://cef-builds.spotifycdn.com/index.html) (`linux64` or `macosarm64`, tested against `156.0.35+gee5e2fa+chromium-156.0.8078.149`) and point `CEF_ROOT` to the extracted directory containing `include/`, `libcef_dll/`, and `Release/`. Building requires a C++20 compiler, CMake 3.21+, Ninja, JDK 17+, and the Android SDK (`platforms` + `build-tools`).
+To install the prebuilt `webview-cef` plugin into `~/.local/share/artlet/plugins/webview-cef` (discovered automatically by `--webview auto` and `--webview cef`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash -s -- --webview-only
+```
+
+To build from source instead, download the matching [CEF Minimal Distribution](https://cef-builds.spotifycdn.com/index.html) (`linux64` or `macosarm64`, tested against `156.0.35+gee5e2fa+chromium-156.0.8078.149`) and point `CEF_ROOT` to the extracted directory containing `include/`, `libcef_dll/`, and `Release/`. Building requires a C++20 compiler, CMake 3.21+, Ninja, JDK 17+, and the Android SDK (`platforms` + `build-tools`).
 
 ```bash
 export JAVA_HOME=/path/to/jdk

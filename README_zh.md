@@ -29,6 +29,8 @@ Artlet 不启动虚拟机或容器，也不依赖内核 `/dev/binder` 驱动与�
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash
+# 可选：同时安装预编译的 CEF WebView 插件（也可后续用 --webview-only 单独补装）
+curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash -s -- --with-webview
 
 # 启动桌面窗口运行 APK（CI 或无界面环境可加 --headless）
 artlet --apk app.apk --data-dir ./run1
@@ -45,7 +47,7 @@ artlet ctl --data-dir ./run1 key back
 artlet ctl --data-dir ./run1 stop
 ```
 
-安装脚本会将运行包解压到 `artlet` 同级的 `runtime/` 目录（默认 `~/.local/share/artlet/runtime`），`artlet` 启动时会自动发现，无需配置环境变量；如需指向自定义运行包目录，可传 `--runtime-pack <dir>` 或设置 `ARTLET_RUNTIME_PACK`。
+安装脚本直接读取发布包附带的静态 `release-manifest.json`（不消耗 GitHub API 配额），将 `runtime/`（以及可选的 `plugins/webview-cef/`）解压到 `artlet` 同级目录（默认 `~/.local/share/artlet`），`artlet` 启动时会自动发现；重复执行仅增量更新版本或 SHA-256 发生变化的组件。如需指向自定义运行包目录，可传 `--runtime-pack <dir>` 或设置 `ARTLET_RUNTIME_PACK`。
 
 ## 从源码构建
 

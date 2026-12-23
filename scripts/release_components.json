@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "runtimeSeries": "0.1",
+  "runtimeApiVersion": 1,
+  "runtime": {
+    "darwin-arm64": {
+      "version": "0.1.10",
+      "tag": "v0.1.10",
+      "name": "artlet-runtime-v0.1.10-macos-arm64.tar.gz",
+      "sha256": "70817c33af0766567040ce7c3eb8164adc6e0c0219b3ab4a1f587af2223923fc",
+      "size": 93110322
+    },
+    "linux-x86_64": {
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "name": "artlet-runtime-v0.1.0-linux-x86_64.tar.gz",
+      "sha256": "d83c86a55f660ab981517db21601b0711b2b2caa2e2e4cd10ef12fc4ecfbf591",
+      "size": 328338001
+    }
+  },
+  "plugins": {
+    "webview-cef": {
+      "apiVersion": 1,
+      "darwin-arm64": {
+        "version": "0.1.0",
+        "tag": "v0.1.0",
+        "name": "artlet-webview-cef-v0.1.0-macos-arm64.tar.gz",
+        "sha256": "ce9cfb7c667711dc4eae43aaf1a14049a31447a0413601e0d9003624f986f6d6",
+        "size": 148009561
+      },
+      "linux-x86_64": {
+        "version": "0.1.0",
+        "tag": "v0.1.0",
+        "name": "artlet-webview-cef-v0.1.0-linux-x86_64.tar.gz",
+        "sha256": "f8d5c51d6bdb95f906cb881088e6fd0be0687cbf85a7ca3dca969f3000ea5ea1",
+        "size": 156366282
+      }
+    }
+  }
+}
