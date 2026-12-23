@@ -442,7 +442,7 @@ int lookup(
                  (path == "/system/bin" || path == "/vendor/bin" || rooted(path, "/sys") ||
                   path == "/proc/uptime" || path == "/proc/version" || rooted(path, "/proc/sys/kernel"));
     if (!shell && !policy::allows(policy::domain, label, "file", "getattr")) return EACCES;
-    int error = mounted ? 0 : detail::proc_node(path, view, node, contents);
+    int error = mounted ? 0 : detail::proc_node(path, view, node, contents, source);
     if (!error && contents && !shell &&
         !policy::allows(policy::domain, label, S_ISDIR(node.mode) ? "dir" : "file", "read"))
         return EACCES;

@@ -1214,16 +1214,10 @@ struct Rewriter::Impl {
                 return uint64_t(-EPERM);
             case 435:  // __NR_clone3
                 return uint64_t(-38);
-            case 215: case 222: case 226: case 233: // munmap / mmap / mprotect / madvise
+            case 215: case 222: case 226: case 227: case 228: case 229: case 232: case 233:
+                // munmap / mmap / mprotect / msync / mlock / munlock / mincore / madvise
                 if (!args) return uint64_t(-EFAULT);
                 return static_cast<uint64_t>(vm_syscall(owner, nr, args));
-            case 232: { // __NR_mincore
-                if (!args) return uint64_t(-EFAULT);
-                int rc = mincore(reinterpret_cast<const void*>(args[0]),
-                                 static_cast<size_t>(args[1]),
-                                 reinterpret_cast<char*>(args[2]));
-                return rc < 0 ? uint64_t(-darwin_to_linux_errno(errno)) : 0;
-            }
             case 278: { // __NR_getrandom
                 if (!args || (args[2] & ~7ULL)) return uint64_t(-EINVAL);
                 if (!args[0] && args[1]) return uint64_t(-EFAULT);

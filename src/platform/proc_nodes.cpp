@@ -211,7 +211,8 @@ constexpr auto mountinfo =
     "3 1 0:3 / /sys ro - sysfs sysfs ro\n4 1 0:4 / /data rw - artlet artlet rw\n";
 }  // namespace
 
-int proc_node(std::string_view path, const Device& device, Node& node, bool contents) {
+int proc_node(std::string_view path, const Device& device, Node& node, bool contents,
+              Source source) {
     const auto pid = std::to_string(getpid());
     const auto cores = threads::cpu_count();
     if (path == "/system/bin") {
@@ -503,7 +504,11 @@ int proc_node(std::string_view path, const Device& device, Node& node, bool cont
         else if (leaf == "status" || leaf == "stat" || leaf == "statm") {
             if (!contents) return 0;
             auto mem = metrics::resident();
-            auto pages = [](int64_t kb) { return std::to_string(kb * 1024 / getpagesize()); };
+            const bool guest_view = source == Source::Native || source == Source::Syscall;
+            const int64_t page_bytes = guest_view
+                ? static_cast<int64_t>(artlet::guest::procfs::guest_page_size())
+                : static_cast<int64_t>(getpagesize());
+            auto pages = [page_bytes](int64_t kb) { return std::to_string(kb * 1024 / page_bytes); };
             if (leaf == "statm") {
                 node.data = pages(mem.size) + " " + pages(mem.rss) + " " +
                             pages(mem.file + mem.shmem) + " 0 0 0 0\n";

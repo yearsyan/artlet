@@ -462,6 +462,14 @@ bool parse_run_args(int argc,
         }
         opts.vsync_diag = b;
     }
+    if (auto v = env("ARTLET_COMPAT_4K_PAGES")) {
+        bool b = false;
+        if (!parse_bool_flag(*v, &b)) {
+            return fail("invalid ARTLET_COMPAT_4K_PAGES value '" + *v +
+                        "' (expected 0/1/true/false).");
+        }
+        opts.compat_4k_pages = b;
+    }
     if (auto v = env("ARTLET_DEBUG_INFO")) {
         if (!gfx::parse_debug_overlay_mode(*v, &opts.debug_info)) {
             return fail("invalid ARTLET_DEBUG_INFO value '" + *v +
@@ -584,6 +592,28 @@ bool parse_run_args(int argc,
             if (!take_val(opts.clock_choice, "--clock")) return false;
         } else if (arg == "--compat") {
             if (!take_val(opts.compat_mode, "--compat")) return false;
+        } else if (arg == "--compat-4k-pages") {
+            if (has_inline_val) {
+                bool b = false;
+                if (!parse_bool_flag(val, &b)) {
+                    return fail("invalid --compat-4k-pages value '" + val +
+                                "' (expected 0/1/true/false).");
+                }
+                opts.compat_4k_pages = b;
+            } else {
+                bool consumed_val = false;
+                if (i + 1 < argc) {
+                    bool b = false;
+                    if (parse_bool_flag(argv[i + 1], &b)) {
+                        opts.compat_4k_pages = b;
+                        ++i;
+                        consumed_val = true;
+                    }
+                }
+                if (!consumed_val) {
+                    opts.compat_4k_pages = true;
+                }
+            }
         } else if (arg == "--webview") {
             if (!take_val(opts.webview_choice, "--webview")) return false;
         } else if (arg == "--webview-plugins") {
@@ -821,6 +851,7 @@ void print_usage(std::ostream& out) {
         << "  --uid <10000..19999>         Logical Android UID (default: 10000)\n"
         << "  --clock <realtime|controlled>  Runtime clock mode (default: realtime)\n"
         << "  --compat <trace|counts|off>  APK compatibility log (default: trace, saves artlet-compat.json)\n"
+        << "  --compat-4k-pages[=<bool>]   Emulate 4 KiB guest VM pages on 16 KiB Apple Silicon hosts (env ARTLET_COMPAT_4K_PAGES=1)\n"
         << "  --max-memory <size|off>      Process OOM watchdog limit, e.g. 2G, 4096M, off (default: auto, env ARTLET_MAX_MEMORY)\n"
         << "  --vsync-diag                 Enable frame scheduling telemetry (env ARTLET_VSYNC_DIAG=1)\n"
         << "  --debug-info[=<compact|full|off>]  Show top-left debug HUD overlay; enables F3 toggle and Shift+F3 mode switch (env ARTLET_DEBUG_INFO)\n"
@@ -961,7 +992,7 @@ int run_doctor(int argc, char** argv, const BuildInfo& info) {
         "ARTLET_STATE_HOME",       "ARTLET_VIRTUAL_STATUS_BAR","ARTLET_VIRTUAL_NAV_BAR",
         "ARTLET_STATUS_BAR_DP",    "ARTLET_NAV_BAR_DP",       "ARTLET_ANGLE_BACKEND",
         "ARTLET_RESIZE_BLUR",      "ARTLET_FRAMEWORK_JAR",    "ARTLET_FRAMEWORK_DEX",
-        "ARTLET_MAX_MEMORY",       "ARTLET_DEBUG_INFO",
+        "ARTLET_MAX_MEMORY",       "ARTLET_DEBUG_INFO",       "ARTLET_COMPAT_4K_PAGES",
     };
     bool any_env = false;
     for (const char* name : kKnownEnvs) {

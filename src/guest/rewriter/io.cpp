@@ -664,6 +664,7 @@ int darwin_to_linux_errno(int e) {
         case EHOSTUNREACH: return 113;
         case ENOTEMPTY: return 39;
         case ENOSYS: return 38;
+        case EOVERFLOW: return 75;
         case ECANCELED: return 125;
         default: return e;
     }

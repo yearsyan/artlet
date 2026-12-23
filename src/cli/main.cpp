@@ -29,6 +29,7 @@
 #include "graphics/framebuffer.hpp"
 #include "graphics/host_vsync.hpp"
 #include "graphics/snapshot_image.hpp"
+#include "guest/proc_maps.hpp"
 #if defined(ARTLET_ENABLE_SDL)
 #include "graphics/sdl_window.hpp"
 #include "audio/pcm.hpp"
@@ -1314,6 +1315,7 @@ int main(int argc, char** argv) {
     if (vsync_diag) {
         artlet::gfx::FrameTelemetry::instance().set_enabled(true);
     }
+    artlet::guest::procfs::configure_compat_4k_pages(cli_opts.compat_4k_pages);
     artlet::gfx::HostVsyncEngine::instance().set_refresh_rate_override(refresh_hz_override, 1);
     artlet::gfx::HostVsyncEngine::instance().set_max_fps_cap(max_fps_cap);
 

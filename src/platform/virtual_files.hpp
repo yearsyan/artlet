@@ -80,7 +80,8 @@ inline int faccessat(int dirfd, const char* path, int mode, int flags) {
 }
 
 namespace detail {
-int proc_node(std::string_view path, const Device& device, Node& node, bool contents);
+int proc_node(std::string_view path, const Device& device, Node& node, bool contents,
+              Source source = Source::Native);
 std::string descriptor_name(int fd);
 std::string directory_name(int fd);
 }  // namespace detail

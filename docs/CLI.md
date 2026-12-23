@@ -104,6 +104,7 @@ Explicit CLI or environment paths are **fail-fast**: Artlet does not silently fa
 | `--uid` | `10000..19999` | `10000` | — | Logical Android application UID used by all in-process services and Binder identity checks. |
 | `--clock` | `realtime \| controlled` | `realtime` | — | Virtual clock mode. `controlled` pauses automatic time progression so tests can drive time and VSync deterministically via `artlet ctl advance-clock`. |
 | `--compat` | `trace \| counts \| off` | `trace` | — | API compatibility telemetry level. When not `off`, writes `<data-dir>/artlet-compat.json` on shutdown and serves live reports via `artlet ctl compat`. |
+| `--compat-4k-pages` | `[0 \| 1 \| true \| false]` | off | `ARTLET_COMPAT_4K_PAGES` | Opt-in 4 KiB guest VM page compatibility mode on 16 KiB Apple Silicon hosts (no-op on 4 KiB Linux hosts). Accepts bare `--compat-4k-pages`, `--compat-4k-pages=<bool>`, or `--compat-4k-pages <bool>`. Reports 4 KiB guest page size (`sysconf`, `getpagesize`, `AT_PAGESZ`) and manages guest `mmap`/`mprotect`/`munmap`/`madvise`/`mincore`/`msync`/`mlock` at 4 KiB logical granularity with merged 16 KiB host protections (best-effort; sub-16 KiB write/none isolation cannot be enforced in hardware). |
 | `--max-memory` | `auto \| off \| 0 \| none \| unlimited \| <size>` | `auto` | `ARTLET_MAX_MEMORY` | Process OOM watchdog limit. Sizes require a unit (`K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, base 1024) between `64M` and `1024G`. `auto` computes `clamp(host_ram / 2, 1 GiB, 4 GiB)` (or 75% of host RAM when host RAM < 1 GiB). Dispatches Android `onTrimMemory`/`onLowMemory` at 80% and exits with `137` if sustained above the limit. |
 | `--vsync-diag` | *(flag)* | off | `ARTLET_VSYNC_DIAG` | Enable detailed VSync and frame-scheduling telemetry queried via `artlet ctl frame-stats`. |
 | `--debug-info` | `[compact \| full \| off]` | `off` | `ARTLET_DEBUG_INFO` | Render the top-left live debug HUD in SDL3 windows (FPS, frame-time graph, memory, VSync, GPU, app metadata). Bare `--debug-info` selects `compact` (and consumes a following token only if it is an explicit mode keyword: `compact`/`basic`/`mini`/`short`, `full`/`detail`/`detailed`/`verbose`, or `off`). Enabling this option also activates `F3` (toggle visibility) and `Shift+F3` (switch compact/full). |
@@ -264,6 +265,7 @@ Every variable below is inspected by `artlet doctor` and overridden by its corre
 | `ARTLET_ADB_PORT` | `--adb-port` | `off \| none \| auto \| 1..65535` | `off` |
 | `ARTLET_HEADLESS` | `--headless` | `(bool)` | `0` |
 | `ARTLET_VSYNC_DIAG` | `--vsync-diag` | `(bool)` | `0` |
+| `ARTLET_COMPAT_4K_PAGES` | `--compat-4k-pages` | `(bool)` | `0` |
 | `ARTLET_DEBUG_INFO` | `--debug-info` | `off \| compact \| full` (and bool/mode aliases) | `off` |
 | `ARTLET_VIRTUAL_STATUS_BAR` | `--virtual-status-bar` | `(bool)` | `0` |
 | `ARTLET_VIRTUAL_NAV_BAR` | `--virtual-nav-bar` | `(bool)` | `0` |

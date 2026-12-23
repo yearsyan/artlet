@@ -75,6 +75,7 @@ struct RunCliOptions {
     uint32_t max_fps_cap = 0;
     bool headless = false;
     bool vsync_diag = false;
+    bool compat_4k_pages = false;
     gfx::DebugOverlayMode debug_info = gfx::DebugOverlayMode::Off;
     bool virtual_status_bar = false;
     bool virtual_nav_bar = false;
