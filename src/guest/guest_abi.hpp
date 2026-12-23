@@ -22,7 +22,7 @@ public:
 
     // Returns true for virtual Android system libraries provided directly by Artlet
     // (libc.so, libm.so, libdl.so, liblog.so, libz.so, libandroid.so, libjnigraphics.so,
-    // libEGL.so, libGLESv2.so, libGLESv3.so).
+    // libEGL.so, libGLESv2.so, libGLESv3.so, libvulkan.so).
     bool is_virtual_system_library(const std::string& soname) const;
 
     // Returns a distinct opaque handle sentinel (>= 2 && <= 16) for a virtual system library,

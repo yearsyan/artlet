@@ -137,6 +137,9 @@ public:
 
     void* get_window_for_surface(uint64_t surface_id) const;
     uint64_t find_surface_id_by_window(const void* native_window) const;
+    // Only one EGL surface or live Vulkan swapchain may produce for a window.
+    // Replacement is atomic so a retired swapchain cannot detach its successor.
+    bool replace_producer(uint64_t id, const void* expected, const void* next);
     // BufferQueue consumer size, independent of the producer's requested buffers.
     bool get_consumer_size(const void* native_window, int32_t* out_w, int32_t* out_h) const;
     bool get_surface_size(uint64_t surface_id, int32_t* out_w, int32_t* out_h) const;
@@ -268,6 +271,7 @@ private:
     uint64_t find_root_sc_locked(uint64_t sc_id) const;
 
     mutable std::mutex mu_;
+    std::unordered_map<uint64_t, const void*> producers_;
     HwuiSurfaceOps hwui_ops_{};
     SceneInvalidationHook scene_hook_ = nullptr;
     void* scene_hook_userdata_ = nullptr;

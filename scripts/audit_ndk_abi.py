@@ -76,6 +76,9 @@ def extract_shared_abi_symbols(root: Path) -> set[str]:
 
     syms.update(fallback_symbols(root))
 
+    vk_commands = registration_source(root / "src/guest/ndk/vulkan_commands.inc")
+    syms.update(re.findall(r"^ARTLET_VK\(\w+,\s*\w+,\s*(vk\w+)\)", vk_commands, re.M))
+
     # 1. arm64_zlib.hpp (STREAM, DIRECT, add("..."))
     zlib_txt = registration_source(root / "src/guest/abi/arm64_zlib.hpp")
     for m in re.finditer(r"\b(?:STREAM|DIRECT)\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", zlib_txt):
@@ -274,7 +277,7 @@ def audit_ndk(lib_dir: Path, readelf: str, dyn: set[str], mac: set[str], details
         "libc.so", "libz.so", "libm.so", "libdl.so", "liblog.so",
         "libstdc++.so", "libnativehelper.so", "libsync.so", "libicu.so",
         "libnativewindow.so", "libjnigraphics.so", "libaaudio.so",
-        "libOpenSLES.so", "libmediandk.so", "libandroid.so", "libEGL.so",
+        "libOpenSLES.so", "libmediandk.so", "libandroid.so", "libEGL.so", "libvulkan.so",
     ):
         so = lib_dir / lib_name
         if not so.is_file():

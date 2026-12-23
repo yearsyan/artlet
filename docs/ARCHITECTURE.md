@@ -107,6 +107,25 @@ Artlet executes unmodified Android `.so` libraries in-process through an Android
 
 ---
 
+### Guest Vulkan presentation
+
+The NDK bridge resolves ELF imports, `dlsym` and Vulkan procedure queries against
+the same command list. ARM64 callers receive guest-callable entries for the
+translator or rewriter. The bridge forwards core commands to the host driver and
+owns Android surface and swapchain handles. CMake uses installed Vulkan headers
+or fetches a pinned header archive at configure time.
+
+`Window.takeSurface` uses a separate SurfaceView producer with the window's
+normal lifecycle. The surface registry allows one active EGL or Vulkan producer
+per window. A replacement swapchain can take over from its retired predecessor.
+Swapchain images use ordinary device allocations, with the presentation layout
+mapped to `GENERAL` on the host. The FIFO presenter waits on application semaphores,
+copies into a reusable mapped buffer, waits for its fence and publishes RGBA
+through the same surface registry as GLES. The Android UI renderer composites
+the layer with the rest of the window.
+
+---
+
 ## 5. Virtual Filesystem & Security Boundary
 
 Before loading application code, Linux and macOS install an identical per-process virtual mount table rooted at `--data-dir`. Every run should use a dedicated `--data-dir` (never point `--data-dir` at `$HOME` or a shared source checkout).

@@ -104,6 +104,21 @@ void register_ndk_shared_memory_symbols(const std::function<void(const char*, vo
 // Registers single-instance libartlet_gfx.so EGL 1.5 + KHR/ANDROID symbols (libEGL.so).
 void register_ndk_egl_symbols(const std::function<void(const char*, void*)>& add);
 
+// Core Vulkan has scalar arguments, pointers and up to three float registers.
+// Translate the AAPCS64 call once for both native execution backends.
+struct VulkanArgs {
+    uint64_t x[8];
+    uint32_t fp[3];
+    const uint64_t* stack;
+};
+struct VulkanSymbol {
+    const char* name;
+    void* native;
+    uint64_t (*invoke)(const VulkanArgs&);
+    bool proc_address;
+};
+void register_ndk_vulkan_symbols(const std::function<void(const VulkanSymbol&)>& add);
+
 // Resolves OpenGL ES 2.0/3.0/OES symbols dynamically from libartlet_gfx.so HostGlesDispatch.
 void* resolve_ndk_gles_symbol(const char* name);
 

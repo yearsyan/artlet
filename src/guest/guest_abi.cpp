@@ -735,17 +735,25 @@ void* GuestAbi::virtual_library_handle(const std::string& soname) const {
     if (soname == "libmediandk.so") {
         return reinterpret_cast<void*>(static_cast<uintptr_t>(11));
     }
+    if (soname == "libvulkan.so") {
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(12));
+    }
     return nullptr;
 }
 
 bool GuestAbi::is_virtual_library_handle(void* handle) const {
     const uintptr_t v = reinterpret_cast<uintptr_t>(handle);
-    return v >= 2u && v <= 11u;
+    return v >= 2u && v <= 12u;
 }
 
 void* GuestAbi::resolve_symbol_in_virtual_library(void* virtual_handle, const char* name) const {
     if (!name || name[0] == '\0') return nullptr;
     const uintptr_t h = reinterpret_cast<uintptr_t>(virtual_handle);
+    if (h == 12u) {
+        if (std::strncmp(name, "vk", 2) != 0) return nullptr;
+        auto it = g_exports.find(name);
+        return it != g_exports.end() ? it->second : nullptr;
+    }
     if (h == 5u) {
         return resolve_ndk_gles_symbol(name);
     }
@@ -1255,6 +1263,9 @@ void GuestAbi::register_all_symbols() {
 
         // NDK graphics (libEGL.so, ANativeWindow_*).
         register_ndk_egl_symbols(add_raw);
+        register_ndk_vulkan_symbols([&](const VulkanSymbol& symbol) {
+            add_raw(symbol.name, symbol.native);
+        });
         register_ndk_native_window_symbols(add_raw);
 
         // NDK Audio (libOpenSLES.so + libaaudio.so).
