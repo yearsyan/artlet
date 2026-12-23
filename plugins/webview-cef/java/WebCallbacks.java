@@ -67,7 +67,8 @@ final class WebCallbacks implements WebResourceRequest {
             } finally {
                 if (id != 0) channel.post('q', id, handled ? 1 : 0);
             }
-            boolean external = !request.internal();
+            boolean external = details.has("internal")
+                    ? !details.optBoolean("internal") : !request.internal();
             if (DIAG) System.err.println("[Artlet][CEF] navigation "
                     + (external ? "custom" : "internal") + (handled ? " handled" : " declined"));
             if (external && !handled) {

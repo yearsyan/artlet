@@ -33,8 +33,8 @@ int lockProfile(const std::filesystem::path& root) {
 // view nor reparenting it should tear down storage or race a second owner.
 class Profile final : public CefApp, public CefBrowserProcessHandler {
 public:
-    Profile(int control, int directory, bool gesture)
-        : control_(control), gesture_(gesture), catalog_(directory) {}
+    Profile(int control, int directory, bool gesture, bool mock_keychain)
+        : control_(control), gesture_(gesture), mock_keychain_(mock_keychain), catalog_(directory) {}
     CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
 
     void OnBeforeCommandLineProcessing(const CefString&, CefRefPtr<CefCommandLine> line) override {
@@ -48,6 +48,20 @@ public:
         line->AppendSwitch("no-default-browser-check");
         line->AppendSwitch("disable-sync");
         line->AppendSwitch("disable-component-update");
+        // CEF 156 removed per-browser file_access_from_file_urls from
+        // CefBrowserSettings. Enable the process flag so views that opt into
+        // WebSettings.setAllowFileAccessFromFileURLs(true) can load CORS-mode
+        // virtual file:// scripts, while Browser enforces per-view isolation
+        // (blocking file:// subframes and CORS/XHR/Worker file:// reads when
+        // kAllowFileFromFile is false) and disables host filesystem reads on
+        // every file: request via disable_default_handling=true.
+        line->AppendSwitch("allow-file-access-from-files");
+#if defined(OS_MAC)
+        // Only enable Chromium's mock keychain when explicitly opted in for
+        // headless or automated test runs so interactive macOS sessions keep
+        // OS Keychain encryption intact.
+        if (mock_keychain_) line->AppendSwitch("use-mock-keychain");
+#endif
     }
 
     void OnContextInitialized() override {
@@ -119,6 +133,7 @@ private:
 
     const int control_;
     const bool gesture_;
+    const bool mock_keychain_;
     sites::Catalog catalog_;
     std::thread reader_;
     std::map<Browser*, CefRefPtr<Browser>> views_;

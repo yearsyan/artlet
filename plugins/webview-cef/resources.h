@@ -10,7 +10,7 @@ namespace resources {
 // Runtime options carried in the V packet. Keep in sync with WebResources.
 enum Option {
     kIntercept = 1, kNotifyLoad = 2, kBlockImages = 4, kNoCache = 8,
-    kCacheOnly = 16, kChromeClient = 32, kDownload = 64,
+    kCacheOnly = 16, kChromeClient = 32, kDownload = 64, kAllowFileFromFile = 128,
 };
 
 // Metadata is UTF-8 JSON, payload is binary. Never turn a POST into a GET

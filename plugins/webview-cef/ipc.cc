@@ -131,7 +131,16 @@ static bool launch(JNIEnv* env, jstring path, jbyteArray profile, bool gesture) 
         std::fputs("[Artlet][CEF] browser process started\n", stderr);
     std::string directory(env->GetArrayLength(profile), 0);
     env->GetByteArrayRegion(profile, 0, directory.size(), reinterpret_cast<jbyte*>(directory.data()));
-    directory.insert(directory.begin(), static_cast<char>(gesture));
+    unsigned char startup_flags = gesture ? 1u : 0u;
+#if defined(__APPLE__)
+    const char* mock_kc = std::getenv("ARTLET_WEBVIEW_MOCK_KEYCHAIN");
+    const char* headless = std::getenv("ARTLET_HEADLESS");
+    if ((mock_kc && std::strcmp(mock_kc, "1") == 0)
+            || (headless && std::strcmp(headless, "1") == 0)) {
+        startup_flags |= 2u;
+    }
+#endif
+    directory.insert(directory.begin(), static_cast<char>(startup_flags));
     return wire::write(control, directory);
 }
 
