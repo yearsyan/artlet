@@ -778,6 +778,9 @@ struct Rewriter::Impl {
     alignas(128) std::atomic<uint64_t> code_gen{1};
     alignas(128) std::atomic<uint64_t> unlink_gen{0};
     std::atomic<bool> pending{false};
+    // Highest cutoff_epoch currently in retired_batches (0 when empty). Maintained under mu
+    // so threads at global_epoch (> max_pending_cutoff) never contend on mu in ~Running()/resolve().
+    std::atomic<uint64_t> max_pending_cutoff{0};
 
     mutable std::mutex slot_mu;
     mutable std::list<std::shared_ptr<ReaderSlot>> reader_slots;
@@ -864,15 +867,29 @@ struct Rewriter::Impl {
 
     // Advance this thread's reader epoch at a quiescent dispatcher boundary (no live host block
     // frame on stack) so long-running guest invocations allow retired translations to be recycled.
-    void refresh_reader_epoch(ReaderSlot& slot) noexcept {
-        const uint64_t cur = global_epoch.load(std::memory_order_seq_cst);
-        if (slot.epoch.load(std::memory_order_relaxed) != cur) {
-            uint64_t e = 0;
-            do {
-                e = global_epoch.load(std::memory_order_seq_cst);
-                slot.epoch.store(e, std::memory_order_seq_cst);
-            } while (global_epoch.load(std::memory_order_seq_cst) != e);
-            ensure_icache_sync(slot);
+    // Returns the previous epoch if this slot actually advanced, or 0 if already up to date.
+    uint64_t refresh_reader_epoch(ReaderSlot& slot) noexcept {
+        const uint64_t cur = global_epoch.load(std::memory_order_acquire);
+        const uint64_t prev = slot.epoch.load(std::memory_order_relaxed);
+        if (prev == cur) {
+            return 0;
+        }
+        uint64_t e = 0;
+        do {
+            e = global_epoch.load(std::memory_order_seq_cst);
+            slot.epoch.store(e, std::memory_order_seq_cst);
+        } while (global_epoch.load(std::memory_order_seq_cst) != e);
+        ensure_icache_sync(slot);
+        return prev;
+    }
+
+    void update_pending_locked() noexcept {
+        if (retired_batches.empty()) {
+            pending.store(false, std::memory_order_release);
+            max_pending_cutoff.store(0, std::memory_order_seq_cst);
+        } else {
+            max_pending_cutoff.store(retired_batches.back().cutoff_epoch, std::memory_order_seq_cst);
+            pending.store(true, std::memory_order_release);
         }
     }
 
@@ -893,7 +910,7 @@ struct Rewriter::Impl {
                 ++bit;
             }
         }
-        pending.store(!retired_batches.empty(), std::memory_order_release);
+        update_pending_locked();
     }
 
     struct Running {
@@ -926,11 +943,12 @@ struct Rewriter::Impl {
             tl_active_slot = prev_active;
             tl_active_engine_id = prev_engine_id;
             if (--slot->depth == 0) {
+                const uint64_t old_epoch = slot->epoch.load(std::memory_order_relaxed);
                 slot->epoch.store(0, std::memory_order_seq_cst);
                 if (temp_slot) {
                     slot->alive.store(false, std::memory_order_release);
                 }
-                if (impl.pending.load(std::memory_order_acquire)) {
+                if (old_epoch <= impl.max_pending_cutoff.load(std::memory_order_seq_cst)) {
                     if (std::unique_lock lock(impl.mu, std::try_to_lock); lock.owns_lock()) {
                         impl.collect_locked();
                     }
@@ -1299,13 +1317,19 @@ struct Rewriter::Impl {
                                ? tl_active_slot
                                : try_cached_slot();
         // Quiescent boundary: Exit::Borrow already returned and no host block pointer is live.
-        // Hand off our reader epoch so long-lived invocations do not pin retired batches forever.
+        // Hand off our reader epoch only when this slot actually pins a pending retired batch
+        // (slot->epoch <= max_pending_cutoff) so sleeping threads never cause active threads
+        // to thrash mu or disable direct branch linking.
         bool epoch_refreshed = false;
-        if (slot && pending.load(std::memory_order_acquire)) {
-            refresh_reader_epoch(*slot);
-            epoch_refreshed = true;
-            if (std::unique_lock lock(mu, std::try_to_lock); lock.owns_lock()) {
-                collect_locked();
+        if (slot && slot->epoch.load(std::memory_order_relaxed) <=
+                        max_pending_cutoff.load(std::memory_order_acquire)) {
+            if (const uint64_t old_epoch = refresh_reader_epoch(*slot); old_epoch != 0) {
+                epoch_refreshed = true;
+                if (old_epoch <= max_pending_cutoff.load(std::memory_order_seq_cst)) {
+                    if (std::unique_lock lock(mu, std::try_to_lock); lock.owns_lock()) {
+                        collect_locked();
+                    }
+                }
             }
         }
         auto* entry = lookup(target, *slot, error);
@@ -1338,7 +1362,7 @@ struct Rewriter::Impl {
     void retire_stub_locked(uint32_t* stub, size_t bytes) {
         const uint64_t cutoff = global_epoch.fetch_add(1, std::memory_order_seq_cst);
         retired_batches.push_back(RetiredBatch{cutoff, {}, {RetiredStub{stub, bytes}}, {}, {}});
-        pending.store(true, std::memory_order_release);
+        update_pending_locked();
     }
 
     void sync_active_icache() {
@@ -1526,9 +1550,7 @@ struct Rewriter::Impl {
             retired_batches.push_back(
                 RetiredBatch{cutoff, std::move(removed), std::move(removed_stubs),
                              std::move(removed_ret_targets), std::move(removed_ret_slots)});
-            pending.store(true, std::memory_order_release);
-            collect_locked();
-        } else if (pending.load(std::memory_order_relaxed)) {
+            update_pending_locked();
             collect_locked();
         }
     }
