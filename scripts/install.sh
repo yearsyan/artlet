@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Download and install Artlet CLI, compatible Runtime Pack, and optional
-# WebView CEF plugin from GitHub Releases into a self-contained directory.
+# Download the Artlet CLI and compatible Runtime Pack from GitHub Releases.
 #
 # Resolves components from the static release-manifest.json asset (no GitHub
 # API rate limits), with automatic fallback to the GitHub Releases API for
@@ -15,22 +14,6 @@ MANIFEST_SOURCE="${ARTLET_MANIFEST_URL:-}"
 CREATE_SYMLINK=1
 FORCE=0
 ONLY_MODE=""
-CLI_WITH_WEBVIEW=""
-
-parse_env_bool() {
-    local val
-    val="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
-    case "$val" in
-        1|true|yes|on) echo 1 ;;
-        0|false|no|off|"") echo 0 ;;
-        *)
-            echo "Error: invalid boolean value '$1' for ARTLET_WITH_WEBVIEW (expected 0/1/true/false)." >&2
-            exit 2
-            ;;
-    esac
-}
-
-ENV_WITH_WEBVIEW="$(parse_env_bool "${ARTLET_WITH_WEBVIEW:-}")"
 
 usage() {
     cat <<'EOF'
@@ -45,8 +28,6 @@ Options:
   --no-symlink          Do not create a symlink in --bin-dir
   --cli-only            Download and install/update the CLI archive only
   --runtime-only        Download and install/update a compatible Runtime Pack only
-  --with-webview        Also install/update the optional CEF WebView plugin (env ARTLET_WITH_WEBVIEW=1)
-  --webview-only        Download and install/update the CEF WebView plugin only
   --force               Reinstall selected components even if already up to date
   -h, --help            Show this help message
 EOF
@@ -76,50 +57,26 @@ while [[ $# -gt 0 ]]; do
         --no-symlink) CREATE_SYMLINK=0; shift ;;
         --cli-only) set_only_mode "cli"; shift ;;
         --runtime-only) set_only_mode "runtime"; shift ;;
-        --webview-only) set_only_mode "webview"; shift ;;
-        --with-webview) CLI_WITH_WEBVIEW=1; shift ;;
         --force) FORCE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
     esac
 done
 
-if [[ -n "$ONLY_MODE" && "$ONLY_MODE" != "webview" && "$CLI_WITH_WEBVIEW" == "1" ]]; then
-    echo "Error: --${ONLY_MODE}-only cannot be combined with --with-webview." >&2
-    exit 2
-fi
-
 case "$ONLY_MODE" in
     cli)
         INSTALL_CLI=1
         INSTALL_RUNTIME=0
-        INSTALL_WEBVIEW=0
         ;;
     runtime)
         INSTALL_CLI=0
         INSTALL_RUNTIME=1
-        INSTALL_WEBVIEW=0
-        ;;
-    webview)
-        INSTALL_CLI=0
-        INSTALL_RUNTIME=0
-        INSTALL_WEBVIEW=1
         ;;
     "")
         INSTALL_CLI=1
         INSTALL_RUNTIME=1
-        if [[ -n "$CLI_WITH_WEBVIEW" ]]; then
-            INSTALL_WEBVIEW=1
-        else
-            INSTALL_WEBVIEW="$ENV_WITH_WEBVIEW"
-        fi
         ;;
 esac
-
-if [[ "$INSTALL_CLI" -eq 0 && "$INSTALL_RUNTIME" -eq 0 && "$INSTALL_WEBVIEW" -eq 0 ]]; then
-    echo "Error: nothing to install." >&2
-    exit 2
-fi
 
 for cmd in curl tar python3; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -167,7 +124,7 @@ if [[ -n "$REQ_CLEAN" ]]; then
         exit 2
     fi
 elif [[ "$INSTALL_CLI" -eq 0 && -z "$MANIFEST_SOURCE" && -x "$INSTALL_DIR/artlet" ]]; then
-    # For --runtime-only / --webview-only without --version, honor the installed CLI's MAJOR.MINOR series.
+    # For --runtime-only without --version, honor the installed CLI's MAJOR.MINOR series.
     INSTALLED_SERIES="$(python3 - "$INSTALL_DIR/artlet" <<'PY'
 import re, subprocess, sys
 try:
@@ -246,7 +203,7 @@ if [[ "$USE_MANIFEST" -eq 0 ]]; then
 fi
 
 python3 - "$USE_MANIFEST" "$MANIFEST_JSON" "$RELEASES_JSON" "$HOST_OS" "$EXPECTED_HOST_ABI" \
-    "$TARGET_VERSION" "$INSTALL_DIR" "$INSTALL_CLI" "$INSTALL_RUNTIME" "$INSTALL_WEBVIEW" \
+    "$TARGET_VERSION" "$INSTALL_DIR" "$INSTALL_CLI" "$INSTALL_RUNTIME" \
     "$FORCE" "$PLAN_JSON" <<'PY'
 import json
 import pathlib
@@ -264,7 +221,6 @@ import sys
     install_dir_str,
     want_cli_s,
     want_rt_s,
-    want_wv_s,
     force_s,
     out_plan,
 ) = sys.argv[1:]
@@ -272,7 +228,6 @@ import sys
 use_manifest = use_manifest_s == "1"
 want_cli = want_cli_s == "1"
 want_rt = want_rt_s == "1"
-want_wv = want_wv_s == "1"
 force = force_s == "1"
 install_dir = pathlib.Path(install_dir_str)
 
@@ -324,10 +279,6 @@ def detect_installed_runtime():
 installed_state = load_installed_state()
 installed_cli_ver = detect_installed_cli_ver()
 installed_rt_ver, installed_rt_abi = detect_installed_runtime()
-installed_wv_present = (
-    (install_dir / "plugins" / "webview-cef" / "manifest.json").is_file()
-    and (install_dir / "plugins" / "webview-cef" / "engine.jar").is_file()
-)
 
 req = requested_ver.strip().lstrip("vV")
 req_exact = None
@@ -344,7 +295,6 @@ if req:
 
 cli_item = None
 rt_item = None
-wv_item = None
 target_mm = req_mm
 
 if use_manifest:
@@ -368,7 +318,7 @@ if use_manifest:
             f"({target_mm[0]}.{target_mm[1]})."
         )
 
-    def normalize_manifest_entry(raw, extra=None):
+    def normalize_manifest_entry(raw):
         if not isinstance(raw, dict):
             return None
         ver = parse_semver(str(raw.get("version", "")))
@@ -381,19 +331,12 @@ if use_manifest:
             "sha256": str(raw.get("sha256", "")).lower(),
             "checksums": [],
         }
-        if extra:
-            out.update(extra)
         if not out["name"] or not out["url"]:
             return None
         return out
 
     cli_item = normalize_manifest_entry((mdata.get("cli") or {}).get(expected_abi))
     rt_item = normalize_manifest_entry((mdata.get("runtime") or {}).get(expected_abi))
-    wv_plugin = (mdata.get("plugins") or {}).get("webview-cef") or {}
-    wv_item = normalize_manifest_entry(
-        wv_plugin.get(expected_abi),
-        extra={"apiVersion": wv_plugin.get("apiVersion", 1)},
-    )
     if req_exact and cli_item and cli_item["ver"] and tuple(cli_item["ver"]) != req_exact:
         sys.exit(
             f"Error: release manifest CLI version {cli_item['ver_str']} does not match "
@@ -414,12 +357,6 @@ else:
     rt_fallback_re = re.compile(
         rf"^(?:artlet-runtime|runtime-pack)-[^/]*-{plat_re}\.tar\.(?:gz|zst|xz)$"
     )
-    wv_asset_re = re.compile(
-        rf"^artlet-webview-cef-(?:[A-Za-z0-9._]*?-)?v?(\d+\.\d+\.\d+)(?:-[A-Za-z0-9._]+)?-{plat_re}\.tar\.(?:gz|zst|xz)$"
-    )
-    wv_fallback_re = re.compile(
-        rf"^artlet-webview-cef-[^/]*-{plat_re}\.tar\.(?:gz|zst|xz)$"
-    )
 
     def find_checksum_urls(assets, target_name):
         urls = []
@@ -439,7 +376,6 @@ else:
 
     cli_candidates = []
     rt_candidates = []
-    wv_candidates = []
 
     for rel in releases:
         if rel.get("draft") or rel.get("prerelease"):
@@ -481,24 +417,9 @@ else:
                     "checksums": find_checksum_urls(assets, name),
                 })
                 continue
-            m_wv = wv_asset_re.match(name)
-            wver = tuple(int(x) for x in m_wv.group(1).split(".")) if m_wv else (tag_ver if wv_fallback_re.match(name) else None)
-            if wver is not None:
-                wv_candidates.append({
-                    "ver": list(wver),
-                    "ver_str": fmt_ver(wver),
-                    "mm": (wver[0], wver[1]),
-                    "tag": tag,
-                    "name": name,
-                    "url": url,
-                    "sha256": sha,
-                    "checksums": find_checksum_urls(assets, name),
-                    "apiVersion": 1,
-                })
 
     cli_candidates.sort(key=lambda c: tuple(c["ver"]), reverse=True)
     rt_candidates.sort(key=lambda c: tuple(c["ver"]), reverse=True)
-    wv_candidates.sort(key=lambda c: tuple(c["ver"]), reverse=True)
 
     if want_cli:
         for c in cli_candidates:
@@ -516,8 +437,6 @@ else:
             target_mm = cli_candidates[0]["mm"]
         elif rt_candidates:
             target_mm = rt_candidates[0]["mm"]
-        elif wv_candidates:
-            target_mm = wv_candidates[0]["mm"]
         else:
             sys.exit("Error: no published releases found.")
 
@@ -526,12 +445,6 @@ else:
             if r["mm"] == target_mm:
                 rt_item = r
                 break
-        for w in wv_candidates:
-            if w["mm"] == target_mm:
-                wv_item = w
-                break
-    if wv_item is None and wv_candidates:
-        wv_item = wv_candidates[0]
 
 if target_mm is None:
     sys.exit("Error: could not determine target Artlet series.")
@@ -595,39 +508,6 @@ if want_rt:
             upgrade_rt_note = f"Upgrading Runtime Pack {fmt_ver(installed_rt_ver)} -> {rt_item['ver_str']}"
         selected_rt = rt_item
 
-selected_wv = None
-skip_wv_reason = ""
-wv_hint = ""
-rec_wv = (installed_state.get("plugins") or {}).get("webview-cef") or {}
-rec_wv_sha = str(rec_wv.get("sha256") or "").lower()
-
-if want_wv:
-    if not wv_item:
-        sys.exit(f"Error: no prebuilt webview-cef plugin found for {expected_abi}.")
-    target_wv_sha = str(wv_item.get("sha256") or "").lower()
-    wv_up_to_date = False
-    if not force and installed_wv_present:
-        if target_wv_sha and rec_wv_sha:
-            wv_up_to_date = (rec_wv_sha == target_wv_sha)
-        elif not target_wv_sha and rec_wv.get("version") == wv_item.get("ver_str"):
-            wv_up_to_date = True
-    if wv_up_to_date:
-        skip_wv_reason = (
-            f"Installed WebView plugin webview-cef {wv_item['ver_str']} is already up to date "
-            f"(pass --force to reinstall)."
-        )
-    else:
-        selected_wv = wv_item
-elif wv_item:
-    target_wv_sha = str(wv_item.get("sha256") or "").lower()
-    if installed_wv_present and rec_wv_sha and target_wv_sha and rec_wv_sha != target_wv_sha:
-        wv_hint = (
-            f"Note: newer webview-cef ({wv_item['ver_str']}) is available; "
-            f"rerun with --webview-only to update."
-        )
-    elif not installed_wv_present:
-        wv_hint = "Tip: pass --with-webview (or --webview-only) to install the optional CEF WebView plugin."
-
 plan = {
     "source": "manifest" if use_manifest else "github-api",
     "series": f"{target_mm[0]}.{target_mm[1]}",
@@ -637,9 +517,6 @@ plan = {
     "runtime": selected_rt,
     "skip_runtime_reason": skip_rt_reason,
     "upgrade_runtime_note": upgrade_rt_note,
-    "webview": selected_wv,
-    "skip_webview_reason": skip_wv_reason,
-    "webview_hint": wv_hint,
 }
 pathlib.Path(out_plan).write_text(json.dumps(plan, indent=2), encoding="utf-8")
 PY
@@ -752,15 +629,7 @@ entry = {
     "sha256": sha,
     "hostAbi": plan.get("hostAbi", ""),
 }
-if kind == "webview":
-    entry["apiVersion"] = item.get("apiVersion", 1)
-    plugins = state.get("plugins")
-    if not isinstance(plugins, dict):
-        plugins = {}
-    plugins["webview-cef"] = entry
-    state["plugins"] = plugins
-else:
-    state[kind] = entry
+state[kind] = entry
 
 tmp_state = install_dir / f".artlet-installed.json.tmp.{os.getpid()}"
 tmp_state.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
@@ -797,11 +666,7 @@ SKIP_CLI_MSG="$(plan_field skip_cli_reason)"
 HAS_RT="$(plan_field runtime)"
 SKIP_RT_MSG="$(plan_field skip_runtime_reason)"
 UPGRADE_RT_NOTE="$(plan_field upgrade_runtime_note)"
-HAS_WV="$(plan_field webview)"
-SKIP_WV_MSG="$(plan_field skip_webview_reason)"
-WV_HINT="$(plan_field webview_hint)"
 
-CHANGED_CLI_OR_RT=0
 CHANGED_ANY=0
 
 if [[ -n "$SKIP_CLI_MSG" ]]; then
@@ -830,7 +695,6 @@ PY
     cp -RPp "$CLI_SRC"/. "$INSTALL_DIR"/
     chmod +x "$INSTALL_DIR/artlet"
     record_installed_component cli "$CLI_SHA"
-    CHANGED_CLI_OR_RT=1
     CHANGED_ANY=1
 fi
 
@@ -865,52 +729,12 @@ PY
     rm -rf "$INSTALL_DIR/runtime"
     mv "$RT_STAGED_DEST" "$INSTALL_DIR/runtime"
     record_installed_component runtime "$RT_SHA"
-    CHANGED_CLI_OR_RT=1
-    CHANGED_ANY=1
-fi
-
-if [[ -n "$SKIP_WV_MSG" ]]; then
-    echo "==> $SKIP_WV_MSG"
-elif [[ "$HAS_WV" == "1" ]]; then
-    WV_NAME="$(plan_field webview.name)"
-    WV_ARCHIVE="$TMP_DIR/$WV_NAME"
-    WV_SHA="$TMP_DIR/webview.sha256"
-    download_and_verify webview "$WV_ARCHIVE" "$WV_SHA"
-
-    WV_STAGE="$TMP_DIR/wv-extract"
-    extract_tarball "$WV_ARCHIVE" "$WV_STAGE"
-    WV_SRC="$(python3 - "$WV_STAGE" <<'PY'
-import json, pathlib, sys
-stage = pathlib.Path(sys.argv[1])
-candidates = []
-for m in stage.rglob("manifest.json"):
-    if not m.is_file() or not (m.parent / "engine.jar").is_file():
-        continue
-    try:
-        data = json.loads(m.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("factoryClass"):
-            candidates.append(m.parent)
-    except (OSError, ValueError):
-        continue
-if not candidates:
-    sys.exit("Error: valid webview-cef plugin (manifest.json + engine.jar) not found in archive.")
-candidates.sort(key=lambda p: len(p.parts))
-print(candidates[0])
-PY
-)"
-    mkdir -p "$INSTALL_DIR/plugins"
-    WV_STAGED_DEST="$INSTALL_DIR/plugins/.webview-cef.new.$$"
-    rm -rf "$WV_STAGED_DEST"
-    mv "$WV_SRC" "$WV_STAGED_DEST"
-    rm -rf "$INSTALL_DIR/plugins/webview-cef"
-    mv "$WV_STAGED_DEST" "$INSTALL_DIR/plugins/webview-cef"
-    record_installed_component webview "$WV_SHA"
     CHANGED_ANY=1
 fi
 
 if [[ "$OS_NAME" == "Darwin" && "$CHANGED_ANY" -eq 1 ]]; then
     xattr -dr com.apple.quarantine "$INSTALL_DIR" 2>/dev/null || true
-    if [[ "$CHANGED_CLI_OR_RT" -eq 1 && -x "$INSTALL_DIR/artlet" ]]; then
+    if [[ -x "$INSTALL_DIR/artlet" ]]; then
         if [[ -f "$INSTALL_DIR/runtime/manifest.json" ]]; then
             "$INSTALL_DIR/artlet" prepare --runtime-pack "$INSTALL_DIR/runtime"
         else
@@ -930,8 +754,4 @@ if [[ "$CREATE_SYMLINK" -eq 1 && -x "$INSTALL_DIR/artlet" ]]; then
     esac
 else
     echo "==> Installed Artlet to $INSTALL_DIR"
-fi
-
-if [[ -n "$WV_HINT" ]]; then
-    echo "    $WV_HINT"
 fi

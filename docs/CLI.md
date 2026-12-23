@@ -91,7 +91,7 @@ Explicit CLI or environment paths are **fail-fast**: Artlet does not silently fa
 | Flag | Value | Default | Env Var | Description |
 | --- | --- | --- | --- | --- |
 | `--renderer` | `auto \| gpu \| cpu` | `auto` | `ARTLET_RENDERER` | Android UI rendering. `auto` prefers the host GPU (EGL/GLES on Linux, ANGLE Metal on macOS) and falls back to Skia CPU. APKs select [guest Vulkan](COMPATIBILITY.md#guest-vulkan) independently. |
-| `--webview` | `auto \| none \| <id>` | `auto` | `ARTLET_WEBVIEW` | Lazy WebView plugin mode (`auto` picks first compatible `webview-*` plugin; `none` forces `NullEngine`; `<id>` selects `webview-<id>`). See [WEBVIEW.md](WEBVIEW.md). |
+| `--webview` | `auto \| none \| system \| <id>` | `auto` | `ARTLET_WEBVIEW` | `auto` selects an installed [Android WebView](WEBVIEW.md). `system` requests it explicitly. `none` uses the no-op provider. Other IDs select custom Java plugins. |
 | `--webview-plugins` | `<dir>` | `<exe_dir>/plugins` | `ARTLET_WEBVIEW_PLUGINS` | Directory containing trusted `webview-<id>` plugins. Must exist if specified explicitly. |
 | `--audio` | `auto \| sdl \| off` | `auto` | `ARTLET_AUDIO` | Host audio backend. `auto` enables SDL3 audio for windowed runs and disables it in `--headless`; `sdl` enables SDL3 audio even in `--headless`; `off` (or any other value) uses a nominal-rate silent clock. |
 | `--hw-video` | `1 \| 0` | `1` (probed) | `ARTLET_HW_VIDEO` | Set to `0` to disable hardware AVC/HEVC codecs (VideoToolbox / NVENC+NVDEC / oneVPL) in `MediaCodec` and `scrcpy`. Any other value leaves hardware probing enabled. See [MEDIA.md](MEDIA.md). |
@@ -267,7 +267,7 @@ Every variable below is inspected by `artlet doctor` and overridden by its corre
 | `ARTLET_PACKAGES_DIR` | `--packages-dir` | Existing directory path | *(none)* |
 | `ARTLET_DEVICE_CONFIG` | `--device-config` | Path to virtual device JSON | `<data-dir>/device-env.json` |
 | `ARTLET_RENDERER` | `--renderer` | `auto \| gpu \| cpu` | `auto` |
-| `ARTLET_WEBVIEW` | `--webview` | `auto \| none \| <plugin-id>` | `auto` |
+| `ARTLET_WEBVIEW` | `--webview` | `auto \| none \| system \| <plugin-id>` | `auto` |
 | `ARTLET_WEBVIEW_PLUGINS` | `--webview-plugins` | Existing directory path | `<exe_dir>/plugins` |
 | `ARTLET_AUDIO` | `--audio` | `auto \| sdl \| off` | `auto` |
 | `ARTLET_HW_VIDEO` | `--hw-video` | `0` disables hardware codecs; any other value enables probing | enabled |
@@ -321,7 +321,6 @@ All tracing hooks are zero-overhead when unset and write diagnostic output to `s
 | `ARTLET_TRACE_FRAME_WORK` | All | `=1` | Lightweight per-frame traversal timing in `HostViewRoot` (without the full tree serialization/hashing of `--vsync-diag`). |
 | `ARTLET_TRACE_AUDIO` | All | Set (any value) | Log audio device period, requested/allocated buffer sizes, effective gain, queued bytes, non-silent counts, and underruns. |
 | `ARTLET_TRACE_MEDIA` | All | Non-empty and `!=0` | Log hardware video backend probing, codec dimensions, timestamps, and `Surface` frame publication. |
-| `ARTLET_WEBVIEW_DIAGNOSTICS` | All | `=1` | Trace CEF helper process startup and WebView callback categories/status codes without logging raw URLs or payloads. |
 | `ARTLET_SHUTDOWN_DIAG` | All | `=1` | Log live GPU surface count and `DestroyJavaVM` return code during shutdown. |
 | `ARTLET_METAL_CACHE_DIAG` | macOS | `=1` | Log Skia Metal shader pre-link queue statistics (`queued`, `resolved`, `rejected`) on program cache teardown. |
 | `ARTLET_DUMP_JNI` | All | `<file-path>` | Record every JNI method registered via `RegisterNatives` during VM/runtime initialization to `<file-path>` (used by `scripts/audit_framework_jni.py`). |
@@ -344,7 +343,6 @@ All tracing hooks are zero-overhead when unset and write diagnostic output to `s
 | `ARTLET_INSTALL_DIR` | `scripts/install.sh` | Target installation directory (default: `~/.local/share/artlet`; overridden by `--dir`). |
 | `ARTLET_BIN_DIR` | `scripts/install.sh` | Directory for the `artlet` symlink (default: `~/.local/bin`; overridden by `--bin-dir`). |
 | `ARTLET_VERSION` | `scripts/install.sh` | Exact version (`x.y.z`) or series (`x.y`) to install (default: latest release; overridden by `--version`). |
-| `ARTLET_WITH_WEBVIEW` | `scripts/install.sh` | Set to `1` to also install/update the optional `webview-cef` plugin (overridden by `--with-webview` or `*-only` flags). |
 | `ARTLET_MANIFEST_URL` | `scripts/install.sh` | Explicit `release-manifest.json` URL or local file path (overridden by `--manifest`). |
 | `GITHUB_TOKEN` / `GH_TOKEN` | `scripts/install.sh` | Optional bearer token for fallback GitHub Releases API requests (only used for older releases without `release-manifest.json`). |
 | `ARTLET_PREPARE_MACOS` | `scripts/stage-macos-sdl.sh` | Set to `0` to skip running `./artlet prepare` at the end of macOS staging (default: `1`). |

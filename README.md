@@ -8,7 +8,7 @@ Artlet is an open-source user-space Android runtime, similar to Google's experim
 
 Instead of booting a virtual machine, container, `/dev/binder` kernel driver, or `system_server`, each `artlet` invocation creates a single host OS process and loads a host-compiled build of AOSP Android 17 (API 37) ART and Framework. Core Android system services and an isolated per-app virtual mount table (`/data`, `/sdcard`, `/proc`) run in-process.
 
-Graphics render through Skia on the CPU or on the host GPU (EGL/GLES on Linux, ANGLE Metal with `IOSurface` sharing on macOS). Packaged `.so` libraries are loaded by a custom ELF loader and linked against an in-process Bionic/NDK compatibility layer, supporting direct `x86_64` execution and optional Dynarmic `arm64-v8a` translation on Linux, as well as native `arm64-v8a` execution via a static instruction rewriter on Apple Silicon. WebView uses a no-op stub by default, with an optional host CEF plugin running Chromium in a helper process over a Unix `socketpair`. Each instance exposes a local JSON-RPC socket (`<data-dir>/artlet.sock`) and an on-demand ADB / `scrcpy` endpoint.
+Graphics render through Skia on the CPU or on the host GPU (EGL/GLES on Linux, ANGLE Metal with `IOSurface` sharing on macOS). Packaged `.so` libraries are loaded by a custom ELF loader and linked against an in-process Bionic/NDK compatibility layer, supporting direct `x86_64` execution and optional Dynarmic `arm64-v8a` translation on Linux, as well as native `arm64-v8a` execution via a static instruction rewriter on Apple Silicon. An optional standalone Android System WebView APK renders pages in the app process. Without a provider, WebView uses a no-op implementation. Each instance exposes a local JSON-RPC socket (`<data-dir>/artlet.sock`) and an on-demand ADB / `scrcpy` endpoint.
 
 ## Comparison with `droidsim`
 
@@ -19,7 +19,7 @@ Both tools run Android 17 Host ART with in-process system services in a single h
 | **License** | Open source (MIT + AOSP patch recipes) | Closed-source binary (experimental in Android CLI) |
 | **Native Libraries (`.so`)** | Linux `x86_64` + Dynarmic `arm64-v8a` translation; macOS `arm64-v8a` binary rewriter | Host-ABI ELF loading (`x86_64` on Linux, `arm64-v8a` on macOS) |
 | **Graphics & Media** | Skia CPU, host GPU (EGL/GLES, ANGLE Metal), guest Vulkan 1.0 with FIFO presentation, optional hardware AVC/HEVC | Desktop window + ANGLE GPU rendering |
-| **WebView** | No-op stub by default; optional host CEF subprocess (software offscreen IPC over `socketpair`) | Bundles Android `webview.apk` and loads `libwebviewchromium.so` over ANGLE |
+| **WebView** | Optional standalone Android WebView APK, single process, software canvas | Bundles Android `webview.apk` and loads `libwebviewchromium.so` over ANGLE |
 | **Control & Testing** | Local JSON-RPC + shared-memory UI tree/frame snapshots, basic ADB / `scrcpy` (no `am instrument`) | Built-in `adbd` supporting `adb install` and `am instrument` |
 | **App Compatibility** | Partial system services, no multi-process or DRM support, packed commercial APKs often fail | Higher; official Google AOSP fakes & real WebView, though Linux requires `x86_64` `.so` |
 
@@ -33,8 +33,6 @@ Install the latest prebuilt CLI and matching Runtime Pack from GitHub Releases (
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash
-# Optional: also install the prebuilt CEF WebView plugin (or pass --webview-only later)
-curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash -s -- --with-webview
 
 # Launch an APK in a desktop window (add --headless for CI or headless hosts)
 artlet --apk app.apk --data-dir ./run1
@@ -51,7 +49,9 @@ artlet ctl --data-dir ./run1 key back
 artlet ctl --data-dir ./run1 stop
 ```
 
-The installer reads the release's static `release-manifest.json` (no GitHub API rate limit) and places `runtime/` (and optionally `plugins/webview-cef/`) next to `artlet` under `~/.local/share/artlet`, which `artlet` discovers automatically. Re-running the installer incrementally updates only components whose version or SHA-256 changed. To use a custom Runtime Pack directory instead, pass `--runtime-pack <dir>` or set `ARTLET_RUNTIME_PACK`.
+For page rendering, [set up Android System WebView](docs/WEBVIEW.md) separately with a trusted standalone APK, the drawing library and a single-process capable Runtime Pack.
+
+The installer reads the release's static `release-manifest.json` (no GitHub API rate limit) and places `runtime/` next to `artlet` under `~/.local/share/artlet`, which `artlet` discovers automatically. Re-running the installer incrementally updates only components whose version or SHA-256 changed. To use a custom Runtime Pack directory instead, pass `--runtime-pack <dir>` or set `ARTLET_RUNTIME_PACK`.
 
 ## Building from Source
 
@@ -95,7 +95,7 @@ artlet/
 │   ├── CLI.md               # CLI options, artlet ctl subcommands & environment variables
 │   ├── COMPATIBILITY.md     # NDK .so, Framework JNI & System Service coverage
 │   ├── MEDIA.md             # Hardware AVC/HEVC video & compressed audio decoding
-│   └── WEBVIEW.md           # Optional CEF WebView plugin
+│   └── WEBVIEW.md           # Android WebView platform support
 ├── include/artlet/
 │   └── runtime_api.h        # C ABI between engine and Runtime Pack
 ├── src/
@@ -110,7 +110,7 @@ artlet/
 │   ├── runtime/             # Runtime Pack loader, Host ART backend & host JNI
 │   └── cli/                 # artlet executable & ctl subcommands
 ├── java/                    # Host framework glue (artlet-framework.jar)
-├── plugins/webview-cef/     # Optional CEF WebView plugin
+├── plugins/webview-system/  # Android WebView platform support
 ├── runtime/                 # Runtime Pack build scripts, AOSP manifests & patches
 ├── scripts/                 # Release installer, ABI/JNI auditors, compat report & staging
 └── tests/                   # C++ unit tests, NDK probes & verification scripts
@@ -122,7 +122,7 @@ artlet/
 - [CLI & Environment Variable Reference](docs/CLI.md)
 - [Compatibility Matrix](docs/COMPATIBILITY.md)
 - [Hardware Video & Audio Codecs](docs/MEDIA.md)
-- [Optional CEF WebView Plugin](docs/WEBVIEW.md)
+- [Optional Android System WebView](docs/WEBVIEW.md)
 - [Linux Runtime Pack Guide](runtime/README.md) · [Darwin arm64 Runtime Pack Guide](runtime/build/darwin/README.md)
 
 ## License

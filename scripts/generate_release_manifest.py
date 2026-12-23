@@ -53,14 +53,6 @@ def read_runtime_api_version(path: pathlib.Path) -> int:
     return int(m.group(1))
 
 
-def read_webview_plugin_api_version(path: pathlib.Path) -> int | None:
-    if not path.is_file():
-        return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    val = data.get("apiVersion")
-    return val if isinstance(val, int) else None
-
-
 def sha256_file(path: pathlib.Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -122,7 +114,6 @@ def load_and_validate_components(
     components_path: pathlib.Path,
     cmake_path: pathlib.Path,
     runtime_api_path: pathlib.Path,
-    webview_manifest_path: pathlib.Path,
 ) -> tuple[dict, tuple[int, int, int], int]:
     cmake_ver = read_cmake_version(cmake_path)
     cmake_series = f"{cmake_ver[0]}.{cmake_ver[1]}"
@@ -163,7 +154,6 @@ def load_and_validate_components(
     if not isinstance(plugins_raw, dict):
         fail(f"{components_path}: missing 'plugins' object")
     plugins_clean: dict[str, dict] = {}
-    expected_cef_api = read_webview_plugin_api_version(webview_manifest_path)
 
     for plugin_id, pdata in plugins_raw.items():
         if not isinstance(pdata, dict):
@@ -171,22 +161,11 @@ def load_and_validate_components(
         api_ver = pdata.get("apiVersion")
         if not isinstance(api_ver, int) or isinstance(api_ver, bool) or api_ver < 1:
             fail(f"{components_path}: plugins.{plugin_id}.apiVersion must be a positive integer")
-        if plugin_id == "webview-cef" and expected_cef_api is not None and api_ver != expected_cef_api:
-            fail(
-                f"{components_path}: plugins.webview-cef.apiVersion ({api_ver}) "
-                f"does not match {webview_manifest_path} ({expected_cef_api})"
-            )
         pclean: dict[str, object] = {"apiVersion": api_ver}
         for abi in REQUIRED_ABIS:
             if abi in pdata:
                 pclean[abi] = validate_asset_entry(pdata[abi], f"plugins.{plugin_id}.{abi}")
         plugins_clean[plugin_id] = pclean
-
-    if "webview-cef" not in plugins_clean:
-        fail(f"{components_path}: plugins must define 'webview-cef'")
-    for abi in REQUIRED_ABIS:
-        if abi not in plugins_clean["webview-cef"]:
-            fail(f"{components_path}: plugins.webview-cef missing required ABI '{abi}'")
 
     return (
         {
@@ -251,12 +230,6 @@ def main() -> None:
         help="Path to include/artlet/runtime_api.h.",
     )
     parser.add_argument(
-        "--webview-manifest",
-        type=pathlib.Path,
-        default=repo_root / "plugins" / "webview-cef" / "manifest.json",
-        help="Path to plugins/webview-cef/manifest.json.",
-    )
-    parser.add_argument(
         "--validate-only",
         action="store_true",
         help="Validate pinned components and repo version metadata without building a manifest.",
@@ -273,7 +246,7 @@ def main() -> None:
     args = parser.parse_args()
 
     components, cmake_ver, runtime_api = load_and_validate_components(
-        args.components, args.cmake, args.runtime_api, args.webview_manifest
+        args.components, args.cmake, args.runtime_api
     )
     cmake_ver_str = f"{cmake_ver[0]}.{cmake_ver[1]}.{cmake_ver[2]}"
     series_str = f"{cmake_ver[0]}.{cmake_ver[1]}"
@@ -339,8 +312,8 @@ def main() -> None:
         }
         if name.startswith("artlet-runtime-") or name.startswith("runtime-pack-"):
             runtime_entries[abi] = entry
-        elif name.startswith("artlet-webview-cef-"):
-            plugins_out["webview-cef"][abi] = entry
+        elif name.startswith("artlet-webview-"):
+            continue
         elif name.startswith("artlet-"):
             cli_entries[abi] = entry
 

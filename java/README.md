@@ -16,7 +16,7 @@ Lightweight Java runtime glue compiled into `artlet-framework.jar` (via `java/bu
 - `src/dev/artlet/security/`:
   - `HostKeyStore`, `KeyVault`, `AppSecrets`, and `Policy`: AES-GCM backed software `AndroidKeyStore` and guest policy checks.
 - `src/dev/artlet/webview/`:
-  - `HostWebViewProvider`, `WebEngine`, `WebEngineLoader`, `HostCookieManager`, and `WebMessageRouter`: Android `WebView` provider implementation, `NullEngine` fallback, and dynamic plugin SPI (used by `plugins/webview-cef`).
+  - `SystemWebView` loads a standalone Android provider through `WebViewFactory`. `HostWebViewProvider`, `NullEngine`, `HostCookieManager`, and `WebMessageRouter` implement the fallback. `WebEngineLoader` loads custom engines by explicit ID.
 - `src/dev/artlet/inspection/`:
   - `ViewTreeInspector`: On-demand View and Compose accessibility/semantics serialization into Artlet's `UiNode` JSON schema (`nodeId`, `testTag`, `role`, `text`, `bounds`, `enabled`, `actions`), captured atomically with framebuffer snapshots.
 - `compile-stubs/`:
