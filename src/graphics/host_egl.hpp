@@ -241,8 +241,14 @@ public:
     void destroy_physical_image(void* phys_image);
     void* resolve_physical_image(EGLImage image) const;
     std::shared_ptr<ahb::Buffer> native_buffer(EGLImage image) const;
+    bool use_window_display(EGLDisplay display);
+    std::shared_ptr<ahb::Buffer> adopt_window_image(EGLDisplay display, EGLImage image, EGLSync sync,
+                                                    uint32_t width, uint32_t height);
     std::shared_ptr<void> import_buffer_image(const ahb::ExternalImage&);
     // One isolated context for CPU access, including threads without a guest context.
+#ifdef __APPLE__
+    bool wait_image_fence(EGLDisplay display, EGLSync fence);
+#endif
     bool transfer_buffer(std::shared_ptr<void>& image, int width, int height,
                          void* pixels, bool upload);
     int32_t current_context_client_version() const;
@@ -274,6 +280,7 @@ private:
 
     static ThreadEglState& tls();
     bool ensure_physical_display_locked();
+    bool ensure_transfer_context_locked(EGLConfig config);
     void load_virtual_configs_locked();
     bool validate_display_locked(EGLDisplay dpy, bool require_init) const;
     const VirtualConfig* find_config_locked(EGLConfig cfg) const;

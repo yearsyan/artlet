@@ -134,8 +134,14 @@ public:
             libhwui.symbol("artlet_hwui_create_host_surface", nullptr));
         set_metal_ = reinterpret_cast<SetMetalCallback>(
             libhwui.symbol("artlet_hwui_set_metal_frame_callback", nullptr));
+        draw_with_acquire_ = reinterpret_cast<DrawWithAcquire>(
+            libhwui.symbol("artlet_hwui_draw_hardware_buffer_v2", nullptr));
         draw_hardware_buffer_ = reinterpret_cast<DrawHardwareBuffer>(
             libhwui.symbol("artlet_hwui_draw_hardware_buffer", nullptr));
+        prepare_window_gl_ = reinterpret_cast<PrepareWindowGl>(
+            libhwui.symbol("artlet_hwui_prepare_window_gl", nullptr));
+        set_egl_ = reinterpret_cast<SetEglCallback>(
+            libhwui.symbol("artlet_hwui_set_egl_frame_callback", nullptr));
         set_dmabuf_ = reinterpret_cast<SetDmaBufCallback<void>>(
             libhwui.symbol("artlet_hwui_set_dmabuf_frame_callback", nullptr));
         set_dmabuf_v2_ = reinterpret_cast<SetDmaBufCallback<int32_t>>(
@@ -204,7 +210,10 @@ public:
         configure_renderer_ = nullptr;
         create_host_surface_ = nullptr;
         set_metal_ = nullptr;
+        draw_with_acquire_ = nullptr;
         draw_hardware_buffer_ = nullptr;
+        prepare_window_gl_ = nullptr;
+        set_egl_ = nullptr;
         set_dmabuf_ = nullptr;
         set_dmabuf_v2_ = nullptr;
         resize_host_surface_ = nullptr;
@@ -234,6 +243,10 @@ public:
     using DrawHardwareBuffer = int32_t (*)(void*, int32_t, int32_t, float, float, float,
                                           int32_t, void*, void*, const void* (*)(void*),
                                           void (*)(void*), void (*)(void*, int32_t));
+    using DrawWithAcquire = int32_t (*)(void*, int32_t, int32_t, float, float, float,
+                                       int32_t, void*, void*, const void* (*)(void*),
+                                       void (*)(void*), void (*)(void*, int32_t), int32_t (*)(void*));
+    DrawWithAcquire raw_draw_with_acquire() const { return draw_with_acquire_; }
     DrawHardwareBuffer raw_draw_hardware_buffer() const { return draw_hardware_buffer_; }
     using SetMetalCallback = int32_t (*)(uint64_t, MetalCallback);
     bool set_metal_callback(uint64_t id, MetalCallback cb) const {
@@ -260,6 +273,17 @@ public:
         if (!bound_) return false;
         if (set_dmabuf_v2_) return set_dmabuf_v2_(id, cb);
         return set_dmabuf_ && set_dmabuf_(id, legacy);
+    }
+
+    using PrepareWindowGl = int32_t (*)(HwuiGlProbeResult*, void*);
+    using EglCallback = int32_t (*)(void*, void*, void*, int32_t, int32_t, uint64_t, void*);
+    using SetEglCallback = int32_t (*)(uint64_t, EglCallback);
+    bool supports_window_gl() const { return bound_ && prepare_window_gl_ && set_egl_; }
+    bool prepare_window_gl(HwuiGlProbeResult* out, void* display) const {
+        return supports_window_gl() && prepare_window_gl_(out, display) && out->accelerated;
+    }
+    bool set_egl_callback(uint64_t id, EglCallback cb) const {
+        return supports_window_gl() && set_egl_(id, cb);
     }
 
     bool bound() const { return bound_; }
@@ -411,7 +435,10 @@ public:
     FnIsHostSurfaceValid raw_is_host_surface_valid() const { return is_host_surface_valid_; }
 
 private:
+    PrepareWindowGl prepare_window_gl_ = nullptr;
+    SetEglCallback set_egl_ = nullptr;
     SetMetalCallback set_metal_ = nullptr;
+    DrawWithAcquire draw_with_acquire_ = nullptr;
     DrawHardwareBuffer draw_hardware_buffer_ = nullptr;
     SetDmaBufCallback<void> set_dmabuf_ = nullptr;
     SetDmaBufCallback<int32_t> set_dmabuf_v2_ = nullptr;

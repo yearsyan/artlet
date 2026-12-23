@@ -147,6 +147,7 @@ artlet_status_t ArtRuntimeBackend::start_with_task(const artlet_runtime_config_t
         std::lock_guard<std::mutex> lock(mu_);
         startup_done_ = false;
         art_library_loaded_ = false;
+        window_preparing_ = static_cast<bool>(task);
         startup_ok_ = false;
         app_teardown_done_ = false;
         cli_stopping_ = false;
@@ -188,6 +189,11 @@ artlet_status_t ArtRuntimeBackend::start_with_task(const artlet_runtime_config_t
         published_pixels_ = {};
         shared_metal_frames_ = shared_event_frames_ = 0;
         metal_presents_ = 0;
+        shared_dmabuf_frames_ = shared_egl_frames_ = 0;
+        dmabuf_presents_ = egl_image_presents_ = 0;
+#if defined(__linux__)
+        gfx::WindowImage::downloads = 0;
+#endif
         published_gpu_frames_ = 0;
         sync_dropped_frames_ = 0;
         redraw_requests_ = 0;
@@ -266,6 +272,10 @@ artlet_status_t ArtRuntimeBackend::start_with_task(const artlet_runtime_config_t
         const bool prepare = art_library_loaded_;
         ready.unlock();
         if (prepare) task();
+        ready.lock();
+        window_preparing_ = false;
+        ready.unlock();
+        cv_.notify_all();
 #else
         task();
 #endif
@@ -795,7 +805,13 @@ json::Value ArtRuntimeBackend::status_json() const {
         gfx["sharedDmaBufFrames"] = shared_dmabuf_frames_;
         gfx["metalPresents"] = metal_presents_.load();
         gfx["dmabufPresents"] = dmabuf_presents_.load();
-        gfx["rgbaGpuFrames"] = published_gpu_frames_ - shared_metal_frames_ - shared_dmabuf_frames_;
+        gfx["sharedEglImageFrames"] = shared_egl_frames_;
+        gfx["eglImagePresents"] = egl_image_presents_.load();
+#if defined(__linux__)
+        gfx["eglImageReadbacks"] = gfx::WindowImage::downloads.load();
+#endif
+        gfx["rgbaGpuFrames"] = published_gpu_frames_ - shared_metal_frames_ -
+                              shared_dmabuf_frames_ - shared_egl_frames_;
         gfx["syncDroppedFrames"] = sync_dropped_frames_;
         gfx["redrawRequests"] = redraw_requests_;
         gfx["rejectedStaleFrames"] = rejected_stale_frames_;
@@ -815,6 +831,9 @@ json::Value ArtRuntimeBackend::status_json() const {
             gfx["vulkanReadbacks"] = surf_st.vulkan_readbacks;
             gfx["glesSharedFrames"] = surf_st.gles_shared_frames;
             gfx["glesReadbacks"] = surf_st.gles_readbacks;
+            gfx["glesAsyncFrames"] = surf_st.gles_async_frames;
+            gfx["gpuAcquireWaits"] = surf_st.gpu_acquire_waits;
+            gfx["bufferClientWaits"] = surf_st.buffer_client_waits;
             gfx["gpuBufferDraws"] = surf_st.gpu_buffer_draws;
             gfx["rasterBufferDraws"] = surf_st.raster_buffer_draws;
             gfx["bufferReadbacks"] = surf_st.buffer_readbacks;

@@ -19,6 +19,7 @@ constexpr GLenum kComplete = 0x8cd5;
 constexpr GLenum kColorBufferBit = 0x4000;
 constexpr GLenum kNearest = 0x2600;
 constexpr GLenum kRgba8 = 0x8058;
+constexpr EGLint kSatisfied = 0x30f6;
 
 struct BlitFunctions {
     using Gen = void (*)(GLsizei, GLuint*);
@@ -50,6 +51,7 @@ std::shared_ptr<void> own_image(const PhysEglFns& egl, EGLDisplay display, EGLIm
 constexpr EGLint kDeviceExt = 0x322c;
 constexpr EGLint kVulkanInstanceAngle = 0x34a9;
 constexpr EGLint kVulkanDeviceAngle = 0x34ac;
+constexpr EGLint kVulkanQueueAngle = 0x34af;
 constexpr EGLint kVulkanGetInstanceProcAddrAngle = 0x34d1;
 constexpr EGLint kMetalTextureAngle = 0x34a7;
 
@@ -61,6 +63,10 @@ struct MetalBridge {
     using Texture = void (*)(VkImage, void**);
     Export export_image = nullptr;
     Texture texture = nullptr;
+    using QueueLock = void (*)(EGLDisplay);
+    QueueLock lock = nullptr;
+    QueueLock unlock = nullptr;
+    void* metal_queue = nullptr;
     EGLDisplay display = nullptr;
 
     MetalBridge(const PhysEglFns& egl, EGLDisplay guest) {
@@ -89,10 +95,40 @@ struct MetalBridge {
         auto* mvk = dlopen(lib.dli_fname, RTLD_NOLOAD | RTLD_LOCAL | RTLD_NOW);
         if (!mvk) return;
         texture = reinterpret_cast<Texture>(dlsym(mvk, "vkGetMTLTextureMVK"));
+        // The size-negotiated MVKConfiguration prefix is append-only. Only
+        // use a native queue marker when vkQueueSubmit enqueues its Metal
+        // work before returning. Async ICD submission needs the EGL fence.
+        struct Configuration { VkBool32 debug, flip_y, synchronous; } config{};
+        using Config = VkResult (*)(VkInstance, Configuration*, size_t*);
+        using Queue = void (*)(VkQueue, void**);
+        auto get_config = reinterpret_cast<Config>(dlsym(mvk, "vkGetMoltenVKConfigurationMVK"));
+        auto get_queue = reinterpret_cast<Queue>(dlsym(mvk, "vkGetMTLCommandQueueMVK"));
+        lock = reinterpret_cast<QueueLock>(egl.getProcAddress("eglLockVulkanQueueANGLE"));
+        unlock = reinterpret_cast<QueueLock>(egl.getProcAddress("eglUnlockVulkanQueueANGLE"));
+        size_t size = sizeof(config);
+        EGLAttrib queue = 0;
+        if (get_config && get_queue && lock && unlock &&
+            get_config(VK_NULL_HANDLE, &config, &size) >= VK_SUCCESS &&
+            size >= sizeof(config) && config.synchronous &&
+            query_device(reinterpret_cast<void*>(dev), kVulkanQueueAngle, &queue) && queue)
+            get_queue(reinterpret_cast<VkQueue>(queue), &metal_queue);
         dlclose(mvk);
         if (!texture) return;
         const EGLint attrs[] = {kPlatformTypeAngle, kPlatformTypeMetalAngle, kEglNone};
         display = egl.getPlatformDisplayEXT(kPlatformAngle, nullptr, attrs);
+    }
+
+    static const MetalBridge& get(const PhysEglFns& egl, EGLDisplay guest) {
+        static const MetalBridge bridge(egl, guest);
+        return bridge;
+    }
+
+    std::shared_ptr<void> signal(EGLDisplay guest) const {
+        if (!metal_queue) return {};
+        lock(guest);
+        auto event = ahb::signal_metal_queue(metal_queue);
+        unlock(guest);
+        return event;
     }
 
     std::shared_ptr<void> import(const PhysEglFns& egl, EGLDisplay guest, EGLImage source) const {
@@ -107,6 +143,25 @@ struct MetalBridge {
         return own_image(egl, display, egl.createImageKHR(display, nullptr, kMetalTextureAngle, metal, nullptr));
     }
 };
+
+bool wait_metal_event(const PhysEglFns& egl, EGLDisplay display, void* event) {
+    // EGL 1.5 attribute lists carry native pointers. EGLint truncates them.
+    using CreateSync = EGLSync (*)(EGLDisplay, EGLenum, const EGLAttrib*);
+    static auto create = reinterpret_cast<CreateSync>(egl.getProcAddress("eglCreateSync"));
+    constexpr EGLenum kMetalSharedEvent = 0x34d8;
+    constexpr EGLAttrib kObject = 0x34d9, kValueLo = 0x34da, kValueHi = 0x34db;
+    constexpr EGLAttrib kCondition = 0x30f8, kSignaled = 0x34dc;
+    if (!create || !display || !egl.waitSyncKHR) return false;
+    const auto* exts = egl.queryString(display, kEglExtensions);
+    if (!exts || !std::strstr(exts, "EGL_ANGLE_metal_shared_event_sync")) return false;
+    const EGLAttrib attrs[] = {kObject, reinterpret_cast<EGLAttrib>(event), kValueLo, 1,
+                                kValueHi, 0, kCondition, kSignaled, kEglNone};
+    auto sync = create(display, kMetalSharedEvent, attrs);
+    if (!sync) return false;
+    bool queued = egl.waitSyncKHR(display, sync, 0);
+    egl.destroySyncKHR(display, sync);
+    return queued;
+}
 #endif
 
 std::shared_ptr<ahb::Buffer> copy_gles_frame(const PhysEglFns& egl, EGLDisplay display,
@@ -149,17 +204,12 @@ std::shared_ptr<ahb::Buffer> copy_gles_frame(const PhysEglFns& egl, EGLDisplay d
         // The guest framebuffer starts at the bottom left. HWUI, Vulkan and
         // CPU snapshots all interpret row zero as the top of the layer.
         fb.blit(0, 0, width, height, 0, height, width, 0, kColorBufferBit, kNearest);
-#ifdef __APPLE__
-        // Metal and Vulkan-backed ANGLE displays can use different command queues.
-        // Complete writes before importing the texture into the other display.
-        gl.finish();
-#endif
         if (!image) {
             const EGLint attrs[] = {kEglImagePreservedKhr, kEglTrue, kEglNone};
             image = own_image(egl, display, egl.createImageKHR(display, context, kEglGlTexture2DKhr,
                     reinterpret_cast<void*>(uintptr_t(texture)), attrs));
 #ifdef __APPLE__
-            static const MetalBridge bridge(egl, display);
+            const auto& bridge = MetalBridge::get(egl, display);
             producer_image = std::move(image);
             image = bridge.import(egl, display, producer_image.get());
 #endif
@@ -181,6 +231,25 @@ std::shared_ptr<ahb::Buffer> copy_gles_frame(const PhysEglFns& egl, EGLDisplay d
 
 }  // namespace
 
+void attach_image_fence(ahb::Buffer* buffer, const PhysEglFns& egl, EGLDisplay display,
+                        const std::shared_ptr<void>& fence, std::shared_ptr<void> event) {
+    ahb::set_acquire_wait(buffer, [display, fence, &egl, event = std::move(event)](bool gpu) {
+#ifdef __APPLE__
+        if (gpu && event && wait_metal_event(egl, egl.getCurrentDisplay(), event.get()))
+            return ahb::AcquireResult::Queued;
+#endif
+        if (gpu && egl.waitSyncKHR && egl.getCurrentDisplay() == display &&
+            egl.waitSyncKHR(display, fence.get(), 0)) return ahb::AcquireResult::Queued;
+#ifdef __APPLE__
+        if (egl.getCurrentDisplay() != display || !egl.getCurrentContext())
+            return HostEglLayer::instance().wait_image_fence(display, fence.get())
+                    ? ahb::AcquireResult::Ready : ahb::AcquireResult::Failed;
+#endif
+        return egl.clientWaitSyncKHR(display, fence.get(), 0, ~EGLTime{0}) == kSatisfied
+                ? ahb::AcquireResult::Ready : ahb::AcquireResult::Failed;
+    });
+}
+
 GlesFrameCopier::~GlesFrameCopier() {
     if (context_) egl_.destroyContext(display_, context_);
 }
@@ -197,9 +266,14 @@ bool GlesFrameCopier::capture(EGLSurface pbuffer, int width, int height,
             return true;
         }
         const auto* extensions = egl_.queryString(display_, kEglExtensions);
+#ifdef __APPLE__
+        cross_display_ = extensions && !std::strstr(extensions, "EGL_ANGLE_metal_texture_client_buffer");
+#endif
         use_fence_ = extensions && std::strstr(extensions, "EGL_KHR_fence_sync") &&
                      std::strstr(extensions, "EGL_KHR_wait_sync") && gl.flush &&
                      egl_.createSyncKHR && egl_.destroySyncKHR && egl_.waitSyncKHR;
+        if (!use_fence_)
+            std::fprintf(stderr, "[Artlet][GLES] EGL fence waits unavailable, using glFinish\n");
     }
 
     // Order guest writes before reading the default framebuffer in the copy context.
@@ -214,32 +288,29 @@ bool GlesFrameCopier::capture(EGLSurface pbuffer, int width, int height,
     bool ready = bound && (!fence || egl_.waitSyncKHR(display_, fence, 0));
     if (fence) egl_.destroySyncKHR(display_, fence);
     if (ready) frame = copy_gles_frame(egl_, display_, context_, width, height);
-#ifndef __APPLE__
     // Queue the reverse dependency too. The application can start submitting
     // its next frame while the copy is in flight, but cannot overwrite its
-    // pbuffer until the blit finishes. Only a latched image needs a client wait.
+    // pbuffer until the blit finishes. HWUI waits on its own queue at sampling.
     auto done = frame && use_fence_ && egl_.clientWaitSyncKHR
             ? egl_.createSyncKHR(display_, kFence, nullptr) : nullptr;
     if (done) gl.flush();
     else if (ready) gl.finish();
+    std::shared_ptr<void> event;
+#ifdef __APPLE__
+    if (done && cross_display_) event = MetalBridge::get(egl_, display_).signal(display_);
 #endif
     const bool restored = !bound || egl_.makeCurrent(display_, pbuffer, read, guest);
-#ifndef __APPLE__
     if (done) {
         auto sync = std::shared_ptr<void>(done, [d = display_, destroy = egl_.destroySyncKHR](void* s) {
             destroy(d, s);
         });
-        auto wait = [d = display_, sync, client = egl_.clientWaitSyncKHR]() {
-            constexpr EGLint kSatisfied = 0x30f6;
-            return client(d, sync.get(), 0, ~EGLTime{0}) == kSatisfied;
-        };
-        if (restored && egl_.waitSyncKHR(display_, done, 0)) {
-            ahb::set_acquire_wait(frame.get(), std::move(wait));
-        } else if (!wait()) {
+        if (!restored) return false;
+        if (egl_.waitSyncKHR(display_, done, 0)) {
+            attach_image_fence(frame.get(), egl_, display_, sync, std::move(event));
+        } else if (egl_.clientWaitSyncKHR(display_, done, 0, ~EGLTime{0}) != kSatisfied) {
             return false;
         }
     }
-#endif
     if (!restored) return false;
     if (!frame) {
         failed_ = true;

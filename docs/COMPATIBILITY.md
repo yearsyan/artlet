@@ -44,9 +44,16 @@ Of the 26 public NDK libraries, **11 are complete or symbol-complete**, **5 are 
 Linux HWUI can export a single-plane DMA-BUF to the SDL GLES renderer. An
 independent GPU copy preserves the Skia surface for partial redraws. Native
 fences order the copy before sampling when available. Otherwise the producer
-finishes the copy before publishing it. Older runtime packs and drivers without
-usable DMA-BUF export use RGBA readback. Check `sharedDmaBufFrames` and
-`dmabufPresents` in `ctl status` to confirm the path in use.
+finishes the copy before publishing it. Check `sharedDmaBufFrames` and
+`dmabufPresents` in `ctl status` to confirm this path.
+
+When DMA-BUF export is unavailable, including on WSLg with Mesa D3D12, a
+compatible pack and the SDL GLES renderer can share EGLImages on the same
+EGL display. Check `eglPlatform` for `window_egl`, and compare increases in
+`sharedEglImageFrames` and `eglImagePresents`. Normal presentation does not
+download the image. Snapshots, pixel fingerprints for VSync diagnostics and
+a software presentation fallback can increase `eglImageReadbacks`. Older packs
+and incompatible displays can still present through the RGBA callback.
 
 Single-layer RGBA8 `AHardwareBuffer` allocations support GPU sampling and
 framebuffer usage. GLES textures and renderbuffers created from the same
@@ -68,14 +75,20 @@ a SurfaceTexture consumer or a failed image copy uses the pixel path. Set
 
 On macOS the ANGLE Vulkan backend also needs image export and a direct MoltenVK
 driver exposing the legacy `vkGetMTLTextureMVK` entry point for cross-display
-sharing. The ANGLE Metal backend does not need this extension.
+sharing. A compatible driver queue and ANGLE Metal shared event support allow
+GPU waits across displays. The ANGLE Metal backend can use EGL fences directly.
 
 In `artlet ctl status`, compare changes in `graphics.eglSwaps`, `glesSharedFrames`
 and `glesReadbacks` on the producer side. On the compositor side, check
 `gpuBufferDraws`, `bufferDrawFailures` and `bufferReadbacks`. A window can redraw
 the same buffer or skip intermediate submissions. Final display delivery is
-independent. For example, a host without DMA-BUF export can sample the guest
-buffer on the GPU and still use `rgbaGpuFrames` to present the finished scene.
+independent. The counter `rgbaGpuFrames` counts full-window RGBA publications.
+
+`glesAsyncFrames` counts copies published with an acquire fence. The optional
+RenderThread callback queues a GPU wait (`gpuAcquireWaits`) or waits for a
+producer fence on the host (`bufferClientWaits`). An older drawable can use
+the client wait before recording. A driver without fencing can complete the
+copy synchronously on the producer.
 
 ### Guest Vulkan
 

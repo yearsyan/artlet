@@ -291,7 +291,8 @@ These variables tune host rendering, framework loading, storage, and guest execu
 | `ARTLET_PARALLEL_DEX` | All | `0` disables | enabled | Disable parallel multi-DEX class loader initialization and fall back to serial libcore loading. |
 | `ARTLET_DISABLE_DRM_VBLANK` | Linux | `1` disables | enabled | Skip `/dev/dri/card*` DRM vblank pacing and fall back to software timer VSync. |
 | `ARTLET_DISABLE_IOSURFACE` | macOS | `1` disables | enabled | Disable zero-copy `IOSurface` Metal frame sharing and fall back to CPU readback. |
-| `ARTLET_DISABLE_DMABUF` | Linux | `1` disables | enabled | Disable `DMA-BUF` GPU frame sharing and fall back to CPU readback. |
+| `ARTLET_DISABLE_DMABUF` | Linux | `1` disables | enabled | Disable both Linux GPU presentation paths and use the RGBA callback. |
+| `ARTLET_EGL_PRESENT` | Linux | `0 \| 1` | `1` | Allow [display-local EGLImage presentation](COMPATIBILITY.md#shared-graphics-buffers) when DMA-BUF export is unavailable. Set to `0` to disable this fallback. |
 | `ARTLET_DISABLE_METAL_PRELINK` | macOS | `1` disables | enabled | Disable asynchronous Skia Metal shader pre-linking in the Darwin Runtime Pack. |
 | `ARTLET_WAIT_FOR_METAL` | macOS | `1` enables | disabled | Block frame commit until the Metal GPU command buffer completes (benchmarking control). |
 | `ARTLET_WAIT_FOR_DMABUF` | Linux | `1` enables | disabled | Block frame commit until `DMA-BUF` GPU rendering completes (benchmarking control). |

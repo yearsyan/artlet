@@ -275,6 +275,15 @@ void HostSurfaceRegistry::record_vulkan_readback() {
     ++buffer_stats_.vulkan_readbacks;
 }
 
+bool HostSurfaceRegistry::acquire_buffer(const ahb::Buffer* buffer, bool gpu) {
+    if (!ahb::has_acquire_wait(buffer)) return true;
+    const auto queued = ahb::acquire_image(buffer, gpu);
+    std::lock_guard lock(mu_);
+    if (queued == ahb::AcquireResult::Queued) ++buffer_stats_.gpu_acquire_waits;
+    else ++buffer_stats_.buffer_client_waits;
+    return queued != ahb::AcquireResult::Failed;
+}
+
 void HostSurfaceRegistry::record_gles_readback() {
     std::lock_guard lock(mu_);
     ++buffer_stats_.gles_readbacks;
@@ -335,8 +344,13 @@ bool HostSurfaceRegistry::publish_snapshot(uint64_t surface_id, std::shared_ptr<
         if (snap->hardware_buffer) {
             if (entry.kind != ChildSurfaceKind::SurfaceViewLayer || entry.hook) return false;
             if (ahb::has_gpu_image(snap->hardware_buffer.get())) {
-                if (producer == BufferProducer::Gles) ++buffer_stats_.gles_shared_frames;
-                else ++buffer_stats_.vulkan_shared_frames;
+                if (producer == BufferProducer::Gles) {
+                    ++buffer_stats_.gles_shared_frames;
+                    if (ahb::has_acquire_wait(snap->hardware_buffer.get()))
+                        ++buffer_stats_.gles_async_frames;
+                } else {
+                    ++buffer_stats_.vulkan_shared_frames;
+                }
             }
         }
         // Native window callbacks and direct buffer publications share a sequence.

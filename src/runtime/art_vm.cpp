@@ -1,4 +1,5 @@
 #include "agent/json.hpp"
+#include "graphics/host_egl.hpp"
 #include "graphics/host_surface_registry.hpp"
 #include "platform/startup_trace.hpp"
 #include "platform/system_properties.hpp"
@@ -611,7 +612,21 @@ bool ArtRuntimeBackend::init_vm_and_host_runtime(const std::filesystem::path& fr
     HwuiGlProbeResult probe{};
     auto probe_gl = [&] {
         startup::mark("gl_probe_begin");
-        const bool ok = hwui_bridge_.probe_gl(&probe);
+        bool ok = false;
+#if defined(__linux__)
+        // Only the probe worker waits for SDL. VM boot continues concurrently.
+        if (hwui_bridge_.supports_window_gl()) {
+            std::unique_lock lock(mu_);
+            cv_.wait(lock, [this] { return !window_preparing_; });
+            lock.unlock();
+            if (auto* display = gfx::WindowImage::sdl_display.load()) {
+                ok = hwui_bridge_.prepare_window_gl(&probe, display) &&
+                     gfx::HostEglLayer::instance().use_window_display(display);
+                if (!ok) gfx::WindowImage::sdl_display = nullptr;
+            }
+        }
+#endif
+        if (!ok) ok = hwui_bridge_.probe_gl(&probe);
         startup::mark("gl_probe_end");
         return ok;
     };

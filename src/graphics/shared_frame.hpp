@@ -1,5 +1,8 @@
 #pragma once
 
+#include "graphics/hardware_buffer.hpp"
+
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -80,6 +83,25 @@ private:
 #endif
 
 #if defined(__linux__)
+// An immutable display-local EGLImage, retained until the last snapshot or
+// presentation completes. Only explicit pixel consumers trigger a download.
+struct WindowImage {
+    std::shared_ptr<ahb::Buffer> buffer;
+    void* display = nullptr;
+    uint32_t width = 0, height = 0;
+    inline static std::atomic<void*> sdl_display{nullptr};
+    inline static std::atomic<uint64_t> downloads{0};
+    mutable std::once_flag read;
+    mutable const uint8_t* data = nullptr;
+    const uint8_t* pixels() const {
+        std::call_once(read, [this] {
+            ++downloads;
+            data = ahb::compositor_pixels(buffer.get());
+        });
+        return data;
+    }
+};
+
 struct DmaBufDescriptor {
     int dmabuf_fd = -1;
     int sync_fd = -1;
@@ -137,6 +159,12 @@ struct SharedFrame {
 #endif
 #if defined(__linux__)
     std::shared_ptr<const DmaBufFrame> dmabuf;
+    std::shared_ptr<const WindowImage> window_image;
+    bool is_egl() const { return window_image || is_dmabuf(); }
+    uint32_t egl_width() const { return window_image ? window_image->width : dmabuf->width(); }
+    uint32_t egl_height() const { return window_image ? window_image->height : dmabuf->height(); }
+#else
+    bool is_egl() const { return false; }
 #endif
     bool is_metal() const {
 #if defined(__APPLE__)
@@ -157,11 +185,12 @@ struct SharedFrame {
         if (metal) return metal->pixels();
 #endif
 #if defined(__linux__)
+        if (window_image) return window_image->pixels();
         if (dmabuf) return dmabuf->pixels();
 #endif
         return rgba ? rgba->data() : nullptr;
     }
-    explicit operator bool() const { return is_metal() || is_dmabuf() || (rgba && !rgba->empty()); }
+    explicit operator bool() const { return is_metal() || is_egl() || (rgba && !rgba->empty()); }
 };
 
 }  // namespace artlet::gfx

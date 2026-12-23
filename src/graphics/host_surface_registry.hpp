@@ -117,6 +117,9 @@ struct SurfaceRegistryStats {
     uint64_t vulkan_readbacks = 0;
     uint64_t gles_shared_frames = 0;
     uint64_t gles_readbacks = 0;
+    uint64_t gles_async_frames = 0;
+    uint64_t gpu_acquire_waits = 0;
+    uint64_t buffer_client_waits = 0;
     uint64_t gpu_buffer_draws = 0;
     uint64_t raster_buffer_draws = 0;
     uint64_t buffer_draw_failures = 0;
@@ -137,6 +140,7 @@ public:
                         bool opaque, BufferProducer producer, int64_t timestamp_ns = 0);
     void record_vulkan_readback();
     void record_gles_readback();
+    bool acquire_buffer(const ahb::Buffer* buffer, bool gpu);
     const uint8_t* read_buffer_pixels(const ahb::Buffer* buffer);
     void record_buffer_draw(uint64_t surface_id, int32_t result);
     void clear_hwui_ops();

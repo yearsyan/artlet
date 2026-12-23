@@ -18,7 +18,7 @@ struct GlTransitionParams {
 };
 
 // Linux zero-copy GPU presenter mirroring macOS MetalPresenter:
-// imports HWUI DMA-BUF frames via EGL_EXT_image_dma_buf_import + GL_OES_EGL_image
+// samples display-local EGLImages and imported HWUI DMA-BUF frames
 // directly into SDL3's EGL/GLES renderer with zero CPU readback, and runs GPU-native
 // multi-pass separable Gaussian blur + frosted-glass transitions during Freeform resize.
 class GlPresenter {
@@ -26,9 +26,9 @@ public:
     virtual ~GlPresenter() = default;
     static std::unique_ptr<GlPresenter> create(SDL_Window* window, SDL_Renderer* renderer);
 
-    virtual bool present(const std::shared_ptr<const DmaBufFrame>& frame) = 0;
+    virtual bool present(const SharedFrame& frame) = 0;
 
-    virtual bool capture_resize_snapshot(const std::shared_ptr<const DmaBufFrame>& frame,
+    virtual bool capture_resize_snapshot(const SharedFrame& frame,
                                          uint32_t* out_src_w,
                                          uint32_t* out_src_h,
                                          uint32_t* out_blur_w,
@@ -36,7 +36,7 @@ public:
     virtual bool has_resize_snapshot() const = 0;
     virtual void clear_resize_snapshot() = 0;
 
-    virtual bool present_transition(const std::shared_ptr<const DmaBufFrame>& live_frame,
+    virtual bool present_transition(const SharedFrame& live_frame,
                                     const GlTransitionParams& params) = 0;
 
     // Updates or clears the host-composited top-left debug HUD overlay texture.

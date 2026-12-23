@@ -107,6 +107,21 @@ Artlet executes unmodified Android `.so` libraries in-process through an Android
 
 ---
 
+### Linux window presentation
+
+HWUI keeps its Skia render target for incremental drawing and exports a
+separate immutable image to SDL. When the host supports DMA-BUF export and
+import, the engine uses the file descriptor path. Otherwise the SDL GLES
+renderer can lend its EGL display to the HWUI probe and guest EGL layer.
+The probe runs on a worker so Android VM startup can continue. SDL retains
+the display through application teardown.
+
+The optional window callback transfers the EGLImage and acquire fence to a
+shared frame. SDL waits on the GPU before sampling, including during resize
+transitions. An explicit pixel request downloads the image once for that
+frame. If the display probe or frame export fails, HWUI can publish RGBA
+through the existing callback.
+
 ### Guest GLES presentation
 
 For a GPU-backed scene, `eglSwapBuffers` can publish a SurfaceView through the
@@ -118,17 +133,24 @@ bindings, pixel pack state and GL errors alone. An EGL fence orders guest draws
 before the blit when server-side waits are available. Otherwise the guest
 context finishes first.
 
-On Linux a second fence orders later guest draws after the blit. The copied
-buffer carries that fence to its first consumer, which waits before handing
-the image to HWUI or reading its pixels. A superseded buffer can release its
-fence without a client wait. Drivers without EGL sync and the macOS path
-finish the copy before publication.
+A second fence orders later guest draws after the blit. The buffer carries
+the fence to HWUI. With the optional draw callback, RenderThread queues a
+server wait just before importing the image. A CPU reader or an older drawable
+waits for completion on the host. Superseded buffers can release their fences
+without a client wait. On drivers without EGL sync the copy finishes before
+publication.
 
 Linux exports the texture as an EGLImage on the HWUI display. On macOS, ANGLE
 Metal renders the copy into an imported Metal texture. For a separate ANGLE
 Vulkan display, Artlet exports the image with `eglExportVkImageANGLE` and
 imports its Metal texture on the HWUI display. The buffer retains both images
 so GPU sampling and CPU access each use a handle local to their display.
+
+An EGL fence belongs to its display. For the Vulkan-to-Metal handoff Artlet
+can signal a Metal shared event behind the Vulkan work and import the event
+on the Metal display. This requires access to the ANGLE queue and a MoltenVK
+configuration that submits Metal commands before returning to the caller.
+Otherwise the consumer waits on the original producer fence.
 
 A window using a software Canvas can have accelerated SurfaceViews. When such
 a scene contains a shared buffer, a separate hardware presenter composites the

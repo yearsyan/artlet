@@ -1,0 +1,294 @@
+diff --git a/libs/hwui/platform/artlet/DmaBufTarget.cpp b/libs/hwui/platform/artlet/DmaBufTarget.cpp
+index 5082e89..29f583c 100644
+--- a/libs/hwui/platform/artlet/DmaBufTarget.cpp
++++ b/libs/hwui/platform/artlet/DmaBufTarget.cpp
+@@ -8,11 +8,11 @@
+ 
+ namespace android::uirenderer::artlet {
+ 
+-bool DmaBufTarget::capture(SkSurface* surface) {
++bool DmaBufTarget::capture(SkSurface* surface, bool direct) {
+     auto* egl = getRenderThreadEglManager();
+     if (!egl || !egl->isCurrent() || !egl->info().accelerated ||
+-        !egl->hasExtension("EGL_MESA_image_dma_buf_export") ||
+-        !egl->hasExtension("EGL_EXT_image_dma_buf_import") ||
++        (!direct && (!egl->hasExtension("EGL_MESA_image_dma_buf_export") ||
++                     !egl->hasExtension("EGL_EXT_image_dma_buf_import"))) ||
+         !egl->hasExtension("EGL_KHR_gl_texture_2D_image")) return false;
+ 
+ #define RESOLVE(type, name) auto name = reinterpret_cast<type>(egl->resolve(#name))
+@@ -32,8 +32,8 @@ bool DmaBufTarget::capture(SkSurface* surface) {
+     RESOLVE(PFNEGLDESTROYSYNCKHRPROC, eglDestroySyncKHR);
+     RESOLVE(PFNEGLDUPNATIVEFENCEFDANDROIDPROC, eglDupNativeFenceFDANDROID);
+ #undef RESOLVE
+-    if (!eglCreateImageKHR || !eglDestroyImageKHR || !eglExportDMABUFImageQueryMESA ||
+-        !eglExportDMABUFImageMESA || !glGetIntegerv || !glGenTextures || !glBindTexture ||
++    if (!eglCreateImageKHR || !eglDestroyImageKHR ||
++        (!direct && (!eglExportDMABUFImageQueryMESA || !eglExportDMABUFImageMESA)) || !glGetIntegerv || !glGenTextures || !glBindTexture ||
+         !glBindFramebuffer || !glCopyTexImage2D || !glDeleteTextures || !glFlush ||
+         !glFinish) return false;
+     auto rt = SkSurfaces::GetBackendRenderTarget(surface, SkSurface::BackendHandleAccess::kFlushRead);
+@@ -54,16 +54,24 @@ bool DmaBufTarget::capture(SkSurface* surface) {
+     glBindTexture(GL_TEXTURE_2D, prevTexture);
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, prevRead);
+     const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+-    auto display = egl->display();
+-    auto image = eglCreateImageKHR(display, egl->context(), EGL_GL_TEXTURE_2D_KHR,
++    display = egl->display();
++    destroyImage = eglDestroyImageKHR;
++    destroySync = eglDestroySyncKHR;
++    image = eglCreateImageKHR(display, egl->context(), EGL_GL_TEXTURE_2D_KHR,
+                                    reinterpret_cast<EGLClientBuffer>(uintptr_t(texture)), attrs);
+     glDeleteTextures(1, &texture);
+     if (image == EGL_NO_IMAGE_KHR) return false;
++    if (direct) {
++        if (egl->hasExtension("EGL_KHR_fence_sync") && eglCreateSyncKHR && eglDestroySyncKHR)
++            sync = eglCreateSyncKHR(display, EGL_SYNC_FENCE_KHR, nullptr);
++        if (sync) glFlush();
++        else glFinish();
++        return true;
++    }
+     int planes = 0, fd = -1;
+     EGLuint64KHR mod = 0;
+     const bool ok = eglExportDMABUFImageQueryMESA(display, image, &fourcc, &planes, &mod) &&
+             planes == 1 && eglExportDMABUFImageMESA(display, image, &fd, &stride, &offset);
+-    eglDestroyImageKHR(display, image);
+     buffer.reset(fd);
+     modifier = mod;
+     if (!ok || fd < 0 || stride <= 0 || offset < 0) return false;
+diff --git a/libs/hwui/platform/artlet/DmaBufTarget.h b/libs/hwui/platform/artlet/DmaBufTarget.h
+index fc056b8..58050c3 100644
+--- a/libs/hwui/platform/artlet/DmaBufTarget.h
++++ b/libs/hwui/platform/artlet/DmaBufTarget.h
+@@ -11,14 +11,25 @@ namespace android::uirenderer::artlet {
+ // File descriptors are borrowed for the duration of the callback. Return 0 for RGBA fallback.
+ using DmaBufCallback = int32_t (*)(int, int, int32_t, int32_t, uint32_t, uint32_t,
+                                 uint32_t, uint64_t, uint64_t, void*);
++// Nonzero consumes both handles. A negative result requests RGBA fallback.
++using EglFrameCallback = int32_t (*)(void*, void*, void*, int32_t, int32_t, uint64_t, void*);
+ struct DmaBufTarget {
++    void* display = nullptr;
++    void* image = nullptr;
++    void* sync = nullptr;
++    uint32_t (*destroyImage)(void*, void*) = nullptr;
++    uint32_t (*destroySync)(void*, void*) = nullptr;
++    ~DmaBufTarget() {
++        if (sync) destroySync(display, sync);
++        if (image) destroyImage(display, image);
++    }
+     android::base::unique_fd buffer;
+     android::base::unique_fd ready;
+     int fourcc = 0;
+     int stride = 0;
+     int offset = 0;
+     uint64_t modifier = 0;
+-    bool capture(SkSurface*);
++    bool capture(SkSurface*, bool direct);
+ };
+ 
+ bool publishDmaBufFrame(ANativeWindow*, SkSurface*);
+diff --git a/libs/hwui/platform/artlet/HardwareBufferDrawable.cpp b/libs/hwui/platform/artlet/HardwareBufferDrawable.cpp
+index 088a396..46fb048 100644
+--- a/libs/hwui/platform/artlet/HardwareBufferDrawable.cpp
++++ b/libs/hwui/platform/artlet/HardwareBufferDrawable.cpp
+@@ -17,16 +17,17 @@ namespace {
+ using Release = void (*)(void*);
+ using Pixels = const void* (*)(void*);
+ using Sampled = void (*)(void*, int32_t);
++using Acquire = int32_t (*)(void*);
+ 
+ // The display list owns a snapshot, never a pointer to a reusable swapchain
+ // image. Import it only when the RenderThread has made its GLES context current.
+ class HardwareBufferDrawable final : public SkDrawable {
+ public:
+     HardwareBufferDrawable(int w, int h, float dw, float dh, float alpha, bool opaque,
+-                           void* image, void* owner, Pixels pixels, Release release, Sampled sampled)
++                           void* image, void* owner, Pixels pixels, Release release, Sampled sampled, Acquire acquire)
+           : mWidth(w), mHeight(h), mDst(SkRect::MakeWH(dw, dh)), mAlpha(alpha),
+             mOpaque(opaque), mImage(image), mOwner(owner), mPixels(pixels), mRelease(release),
+-            mSampled(sampled) {}
++            mSampled(sampled), mAcquire(acquire) {}
+     ~HardwareBufferDrawable() override { mRelease(mOwner); }
+ 
+ private:
+@@ -57,6 +58,8 @@ private:
+         auto remove = reinterpret_cast<decltype(&glDeleteTextures)>(egl->resolve("glDeleteTextures"));
+         auto error = reinterpret_cast<decltype(&glGetError)>(egl->resolve("glGetError"));
+         if (!target || !gen || !bind || !remove || !error) return nullptr;
++        // Wait on the RenderThread GPU queue, after the display list is latched.
++        if (mAcquire && !mAcquire(mOwner)) return nullptr;
+         GLuint name = 0;
+         gen(1, &name);
+         if (!name) return nullptr;
+@@ -94,19 +97,29 @@ private:
+     Pixels mPixels;
+     Release mRelease;
+     Sampled mSampled;
++    Acquire mAcquire;
+ };
+ }  // namespace
+ 
+ extern "C" __attribute__((visibility("default")))
+-int32_t artlet_hwui_draw_hardware_buffer(void* nativeCanvas, int32_t width, int32_t height,
++int32_t artlet_hwui_draw_hardware_buffer_v2(void* nativeCanvas, int32_t width, int32_t height,
+                                          float dw, float dh, float alpha, int32_t opaque,
+                                          void* image, void* owner, Pixels pixels,
+-                                         Release release, Sampled sampled) {
++                                         Release release, Sampled sampled, Acquire acquire) {
+     auto* canvas = nativeCanvas ? static_cast<Canvas*>(nativeCanvas)->asSkCanvas() : nullptr;
+     if (!canvas || width <= 0 || height <= 0 || !owner || !pixels || !release || !sampled) return 0;
+     auto drawable = sk_make_sp<HardwareBufferDrawable>(width, height, dw, dh, alpha, opaque != 0,
+-                                                       image, owner, pixels, release, sampled);
++                                                       image, owner, pixels, release, sampled, acquire);
+     canvas->drawDrawable(drawable.get());
+     return 1;
+ }
++
++extern "C" __attribute__((visibility("default")))
++int32_t artlet_hwui_draw_hardware_buffer(void* nativeCanvas, int32_t width, int32_t height,
++                                         float dw, float dh, float alpha, int32_t opaque,
++                                         void* image, void* owner, Pixels pixels,
++                                         Release release, Sampled sampled) {
++    return artlet_hwui_draw_hardware_buffer_v2(nativeCanvas, width, height, dw, dh, alpha,
++            opaque, image, owner, pixels, release, sampled, nullptr);
++}
+ }  // namespace android::uirenderer::artlet
+diff --git a/libs/hwui/platform/artlet/HostEglManager.cpp b/libs/hwui/platform/artlet/HostEglManager.cpp
+index 91b5ce1..3bffbfb 100644
+--- a/libs/hwui/platform/artlet/HostEglManager.cpp
++++ b/libs/hwui/platform/artlet/HostEglManager.cpp
+@@ -169,8 +169,9 @@ bool HostEglManager::initialize(std::string* error) {
+     }
+ 
+     const char* clientExts = mEglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
++    const bool window = mDisplay != EGL_NO_DISPLAY;
+     bool triedSurfaceless = false;
+-    if (clientExts && std::strstr(clientExts, "EGL_MESA_platform_surfaceless") != nullptr) {
++    if (!window && clientExts && std::strstr(clientExts, "EGL_MESA_platform_surfaceless") != nullptr) {
+         auto getPlatformDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
+                 mEglGetProcAddress("eglGetPlatformDisplayEXT"));
+         if (getPlatformDisplay) {
+@@ -264,7 +265,7 @@ bool HostEglManager::initialize(std::string* error) {
+     const char* glRenderer = reinterpret_cast<const char*>(glGetStringFn(GL_RENDERER));
+     const char* glVer = reinterpret_cast<const char*>(glGetStringFn(GL_VERSION));
+ 
+-    mInfo.eglPlatform = triedSurfaceless ? "surfaceless_mesa" : "default";
++    mInfo.eglPlatform = window ? "window_egl" : triedSurfaceless ? "surfaceless_mesa" : "default";
+     mInfo.eglVendor = eglVendor ? eglVendor : "";
+     mInfo.eglVersion = eglVer ? eglVer : "";
+     mInfo.glVendor = glVendor ? glVendor : "";
+diff --git a/libs/hwui/platform/artlet/HostEglManager.h b/libs/hwui/platform/artlet/HostEglManager.h
+index 4aa8735..183743a 100644
+--- a/libs/hwui/platform/artlet/HostEglManager.h
++++ b/libs/hwui/platform/artlet/HostEglManager.h
+@@ -42,6 +42,8 @@ public:
+     sk_sp<GrDirectContext> createGrContext(std::string* error = nullptr);
+     void destroy();
+ 
++    // SDL owns this initialized display. Image handles are display-local.
++    void useWindowDisplay(EGLDisplay display) { mDisplay = display; }
+     bool isInitialized() const { return mContext != EGL_NO_CONTEXT; }
+     bool isCurrent() const;
+     EGLDisplay display() const { return mDisplay; }
+diff --git a/libs/hwui/platform/artlet/HostGraphicsBridge.cpp b/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
+index fa4eb0f..65496c0 100644
+--- a/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
++++ b/libs/hwui/platform/artlet/HostGraphicsBridge.cpp
+@@ -190,14 +190,20 @@ public:
+         mDmaBufCallback = callback;
+     }
+ 
++    void setEglCallback(EglFrameCallback callback) {
++        std::lock_guard<std::mutex> lock(mMu);
++        mEglCallback = callback;
++    }
++
+     bool publishDmaBuf(SkSurface* surface) {
+         std::unique_lock<std::mutex> lock(mMu);
+-        if (mAbandoned || !mDmaBufCallback) return false;
++        const auto direct = mEglCallback;
++        if (mAbandoned || (!direct && !mDmaBufCallback)) return false;
+         lock.unlock();
+         DmaBufTarget target;
+-        if (!target.capture(surface)) return false;
++        if (!target.capture(surface, direct != nullptr)) return false;
+         lock.lock();
+-        if (mAbandoned || !mDmaBufCallback ||
++        if (mAbandoned || direct != mEglCallback || (!direct && !mDmaBufCallback) ||
+             mWidth != surface->width() || mHeight != surface->height()) return false;
+         const auto callback = mDmaBufCallback;
+         auto* data = mUserdata;
+@@ -205,12 +211,16 @@ public:
+         ++mCallbacksInFlight;
+         mLastPublishedW = mLastPublishedH = 0;
+         lock.unlock();
+-        const auto accepted = callback(target.buffer.get(), target.ready.get(), surface->width(),
+-                                       surface->height(), target.fourcc, target.stride,
+-                                       target.offset, target.modifier, frame, data);
++        const auto accepted = direct
++                ? direct(target.display, target.image, target.sync, surface->width(),
++                         surface->height(), frame, data)
++                : callback(target.buffer.get(), target.ready.get(), surface->width(),
++                           surface->height(), target.fourcc, target.stride,
++                           target.offset, target.modifier, frame, data);
++        if (direct && accepted) target.image = target.sync = nullptr;
+         lock.lock();
+         if (--mCallbacksInFlight == 0) mCv.notify_all();
+-        return accepted != 0;
++        return accepted > 0;
+     }
+ 
+     int32_t publishRgba(const uint8_t* rgbaPixels,
+@@ -615,6 +625,7 @@ private:
+     uint64_t mFrameNumber = 0;
+     bool mAbandoned = false;
+     int mCallbacksInFlight = 0;
++    EglFrameCallback mEglCallback = nullptr;
+     DmaBufCallback mDmaBufCallback = nullptr;
+     ArtletFrameCallback mCallback = nullptr;
+     void* mUserdata = nullptr;
+@@ -914,12 +925,13 @@ uint32_t artlet_hwui_get_bridge_version(void) {
+     return ARTLET_HWUI_BRIDGE_VERSION;
+ }
+ 
+-static int32_t probeGl(ArtletGlProbeResult* out, bool prepare) {
++static int32_t probeGl(ArtletGlProbeResult* out, bool prepare, void* display = nullptr) {
+     if (!out) return 0;
+     std::memset(out, 0, sizeof(*out));
+ 
+     auto manager = std::make_unique<android::uirenderer::artlet::HostEglManager>();
+     auto& egl = *manager;
++    if (display) egl.useWindowDisplay(display);
+     std::string err;
+     if (!egl.initialize(&err)) {
+         android::uirenderer::artlet::copyStr(out->error, sizeof(out->error), err);
+@@ -996,6 +1008,11 @@ __attribute__((visibility("default")))
+ int32_t artlet_hwui_prepare_gl(ArtletGlProbeResult* out) {
+     return probeGl(out, true);
+ }
++
++__attribute__((visibility("default")))
++int32_t artlet_hwui_prepare_window_gl(ArtletGlProbeResult* out, void* display) {
++    return display ? probeGl(out, true, display) : 0;
++}
+ #endif
+ 
+ __attribute__((visibility("default")))
+@@ -1060,6 +1077,17 @@ int32_t artlet_hwui_create_host_surface(JNIEnv* env,
+     return 1;
+ }
+ 
++__attribute__((visibility("default")))
++int32_t artlet_hwui_set_egl_frame_callback(
++        uint64_t id, android::uirenderer::artlet::EglFrameCallback callback) {
++    using namespace android::uirenderer::artlet;
++    std::lock_guard<std::mutex> lock(gSurfaceMu);
++    auto it = gSurfaces.find(id);
++    if (it == gSurfaces.end()) return 0;
++    it->second->setEglCallback(callback);
++    return 1;
++}
++
+ __attribute__((visibility("default")))
+ int32_t artlet_hwui_set_dmabuf_frame_callback_v2(
+         uint64_t id, android::uirenderer::artlet::DmaBufCallback callback) {

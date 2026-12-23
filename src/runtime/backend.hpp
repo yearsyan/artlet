@@ -404,7 +404,7 @@ public:
                                      std::vector<uint8_t>* out_rgba,
                                      gfx::SharedFrame* out_shared = nullptr) const = 0;
     virtual void record_metal_present() {}
-    virtual void record_dmabuf_present() {}
+    virtual void record_egl_present(bool /*window_image*/) {}
     using FrameCommitListener = std::function<void(uint64_t frame_id)>;
     virtual void set_frame_commit_listener(FrameCommitListener listener) { (void)listener; }
     using PointerIconListener = std::function<void(int32_t pointer_icon_type)>;

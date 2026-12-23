@@ -42,6 +42,12 @@ struct PhysEglFns {
     EGLint (*dupNativeFenceFDANDROID)(void*, void*) = nullptr;
 };
 
+// Attach a physical EGL fence to an immutable buffer. RenderThread and SDL
+// can enqueue a display-local wait. CPU access uses a client wait.
+void attach_image_fence(ahb::Buffer* buffer, const PhysEglFns& egl, EGLDisplay display,
+                        const std::shared_ptr<void>& fence,
+                        std::shared_ptr<void> event = {});
+
 // One per window. Only the current EGL owner may swap its pbuffer.
 // The private context isolates all GL state and errors from the application.
 class GlesFrameCopier {
@@ -63,6 +69,9 @@ private:
     EGLContext context_ = nullptr;
     bool failed_ = false;
     bool use_fence_ = false;
+#ifdef __APPLE__
+    bool cross_display_ = false;
+#endif
 };
 
 }  // namespace artlet::gfx

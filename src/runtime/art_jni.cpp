@@ -946,6 +946,27 @@ void on_metal_frame(void* texture, void* ready, uint64_t number, void* userdata)
     cap->frame_number = number;
 }
 #elif defined(__linux__)
+int32_t on_egl_frame(void* display, void* image, void* sync, int32_t width, int32_t height,
+                     uint64_t number, void* userdata) {
+    auto* cap = static_cast<GpuSurfaceFrameCapture*>(userdata);
+    if (!cap || !image || display != gfx::WindowImage::sdl_display.load() ||
+        width <= 0 || height <= 0) return 0;
+    auto snapshot = std::make_shared<gfx::WindowImage>();
+    snapshot->display = display;
+    snapshot->width = width;
+    snapshot->height = height;
+    snapshot->buffer = gfx::HostEglLayer::instance().adopt_window_image(
+            display, image, sync, snapshot->width, snapshot->height);
+    if (!snapshot->buffer) return -1;
+    std::lock_guard lock(cap->mu);
+    cap->width = width;
+    cap->height = height;
+    cap->frame = {};
+    cap->frame.window_image = std::move(snapshot);
+    cap->frame_number = number;
+    return 1;
+}
+
 int32_t on_dmabuf_frame(int dmabuf_fd,
                         int sync_fd,
                         int32_t width,
@@ -1002,7 +1023,9 @@ jobject native_bridge_create_gpu_surface(JNIEnv* env, jclass, jint width, jint h
     }
 #elif defined(__linux__)
     const char* disabled = std::getenv("ARTLET_DISABLE_DMABUF");
-    if ((!disabled || std::strcmp(disabled, "1") != 0) && gfx::DmaBufFrame::window_compatible() &&
+    if (gfx::WindowImage::sdl_display.load()) {
+        b->hwui_bridge().set_egl_callback(surf_id, on_egl_frame);
+    } else if ((!disabled || std::strcmp(disabled, "1") != 0) && gfx::DmaBufFrame::window_compatible() &&
         gfx::DmaBufFrame::supported()) {
         b->hwui_bridge().set_dmabuf_callback(surf_id, on_dmabuf_frame,
             [](auto... args) { on_dmabuf_frame(args...); });

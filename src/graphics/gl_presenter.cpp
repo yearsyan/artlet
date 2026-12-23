@@ -352,8 +352,8 @@ public:
         return true;
     }
 
-    bool present(const std::shared_ptr<const DmaBufFrame>& frame) override {
-        if (!frame || !frame->valid()) return false;
+    bool present(const SharedFrame& frame) override {
+        if (!frame.is_egl()) return false;
 
         SDL_FlushRenderer(renderer_);
         int out_w = 0, out_h = 0;
@@ -361,7 +361,7 @@ public:
             return false;
         }
 
-        EGLImageKHR img = import_dmabuf(*frame);
+        EGLImageKHR img = import_frame(frame);
         if (img == EGL_NO_IMAGE_KHR) return false;
 
         {
@@ -384,7 +384,7 @@ public:
             gl_.glClear(GL_COLOR_BUFFER_BIT);
 
             const CoverRectF fit = compute_fit_dst_rect(
-                frame->width(), frame->height(), static_cast<uint32_t>(out_w),
+                frame.egl_width(), frame.egl_height(), static_cast<uint32_t>(out_w),
                 static_cast<uint32_t>(out_h));
             const GLint vx = static_cast<GLint>(std::lround(fit.x));
             const GLint vw = static_cast<GLint>(std::lround(fit.w));
@@ -399,24 +399,24 @@ public:
             gl_.glDeleteTextures(1, &tex);
             draw_overlay(out_w, out_h);
         }
-        gl_.eglDestroyImageKHR(dpy_, img);
+        if (!frame.window_image) gl_.eglDestroyImageKHR(dpy_, img);
         return SDL_RenderPresent(renderer_);
     }
 
-    bool capture_resize_snapshot(const std::shared_ptr<const DmaBufFrame>& frame,
+    bool capture_resize_snapshot(const SharedFrame& frame,
                                  uint32_t* out_src_w,
                                  uint32_t* out_src_h,
                                  uint32_t* out_blur_w,
                                  uint32_t* out_blur_h) override {
-        if (!frame || !frame->valid()) return false;
+        if (!frame.is_egl()) return false;
         SDL_FlushRenderer(renderer_);
 
-        EGLImageKHR img = import_dmabuf(*frame);
+        EGLImageKHR img = import_frame(frame);
         if (img == EGL_NO_IMAGE_KHR) return false;
 
         clear_resize_snapshot();
-        const uint32_t sw = frame->width();
-        const uint32_t sh = frame->height();
+        const uint32_t sw = frame.egl_width();
+        const uint32_t sh = frame.egl_height();
         const uint32_t bw = std::max<uint32_t>(32u, sw / 4u);
         const uint32_t bh = std::max<uint32_t>(32u, sh / 4u);
 
@@ -454,7 +454,7 @@ public:
             gl_.glDeleteTextures(1, &ping_tex);
             gl_.glDeleteTextures(1, &imported_tex);
         }
-        gl_.eglDestroyImageKHR(dpy_, img);
+        if (!frame.window_image) gl_.eglDestroyImageKHR(dpy_, img);
 
         sharp_w_ = sw;
         sharp_h_ = sh;
@@ -481,7 +481,7 @@ public:
         sharp_w_ = sharp_h_ = blur_w_ = blur_h_ = 0;
     }
 
-    bool present_transition(const std::shared_ptr<const DmaBufFrame>& live_frame,
+    bool present_transition(const SharedFrame& live_frame,
                             const GlTransitionParams& params) override {
         if (!has_resize_snapshot()) return false;
         SDL_FlushRenderer(renderer_);
@@ -492,8 +492,9 @@ public:
 
         EGLImageKHR live_img = EGL_NO_IMAGE_KHR;
         GLuint live_tex = 0;
-        if (params.show_new_frame && live_frame && live_frame->valid()) {
-            live_img = import_dmabuf(*live_frame);
+        if (params.show_new_frame && live_frame.is_egl()) {
+            live_img = import_frame(live_frame);
+            if (!live_img) return false;
         }
 
         {
@@ -550,7 +551,7 @@ public:
 
                     gl_.glDisable(GL_BLEND);
                     const CoverRectF fit = compute_fit_dst_rect(
-                        live_frame->width(), live_frame->height(),
+                        live_frame.egl_width(), live_frame.egl_height(),
                         static_cast<uint32_t>(out_w), static_cast<uint32_t>(out_h));
                     const GLint vx = static_cast<GLint>(std::lround(fit.x));
                     const GLint vw = static_cast<GLint>(std::lround(fit.w));
@@ -572,7 +573,7 @@ public:
             draw_overlay(out_w, out_h);
         }
         if (live_img != EGL_NO_IMAGE_KHR) {
-            gl_.eglDestroyImageKHR(dpy_, live_img);
+            if (!live_frame.window_image) gl_.eglDestroyImageKHR(dpy_, live_img);
         }
         return SDL_RenderPresent(renderer_);
     }
@@ -644,7 +645,14 @@ private:
         return frame.wait_until_ready(500);
     }
 
-    EGLImageKHR import_dmabuf(const DmaBufFrame& f) {
+    EGLImageKHR import_frame(const SharedFrame& frame) {
+        if (const auto& image = frame.window_image) {
+            if (image->display != dpy_ ||
+                ahb::acquire_image(image->buffer.get()) == ahb::AcquireResult::Failed)
+                return EGL_NO_IMAGE_KHR;
+            return ahb::pending_image(image->buffer.get());
+        }
+        const auto& f = *frame.dmabuf;
         if (!wait_for_frame(f)) return EGL_NO_IMAGE_KHR;
         EGLint attrs[20];
         int k = 0;
@@ -763,7 +771,8 @@ std::unique_ptr<GlPresenter> GlPresenter::create(SDL_Window* /*window*/, SDL_Ren
         return nullptr;
     }
     const char* exts = fns.eglQueryString(dpy, EGL_EXTENSIONS);
-    if (!exts || std::strstr(exts, "EGL_EXT_image_dma_buf_import") == nullptr) {
+    if (!exts || (dpy != WindowImage::sdl_display.load() &&
+                  !std::strstr(exts, "EGL_EXT_image_dma_buf_import"))) {
         return nullptr;
     }
     if (std::strstr(exts, "EGL_ANDROID_native_fence_sync") &&

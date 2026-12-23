@@ -127,13 +127,15 @@ struct Buffer {
     // Retain it through the lifetime of the corresponding HWUI image.
     mutable std::shared_ptr<void> producer_image;
     mutable std::shared_ptr<void> image;
-    mutable std::function<bool()> acquire_wait;
+    mutable AcquireWait acquire_wait;
 
-    bool ready_locked() const {
-        if (!acquire_wait) return true;
-        if (!acquire_wait()) return false;
-        acquire_wait = {};
-        return true;
+    AcquireResult wait_locked(bool gpu) const {
+        if (!acquire_wait) return AcquireResult::Ready;
+        auto result = acquire_wait(gpu);
+        // A server wait orders only the current queue. Other contexts and CPU
+        // snapshots may still need the original fence.
+        if (result == AcquireResult::Ready) acquire_wait = {};
+        return result;
     }
 
     bool transfer(bool upload) const {
@@ -142,7 +144,7 @@ struct Buffer {
     }
 
     bool download() const {
-        if (!ready_locked()) return false;
+        if (wait_locked(false) == AcquireResult::Failed) return false;
         // Only internal GPU snapshots can arrive without a CPU mapping.
         // Allocate one on demand if a software canvas needs to read the layer.
         if (!pixels) {
@@ -250,8 +252,13 @@ Buffer* adopt_image(uint32_t width, uint32_t height, std::shared_ptr<void> image
     return b;
 }
 
-void set_acquire_wait(Buffer* b, std::function<bool()> wait) {
+void set_acquire_wait(Buffer* b, AcquireWait wait) {
     b->acquire_wait = std::move(wait);
+}
+
+bool has_acquire_wait(const Buffer* b) {
+    std::lock_guard guard(b->mu);
+    return static_cast<bool>(b->acquire_wait);
 }
 
 bool has_gpu_image(const Buffer* b) {
@@ -263,7 +270,19 @@ bool has_gpu_image(const Buffer* b) {
 void* gpu_image(const Buffer* b) {
     if (!b) return nullptr;
     std::lock_guard guard(b->mu);
-    return b->ready_locked() ? b->image.get() : nullptr;
+    return b->wait_locked(false) == AcquireResult::Ready ? b->image.get() : nullptr;
+}
+
+void* pending_image(const Buffer* b) {
+    if (!b) return nullptr;
+    std::lock_guard guard(b->mu);
+    return b->image.get();
+}
+
+AcquireResult acquire_image(const Buffer* b, bool gpu) {
+    if (!b) return AcquireResult::Failed;
+    std::lock_guard guard(b->mu);
+    return b->wait_locked(gpu);
 }
 
 void acquire(Buffer* b) {

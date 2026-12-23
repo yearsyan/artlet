@@ -360,7 +360,7 @@ bool HostEglLayer::ensure_physical_display_locked() {
     }
 #endif
     const char* client_exts = fns_->queryString(nullptr, kEglExtensions);
-    if (client_exts && std::strstr(client_exts, "EGL_MESA_platform_surfaceless") &&
+    if (!phys_display_ && client_exts && std::strstr(client_exts, "EGL_MESA_platform_surfaceless") &&
         fns_->getPlatformDisplayEXT) {
         phys_display_ =
             fns_->getPlatformDisplayEXT(kEglPlatformSurfacelessMesa, nullptr, nullptr);
@@ -2025,6 +2025,31 @@ std::shared_ptr<ahb::Buffer> HostEglLayer::native_buffer(EGLImage image) const {
     return it == buffer_images_.end() ? nullptr : it->second;
 }
 
+bool HostEglLayer::use_window_display(EGLDisplay display) {
+    std::lock_guard guard(mu_);
+    if (!display || (phys_loaded_ && phys_display_ != display)) return false;
+    phys_display_ = display;
+    return ensure_physical_display_locked() && fns_->destroyImageKHR &&
+           fns_->destroySyncKHR && fns_->clientWaitSyncKHR;
+}
+
+std::shared_ptr<ahb::Buffer> HostEglLayer::adopt_window_image(
+        EGLDisplay display, EGLImage image, EGLSync sync, uint32_t width, uint32_t height) {
+    // The window display was selected at startup. Consume both handles
+    // even if wrapping the image fails and HWUI must publish RGBA instead.
+    auto ref = std::shared_ptr<void>(image, [display, destroy = fns_->destroyImageKHR](void* p) {
+        destroy(display, p);
+    });
+    auto* buffer = ahb::adopt_image(width, height, std::move(ref));
+    if (sync) {
+        auto ready = std::shared_ptr<void>(sync, [display, destroy = fns_->destroySyncKHR](void* p) {
+            destroy(display, p);
+        });
+        if (buffer) attach_image_fence(buffer, *fns_, display, ready);
+    }
+    return {buffer, ahb::release};
+}
+
 std::shared_ptr<void> HostEglLayer::import_buffer_image(const ahb::ExternalImage& source) {
     std::lock_guard guard(mu_);
     if (!ensure_physical_display_locked() || !fns_->createImageKHR || !fns_->destroyImageKHR)
@@ -2053,6 +2078,51 @@ std::shared_ptr<void> HostEglLayer::import_buffer_image(const ahb::ExternalImage
     if (!image) return {};
     return {image, [dpy, destroy = fns_->destroyImageKHR](void* value) { destroy(dpy, value); }};
 }
+
+bool HostEglLayer::ensure_transfer_context_locked(EGLConfig config) {
+    auto& egl = *fns_;
+    const auto dpy = phys_display_;
+    if (!transfer_context_) {
+#ifdef __APPLE__
+        // Metal storage can be private. Download through an ES3 pack buffer.
+        const EGLint attrs[] = {kEglContextClientVersion, 3, kEglNone};
+#else
+        const EGLint attrs[] = {kEglContextClientVersion, 2, kEglNone};
+#endif
+        transfer_context_ = egl.createContext(dpy, config, nullptr, attrs);
+        if (!transfer_context_) return false;
+    }
+    if (!transfer_surface_) {
+        const EGLint attrs[] = {kEglWidth, 1, kEglHeight, 1, kEglNone};
+        transfer_surface_ = egl.createPbufferSurface(dpy, config, attrs);
+        if (!transfer_surface_) return false;
+    }
+    return true;
+}
+
+#ifdef __APPLE__
+// ANGLE's Metal client wait needs a current context on the producer
+// display. A legacy drawable may acquire from the UI thread without one.
+bool HostEglLayer::wait_image_fence(EGLDisplay dpy, EGLSync fence) {
+    std::lock_guard transfer(transfer_mu_);
+    EGLConfig config;
+    {
+        std::lock_guard guard(mu_);
+        if (!phys_ready_ || phys_display_ != dpy || configs_.empty()) return false;
+        config = configs_.front().phys_config;
+    }
+    if (!ensure_transfer_context_locked(config)) return false;
+    auto& egl = *fns_;
+    const auto prev = egl.getCurrentContext();
+    const auto display = egl.getCurrentDisplay();
+    const auto draw = egl.getCurrentSurface(kEglDraw);
+    const auto read = egl.getCurrentSurface(kEglRead);
+    if (!egl.makeCurrent(dpy, transfer_surface_, transfer_surface_, transfer_context_)) return false;
+    constexpr EGLint kSatisfied = 0x30f6;
+    const bool ready = egl.clientWaitSyncKHR(dpy, fence, 0, ~EGLTime{0}) == kSatisfied;
+    return egl.makeCurrent(prev ? display : dpy, draw, read, prev) && ready;
+}
+#endif
 
 bool HostEglLayer::transfer_buffer(std::shared_ptr<void>& image, int width, int height,
                                    void* pixels, bool upload) {
@@ -2086,21 +2156,7 @@ bool HostEglLayer::transfer_buffer(std::shared_ptr<void>& image, int width, int 
         }
     }
 #endif
-    if (!transfer_context_) {
-#ifdef __APPLE__
-        // Metal storage can be private. Download through an ES3 pack buffer.
-        const EGLint attrs[] = {kEglContextClientVersion, 3, kEglNone};
-#else
-        const EGLint attrs[] = {kEglContextClientVersion, 2, kEglNone};
-#endif
-        transfer_context_ = egl.createContext(dpy, config, nullptr, attrs);
-        if (!transfer_context_) return false;
-    }
-    if (!transfer_surface_) {
-        const EGLint attrs[] = {kEglWidth, 1, kEglHeight, 1, kEglNone};
-        transfer_surface_ = egl.createPbufferSurface(dpy, config, attrs);
-        if (!transfer_surface_) return false;
-    }
+    if (!ensure_transfer_context_locked(config)) return false;
     const auto prev = egl.getCurrentContext();
     const auto display = egl.getCurrentDisplay();
     const auto draw = egl.getCurrentSurface(kEglDraw);

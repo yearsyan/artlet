@@ -347,7 +347,10 @@ static jboolean draw_buffer(JNIEnv* env, jclass, jobject canvas, jlong surface_i
     if (!field) return JNI_FALSE;
     auto* wrapper = reinterpret_cast<void*>(env->GetLongField(canvas, field));
     if (!wrapper) return JNI_FALSE;
-    auto* image = gfx::ahb::gpu_image(snap->hardware_buffer.get());
+    auto draw_async = hwui->raw_draw_with_acquire();
+    if (!draw_async && !HostSurfaceRegistry::instance().acquire_buffer(
+            snap->hardware_buffer.get(), false)) return JNI_FALSE;
+    auto* image = gfx::ahb::pending_image(snap->hardware_buffer.get());
 
     // The display list may survive both this frame and the Vulkan swapchain.
     struct Owner {
@@ -355,18 +358,22 @@ static jboolean draw_buffer(JNIEnv* env, jclass, jobject canvas, jlong surface_i
         std::shared_ptr<gfx::ahb::Buffer> buffer;
     };
     auto* owner = new Owner{static_cast<uint64_t>(surface_id), snap->hardware_buffer};
-    if (draw(wrapper, snap->width, snap->height, width, height, alpha, snap->opaque,
-             image, owner,
-             [](void* p) -> const void* {
-                 return gfx::HostSurfaceRegistry::instance().read_buffer_pixels(static_cast<Owner*>(p)->buffer.get());
-             },
-             [](void* p) { delete static_cast<Owner*>(p); },
-             [](void* p, int32_t result) {
-                 HostSurfaceRegistry::instance().record_buffer_draw(
-                     static_cast<Owner*>(p)->surface, result);
-             })) {
-        return JNI_TRUE;
-    }
+    auto pixels = [](void* p) -> const void* {
+        return HostSurfaceRegistry::instance().read_buffer_pixels(static_cast<Owner*>(p)->buffer.get());
+    };
+    auto release = [](void* p) { delete static_cast<Owner*>(p); };
+    auto sampled = [](void* p, int32_t result) {
+        HostSurfaceRegistry::instance().record_buffer_draw(static_cast<Owner*>(p)->surface, result);
+    };
+    auto acquire = [](void* p) -> int32_t {
+        return HostSurfaceRegistry::instance().acquire_buffer(static_cast<Owner*>(p)->buffer.get(), true);
+    };
+    const auto accepted = draw_async
+            ? draw_async(wrapper, snap->width, snap->height, width, height, alpha, snap->opaque,
+                         image, owner, pixels, release, sampled, acquire)
+            : draw(wrapper, snap->width, snap->height, width, height, alpha, snap->opaque,
+                   image, owner, pixels, release, sampled);
+    if (accepted) return JNI_TRUE;
     delete owner;
     return JNI_FALSE;
 }
