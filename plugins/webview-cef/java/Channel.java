@@ -69,6 +69,15 @@ final class Channel {
 
     void binary(char opcode, String metadata, byte[] body, int... params) {
         if (stopped) return;
+        queue(encodeBinary(opcode, metadata, body, params));
+    }
+
+    boolean tryBinary(char opcode, String metadata, byte[] body, long waitMs, int... params) {
+        if (stopped || failed) return false;
+        return tryQueue(encodeBinary(opcode, metadata, body, params), waitMs);
+    }
+
+    private static byte[] encodeBinary(char opcode, String metadata, byte[] body, int... params) {
         byte[] json = metadata.getBytes(StandardCharsets.UTF_8);
         if (json.length > 256 * 1024) throw new IllegalArgumentException("WebView metadata too large");
         ByteBuffer packet = ByteBuffer.allocate(2 + 4 * params.length + json.length
@@ -77,7 +86,30 @@ final class Channel {
         for (int value : params) packet.putInt(value);
         packet.put(json).put((byte) 0);
         if (body != null) packet.put(body);
-        queue(packet.array());
+        return packet.array();
+    }
+
+    private boolean tryQueue(byte[] packet, long waitMs) {
+        boolean message = packet[0] == 'Y';
+        AtomicInteger bytes = message ? messageBytes : queuedBytes;
+        int limit = (message ? 64 : 32) * 1024 * 1024;
+        if (packet.length > limit) return false;
+        long deadline = waitMs > 0 ? System.nanoTime() + waitMs * 1_000_000L : 0L;
+        for (;;) {
+            if (stopped || failed) return false;
+            int current = bytes.get();
+            if (current <= limit - packet.length && bytes.compareAndSet(current, current + packet.length)) {
+                if (commands.offer(packet)) return true;
+                bytes.addAndGet(-packet.length);
+            }
+            if (waitMs <= 0 || System.nanoTime() >= deadline) return false;
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
     }
 
     private void queue(byte[] packet) {

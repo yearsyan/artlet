@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
@@ -9,6 +10,7 @@
 #include <filesystem>
 #include <mutex>
 #include <random>
+#include <string_view>
 #include <thread>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -101,6 +103,28 @@ private:
 
 bool web_url(const std::string& url) {
     return url.starts_with("https://") || url.starts_with("http://");
+}
+
+bool file_url(const std::string& url) {
+    return url.starts_with("file:///");
+}
+
+bool interceptable_url(const std::string& url) {
+    auto colon = url.find(':');
+    if (colon == std::string::npos || colon == 0) return false;
+    std::string_view scheme(url.data(), colon);
+    if (scheme == "http" || scheme == "https" || scheme == "file") return true;
+    if (scheme == "data" || scheme == "blob" || scheme == "about" || scheme == "javascript"
+            || scheme == "chrome" || scheme == "chrome-extension" || scheme == "devtools"
+            || scheme == "view-source" || scheme == "filesystem" || scheme == "ws" || scheme == "wss") {
+        return false;
+    }
+    if (!std::isalpha(static_cast<unsigned char>(scheme[0]))) return false;
+    for (char c : scheme) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (!std::isalnum(uc) && c != '+' && c != '-' && c != '.') return false;
+    }
+    return true;
 }
 
 // CEF 156 may dereference the optional completion callback on cache eviction.
@@ -544,9 +568,14 @@ public:
         bool direct = main && !redirect && !gesture && !explicit_url_.empty()
                 && explicit_url_ == navigation::canonical(url);
         if (main) explicit_url_.clear();
+        int options = resource_options_.load();
+        bool intercept = (options & resources::kIntercept) != 0;
+        bool allow_file_from_file = (options & resources::kAllowFileFromFile) != 0;
         bool allowed = web_url(url) || url.starts_with("data:") || url == "about:blank"
-                || url.starts_with(assets::prefix);
+                || (url.starts_with(assets::prefix) && (main || allow_file_from_file))
+                || (file_url(url) && (document_.matches(request) || (intercept && (main || allow_file_from_file))));
         auto info = navigation::details(url, main, gesture, redirect, request);
+        info->SetBool("internal", allowed);
         int transition = request->GetTransitionType();
         bool history = (transition & TT_FORWARD_BACK_FLAG) || (transition & TT_SOURCE_MASK) == TT_RELOAD;
         if (!direct && !history && request->GetMethod() != "POST" && url != "about:blank"
@@ -575,18 +604,33 @@ public:
 
     ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                                      CefRefPtr<CefRequest> request, CefRefPtr<CefCallback> callback) override {
-        if (!web_url(request->GetURL().ToString()) || document_.matches(request)) return RV_CONTINUE;
-        main_load_.apply(request);
+        const uint64_t key = request->GetIdentifier();
+        if (blocked_file_requests_.erase(key)) return RV_CANCEL;
+        const auto url = request->GetURL().ToString();
+        if (!interceptable_url(url) || document_.matches(request)) return RV_CONTINUE;
         int options = resource_options_.load();
-        if ((options & resources::kBlockImages) && request->GetResourceType() == RT_IMAGE) return RV_CANCEL;
-        if (options & resources::kNoCache) {
-            request->SetFlags((request->GetFlags() & ~UR_FLAG_ONLY_FROM_CACHE)
-                              | UR_FLAG_SKIP_CACHE | UR_FLAG_DISABLE_CACHE);
-        } else if (options & resources::kCacheOnly) {
-            request->SetFlags((request->GetFlags() & ~(UR_FLAG_SKIP_CACHE | UR_FLAG_DISABLE_CACHE))
-                              | UR_FLAG_ONLY_FROM_CACHE);
+        // Match Android WebView: packaged APK assets bypass shouldInterceptRequest
+        // while still emitting onLoadResource notifications when requested.
+        if (url.starts_with(assets::prefix)) {
+            if ((options & resources::kNotifyLoad) && !interceptions_.isRedirect(key)) {
+                auto info = navigation::details(request->GetURL(),
+                        request->GetResourceType() == RT_MAIN_FRAME, false, false, request);
+                out_.post("R" + navigation::encode(info));
+            }
+            return RV_CONTINUE;
         }
-        uint64_t key = request->GetIdentifier();
+        const bool is_web = web_url(url);
+        if (is_web) main_load_.apply(request);
+        if (is_web) {
+            if ((options & resources::kBlockImages) && request->GetResourceType() == RT_IMAGE) return RV_CANCEL;
+            if (options & resources::kNoCache) {
+                request->SetFlags((request->GetFlags() & ~UR_FLAG_ONLY_FROM_CACHE)
+                                  | UR_FLAG_SKIP_CACHE | UR_FLAG_DISABLE_CACHE);
+            } else if (options & resources::kCacheOnly) {
+                request->SetFlags((request->GetFlags() & ~(UR_FLAG_SKIP_CACHE | UR_FLAG_DISABLE_CACHE))
+                                  | UR_FLAG_ONLY_FROM_CACHE);
+            }
+        }
         if (!(options & (resources::kIntercept | resources::kNotifyLoad))
                 || interceptions_.isRedirect(key)) return RV_CONTINUE;
         auto info = navigation::details(request->GetURL(), request->GetResourceType() == RT_MAIN_FRAME,
@@ -613,8 +657,10 @@ public:
     void OnResourceLoadComplete(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                                 CefRefPtr<CefRequest> request, CefRefPtr<CefResponse> response,
                                 URLRequestStatus status, int64_t) override {
-        main_load_.completed(request->GetIdentifier());
-        interceptions_.completed(request->GetIdentifier());
+        const uint64_t key = request->GetIdentifier();
+        blocked_file_requests_.erase(key);
+        main_load_.completed(key);
+        interceptions_.completed(key);
         // Main-frame network errors come from OnLoadError. HTTP failures,
         // including those on subresources, are valid HTTP responses.
         if (status == UR_CANCELED || !response || response->GetError() == ERR_ABORTED) return;
@@ -640,11 +686,27 @@ public:
 
     CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
             CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request,
-            bool, bool, const CefString&, bool& disable_default_handling) override {
+            bool is_navigation, bool, const CefString& request_initiator,
+            bool& disable_default_handling) override {
         // This callback runs on the IO thread, including for subresources.
         const auto url = request->GetURL().ToString();
         if (url.starts_with("file:") || (!online_ && web_url(url))) {
             disable_default_handling = true;
+        }
+        if (url.starts_with("file:") && !is_navigation) {
+            const auto init = request_initiator.ToString();
+            const bool allow_file_from_file = (resource_options_.load() & resources::kAllowFileFromFile) != 0;
+            if (!init.empty() && init != "null" && !init.starts_with("file:")) {
+                blocked_file_requests_.insert(request->GetIdentifier());
+            } else if (!allow_file_from_file) {
+                const auto type = request->GetResourceType();
+                const bool cors_or_data = type == RT_XHR || type == RT_WORKER
+                        || type == RT_SHARED_WORKER || type == RT_SERVICE_WORKER
+                        || type == RT_PREFETCH || type == RT_PING || type == RT_CSP_REPORT
+                        || !request->GetHeaderByName("Origin").empty()
+                        || request->GetHeaderByName("Sec-Fetch-Mode") == "cors";
+                if (cors_or_data) blocked_file_requests_.insert(request->GetIdentifier());
+            }
         }
         return this;
     }
@@ -652,9 +714,9 @@ public:
     CefRefPtr<CefResourceHandler> GetResourceHandler(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                                                      CefRefPtr<CefRequest> request) override {
         if (auto document = document_.take(request)) return document;
-        if (auto response = interceptions_.take(request->GetIdentifier())) return response;
         if (!apk_.empty() && request->GetURL().ToString().starts_with(assets::prefix))
             return new assets::Resource(apk_);
+        if (auto response = interceptions_.take(request->GetIdentifier())) return response;
         return nullptr;
     }
 
@@ -918,12 +980,15 @@ private:
                 main_load_.set();
                 auto sep = op == 'D' ? data.find('\0', 1) : std::string::npos;
                 auto url = data.substr(1, sep - 1);
+                bool intercept_file = file_url(url)
+                        && (op == 'D' || (resource_options_.load() & resources::kIntercept));
                 if (!web_url(url) && !url.starts_with("data:") && url != "about:blank"
-                        && !url.starts_with(assets::prefix)) break;
+                        && !url.starts_with(assets::prefix) && !intercept_file) break;
                 explicit_url_ = navigation::canonical(url);
                 document_.set();
                 if (op == 'D') {
-                    if (!web_url(url) || explicit_url_.empty() || sep == std::string::npos) break;
+                    if ((!web_url(url) && !file_url(url)) || explicit_url_.empty()
+                            || sep == std::string::npos) break;
                     auto body = data.find('\0', sep + 1);
                     if (body == std::string::npos) break;
                     document_.set(explicit_url_, new navigation::Document(
@@ -1094,6 +1159,7 @@ private:
     navigation::PendingDocument document_;
     resources::MainRequest main_load_;
     resources::Interceptions interceptions_;
+    std::set<uint64_t> blocked_file_requests_;
     std::atomic<int> resource_options_{0};
     navigation::Decisions decisions_;
     navigation::Fields main_request_;
@@ -1123,7 +1189,9 @@ int RunBrowser(int argc, char** argv) {
     close(wire::kChildFd);
     std::string path;
     if (!wire::read(fd, path) || path.size() < 2) return 1;
-    bool gesture = path.front() != 0;
+    const unsigned char startup_flags = static_cast<unsigned char>(path.front());
+    bool gesture = (startup_flags & 1u) != 0;
+    bool mock_keychain = (startup_flags & 2u) != 0;
     path.erase(0, 1);
     int lock = lockProfile(path);
     if (lock < 0) {
@@ -1135,7 +1203,7 @@ int RunBrowser(int argc, char** argv) {
     settings.log_severity = LOGSEVERITY_DISABLE;
     CefString(&settings.root_cache_path) = path;
     CefString(&settings.cache_path) = path;
-    CefRefPtr<Profile> app = new Profile(fd, lock, gesture);
+    CefRefPtr<Profile> app = new Profile(fd, lock, gesture, mock_keychain);
     bool initialized = CefInitialize(args, settings, app, nullptr);
     if (initialized) CefRunMessageLoop();
     app->stop();
