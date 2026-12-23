@@ -73,6 +73,22 @@ parent window can still use GPU layer composition. A CPU renderer, an older pack
 a SurfaceTexture consumer or a failed image copy uses the pixel path. Set
 `ARTLET_GLES_SHARING=0` to force that path independently of Vulkan.
 
+On Mesa D3D12, explicit LOD shadow comparisons can lose linear filtering.
+Artlet uses implicit sampling for literal level-zero `textureLod` calls on
+directly declared `sampler2DShadow` uniforms. This preserves filtering for
+single-level shadow maps. Implicit sampling can select a different mip
+level on multi-level maps. Set `ARTLET_D3D12_SHADOW_FILTER=0` to retain
+the original lookups.
+
+On Mesa D3D12 23.2.x, the same shader pattern also selects pixel readback
+for window swaps in that EGL context. This is a compatibility heuristic.
+During testing on 23.2.1, parts of multi-pass 3D scenes disappeared
+intermittently with shared presentation, even with the filter change
+disabled. The failure was visible in the guest framebuffer before
+composition. Pixel swaps avoided the failure in the tested scenes at
+the cost of a full frame readback. Set `ARTLET_GLES_SHARING=1` to try
+shared presentation explicitly. Other contexts can still share images.
+
 On macOS the ANGLE Vulkan backend also needs image export and a direct MoltenVK
 driver exposing the legacy `vkGetMTLTextureMVK` entry point for cross-display
 sharing. A compatible driver queue and ANGLE Metal shared event support allow

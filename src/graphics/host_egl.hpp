@@ -253,6 +253,7 @@ public:
                          void* pixels, bool upload);
     int32_t current_context_client_version() const;
     void* current_logical_context() const;
+    void prefer_pixel_swaps();
 
     HostEglStats stats() const;
     void notify_shutdown();

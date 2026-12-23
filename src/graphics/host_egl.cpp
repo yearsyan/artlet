@@ -230,6 +230,7 @@ struct HostEglLayer::ContextRecord {
     EGLint config_id = 0;
     EGLint client_version = 2;
     EGLenum client_api = kEglOpenglEsApi;
+    bool prefer_pixels = false;
     uint32_t bound_threads = 0;
     bool pending_destroy = false;
 };
@@ -1629,7 +1630,7 @@ EGLBoolean HostEglLayer::egl_swap_buffers(EGLDisplay dpy, EGLSurface surface) {
         phys_dpy = phys_display_;
         swap_interval = surf.swap_interval;
         pacing = surf.pacing;
-        copier = surf.copier;
+        if (!cit->second->prefer_pixels) copier = surf.copier;
 
         if (st.current_read != surface && st.current_read != nullptr) {
             auto rit = surfaces_.find(st.current_read);
@@ -2248,6 +2249,15 @@ int32_t HostEglLayer::current_context_client_version() const {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = contexts_.find(st.current_context);
     return (it != contexts_.end() && it->second) ? it->second->client_version : 0;
+}
+
+void HostEglLayer::prefer_pixel_swaps() {
+    if (std::getenv("ARTLET_GLES_SHARING")) return;
+    std::lock_guard lock(mu_);
+    const auto it = contexts_.find(tls().current_context);
+    if (it == contexts_.end() || it->second->prefer_pixels) return;
+    it->second->prefer_pixels = true;
+    std::fprintf(stderr, "[Artlet][GLES] Mesa D3D12 shadow rendering: using pixel swaps for this context\n");
 }
 
 void* HostEglLayer::current_logical_context() const {

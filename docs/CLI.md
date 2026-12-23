@@ -283,7 +283,7 @@ These variables tune host rendering, framework loading, storage, and guest execu
 | `ARTLET_FRAMEWORK_JAR` | All | File path | `<exe_dir>/artlet-framework.jar` | Override path to `artlet-framework.jar` (checked before `ARTLET_FRAMEWORK_DEX`). Listed by `artlet doctor`. |
 | `ARTLET_FRAMEWORK_DEX` | All | File path | `<exe_dir>/artlet-framework.dex` | Override path to a standalone framework DEX file. Listed by `artlet doctor`. |
 | `ARTLET_ANGLE_BACKEND` | macOS | `vulkan \| metal` | `metal` (auto-switches to `vulkan` for GLES 3.1+ requests) | Override guest ANGLE backend selection on macOS (`vulkan` uses MoltenVK via `VK_DRIVER_FILES` / `VK_ICD_FILENAMES`, falling back to Homebrew's `MoltenVK_icd.json`). Listed by `artlet doctor`. |
-| `ARTLET_GLES_SHARING` | Linux, macOS | `0 \| 1` | `1` | Allow [GLES SurfaceView frames](COMPATIBILITY.md#guest-gles) to use the HWUI buffer drawable. Set to `0` to force pixel readback and Bitmap composition. |
+| `ARTLET_GLES_SHARING` | Linux, macOS | `0 \| 1` | unset | Share eligible [GLES SurfaceView frames](COMPATIBILITY.md#guest-gles) with HWUI by default. Set to `0` to force pixel readback, or `1` to opt out of the Mesa D3D12 23.2 shadow rendering workaround. |
 | `ARTLET_VULKAN_SHARING` | Linux, macOS | `0 \| 1` | `1` | Allow Vulkan SurfaceView frames to use the HWUI buffer drawable. Set to `0` to force pixel readback and Bitmap composition. |
 | `ARTLET_RESIZE_BLUR` | All (SDL) | `1\|true\|on` / `0\|false\|off` | `1` (interactive), `0` (test/dummy driver) | Enable or disable the blurred cross-fade transition during live `freeform` window resizing. Listed by `artlet doctor`. |
 | `ARTLET_ANIMATOR_DURATION_SCALE` | All | Non-negative float (e.g. `1.0`) | `0.0` | Set Android `Settings.Global.ANIMATOR_DURATION_SCALE`. Defaults to `0.0` for deterministic UI/CI runs; set `1.0` to observe real `ValueAnimator` / ripple animations. |
@@ -293,6 +293,7 @@ These variables tune host rendering, framework loading, storage, and guest execu
 | `ARTLET_DISABLE_IOSURFACE` | macOS | `1` disables | enabled | Disable zero-copy `IOSurface` Metal frame sharing and fall back to CPU readback. |
 | `ARTLET_DISABLE_DMABUF` | Linux | `1` disables | enabled | Disable both Linux GPU presentation paths and use the RGBA callback. |
 | `ARTLET_EGL_PRESENT` | Linux | `0 \| 1` | `1` | Allow [display-local EGLImage presentation](COMPATIBILITY.md#shared-graphics-buffers) when DMA-BUF export is unavailable. Set to `0` to disable this fallback. |
+| `ARTLET_D3D12_SHADOW_FILTER` | Linux | `0 \| 1` | `1` | Use implicit sampling for [level-zero shadow comparisons](COMPATIBILITY.md#guest-gles) on Mesa D3D12. |
 | `ARTLET_DISABLE_METAL_PRELINK` | macOS | `1` disables | enabled | Disable asynchronous Skia Metal shader pre-linking in the Darwin Runtime Pack. |
 | `ARTLET_WAIT_FOR_METAL` | macOS | `1` enables | disabled | Block frame commit until the Metal GPU command buffer completes (benchmarking control). |
 | `ARTLET_WAIT_FOR_DMABUF` | Linux | `1` enables | disabled | Block frame commit until `DMA-BUF` GPU rendering completes (benchmarking control). |
