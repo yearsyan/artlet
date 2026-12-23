@@ -178,6 +178,10 @@ final class CefEngine implements WebEngine, Channel.Listener, View.OnAttachState
         return address != null && (address.startsWith("https://") || address.startsWith("http://"));
     }
 
+    private static boolean fileUrl(String address) {
+        return address != null && address.startsWith("file:///");
+    }
+
     @Override public boolean load(Request r) {
         if (closed) return false;
         boolean custom = r.kind == Kind.POST || WebResources.hasHeaders(r.headers);
@@ -190,10 +194,10 @@ final class CefEngine implements WebEngine, Channel.Listener, View.OnAttachState
         }
         if (r.kind == Kind.DATA || r.kind == Kind.DATA_WITH_BASE_URL) {
             if (r.data == null) return false;
-            String type = r.mimeType == null ? "text/html" : r.mimeType;
+            String type = (r.mimeType == null || r.mimeType.isEmpty()) ? "text/html" : r.mimeType;
             if (!type.matches("[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+")) return false;
-            if (r.kind == Kind.DATA_WITH_BASE_URL && web(r.url)
-                    && Uri.parse(r.url).getHost() != null && r.url.indexOf('\0') < 0) {
+            if (r.kind == Kind.DATA_WITH_BASE_URL && r.url != null && r.url.indexOf('\0') < 0
+                    && ((web(r.url) && Uri.parse(r.url).getHost() != null) || fileUrl(r.url))) {
                 // Android treats the body as literal text for a non-data base.
                 // Respond in memory to this main-frame request, preserving the
                 // origin, relative resources, referrer and same-origin policy.
@@ -206,7 +210,8 @@ final class CefEngine implements WebEngine, Channel.Listener, View.OnAttachState
                 address = "data:" + type + ";charset=utf-8;base64," + data;
             }
         } else if (!web(address) && !"about:blank".equals(address)
-                && (address == null || !address.startsWith("file:///android_asset/"))) {
+                && (address == null || (!address.startsWith("file:///android_asset/")
+                        && !(fileUrl(address) && WebResources.intercepts(view))))) {
             if (address == null) return false;
             return reject(address, WebViewClient.ERROR_UNSUPPORTED_SCHEME, "Unsupported URL scheme");
         }
@@ -343,6 +348,8 @@ final class CefEngine implements WebEngine, Channel.Listener, View.OnAttachState
 
     @Override public void go(int steps) {
         if (channel == null || !canGo(steps) || steps == 0) return;
+        customLoad = null;
+        document = null;
         if (steps == -1 || steps == 1) channel.post(steps == -1 ? 'B' : 'N');
         else channel.post('g', history.target(steps).getId());
     }
@@ -465,8 +472,9 @@ final class CefEngine implements WebEngine, Channel.Listener, View.OnAttachState
                 forward = data.get() != 0;
                 break;
             case 'o':
-                // Never transfer an app's headers or POST data to a link or redirect.
+                // Never transfer an app's headers, POST data, or inline document to a link or redirect.
                 customLoad = null;
+                document = null;
                 ++submission;
                 if (data.hasRemaining()) original = text(data);
                 break;
