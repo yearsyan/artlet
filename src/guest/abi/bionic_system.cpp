@@ -2,6 +2,7 @@
 #include "guest/abi/bionic_pipe.hpp"
 #include "guest/abi/bionic_files.hpp"
 #include "guest/abi/bionic_timer.hpp"
+#include "guest/proc_maps.hpp"
 
 #include "platform/process_metrics.hpp"
 #include "platform/virtual_files.hpp"
@@ -86,13 +87,13 @@ long scheduler(uint64_t op, int tid, int requested, void* out) {
 long config(int name) {
     // Bionic bits/sysconf.h values are not host enum values.
     switch (name) {
-        case 0x27: case 0x28: return getpagesize();
+        case 0x27: case 0x28: return long(procfs::guest_page_size());
         case 0x60: case 0x61: return threads::cpu_count();
         case 0x62: case 0x63: {
             const auto memory = metrics::memory();
             const auto& kb = memory.kb;
             // bionic/libc/bionic/sysinfo.cpp counts free RAM plus buffers.
-            return (name == 0x62 ? kb[0] : kb[1] + kb[2]) * 1024 / getpagesize();
+            return (name == 0x62 ? kb[0] : kb[1] + kb[2]) * 1024 / long(procfs::guest_page_size());
         }
         case 0x0000: return ::sysconf(_SC_ARG_MAX);
         case 0x0001: return ::sysconf(_SC_BC_BASE_MAX);

@@ -1,5 +1,6 @@
 #include "platform/app_paths.hpp"
 #include "guest/elf/apk_elf_source.hpp"
+#include "guest/proc_maps.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -279,7 +280,8 @@ bool split_apk_entry_spec(const std::string& spec, std::string* apk_path, std::s
 
 bool read_elf_fd(int fd, int64_t offset, ElfSourceBlob* out, std::string* error, uint16_t machine) {
     auto fail = [&](const char* reason) { *error = reason; return false; };
-    if (offset < 0 || offset % getpagesize() != 0)
+    const int64_t align_page = static_cast<int64_t>(procfs::guest_page_size());
+    if (offset < 0 || offset % align_page != 0)
         return fail("android_dlopen_ext: invalid library_fd_offset (must be page aligned)");
     // Pin the open file description across VFS checks and pread. Never seek,
     // reopen by the supplied filename, or take ownership of the caller's fd.

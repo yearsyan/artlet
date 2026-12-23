@@ -4,6 +4,7 @@
 #include "platform/virtual_files.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
@@ -38,8 +39,49 @@ struct Paths {
 };
 std::recursive_mutex mu;
 std::map<uintptr_t, uintptr_t> reservations;
+std::map<uintptr_t, uintptr_t> physical_spans;
+std::atomic<bool> compat_4k_enabled{false};
+std::atomic<bool> compat_4k_frozen{false};
 Paths paths{"/data/app", {}, {}, {}, {}};
 Regions regions;
+
+void insert_span(std::map<uintptr_t, uintptr_t>& spans, uintptr_t start, uintptr_t end) {
+    if (start >= end) return;
+    auto it = spans.lower_bound(start);
+    if (it != spans.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second >= start) {
+            start = prev->first;
+            end = std::max(end, prev->second);
+            it = spans.erase(prev);
+        }
+    }
+    while (it != spans.end() && it->first <= end) {
+        end = std::max(end, it->second);
+        it = spans.erase(it);
+    }
+    spans.emplace_hint(it, start, end);
+}
+
+void erase_span(std::map<uintptr_t, uintptr_t>& spans, uintptr_t start, uintptr_t end) {
+    if (start >= end) return;
+    auto it = spans.lower_bound(start);
+    if (it != spans.begin() && std::prev(it)->second > start) {
+        --it;
+    }
+    while (it != spans.end() && it->first < end) {
+        const uintptr_t s = it->first;
+        const uintptr_t e = it->second;
+        it = spans.erase(it);
+        if (s < start) {
+            spans.emplace_hint(it, s, start);
+        }
+        if (e > end) {
+            spans.emplace_hint(it, end, e);
+            break;
+        }
+    }
+}
 
 uintptr_t up(uintptr_t value, size_t page) { return (value + page - 1) & ~(page - 1); }
 uintptr_t down(uintptr_t value, size_t page) { return value & ~(page - 1); }
@@ -159,7 +201,32 @@ void configure(std::string package, std::string apk, std::string data, std::stri
              pack.empty() ? "" : canonical(pack) + "/", "/data/user/0/" + package + "/"};
 }
 
+void configure_compat_4k_pages(bool enabled) {
+    if (compat_4k_frozen.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+#if defined(__APPLE__) && defined(__aarch64__)
+    const int raw_page = getpagesize();
+    const size_t host_page = raw_page > 0 ? static_cast<size_t>(raw_page) : 4096u;
+    compat_4k_enabled.store(enabled && host_page > 4096u, std::memory_order_release);
+#else
+    (void)enabled;
+    compat_4k_enabled.store(false, std::memory_order_release);
+#endif
+}
+
+bool compat_4k_pages() {
+    return compat_4k_enabled.load(std::memory_order_acquire);
+}
+
+size_t guest_page_size() {
+    if (compat_4k_pages()) return 4096u;
+    const int raw_page = getpagesize();
+    return raw_page > 0 ? static_cast<size_t>(raw_page) : 4096u;
+}
+
 size_t image_page_size(const GuestModule& mod) {
+    if (compat_4k_pages()) return 4096u;
     const int raw_page = getpagesize();
     const size_t host_page = raw_page > 0 ? static_cast<size_t>(raw_page) : 4096;
     if (host_page <= 4096) return host_page;
@@ -219,12 +286,14 @@ void publish(const std::shared_ptr<GuestModule>& mod, std::string_view abi) {
     }
 }
 
-void mapped(void* address, size_t length, int prot, int flags, int fd, off_t offset) {
+void mapped(void* address, size_t length, int prot, int flags, int fd, off_t offset,
+            size_t page_size) {
     if (!length || address == MAP_FAILED) return;
     // Metadata lookup must not change guest errno after a successful mmap.
     const int saved_errno = errno;
+    const size_t gran = page_size ? page_size : static_cast<size_t>(getpagesize());
     auto start = uintptr_t(address);
-    auto end = up(start + length, getpagesize());
+    auto end = up(start + length, gran);
     struct stat st{};
     char file[PATH_MAX]{};
     if (!(flags & MAP_ANONYMOUS) && fd >= 0 && fstat(fd, &st) == 0) {
@@ -289,9 +358,32 @@ void restore_reservation(void* address, size_t length) {
     mapped(address, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 }
 
-void unmapped(void* address, size_t length) {
+void unmapped(void* address, size_t length, size_t page_size) {
     std::lock_guard lock(mu);
-    erase(regions, uintptr_t(address), up(uintptr_t(address) + length, getpagesize()));
+    const size_t gran = page_size ? page_size : static_cast<size_t>(getpagesize());
+    erase(regions, uintptr_t(address), up(uintptr_t(address) + length, gran));
+}
+
+void set_anonymous_claimable(uintptr_t start, uintptr_t end, bool claimable) {
+    if (start >= end) return;
+    std::lock_guard lock(mu);
+    auto first = split(regions, start);
+    auto last = split(regions, end);
+    for (; first != last; ++first) {
+        if (!first->second.shared && first->second.inode == 0 && first->second.path.empty()) {
+            first->second.anonymous_private = claimable;
+        }
+    }
+}
+
+void owned_host_span_added(uintptr_t start, uintptr_t end) {
+    std::lock_guard lock(mu);
+    insert_span(physical_spans, start, end);
+}
+
+void owned_host_span_removed(uintptr_t start, uintptr_t end) {
+    std::lock_guard lock(mu);
+    erase_span(physical_spans, start, end);
 }
 
 void protected_range(void* address, size_t length, int prot, size_t page_size) {
@@ -347,12 +439,17 @@ static size_t resident_bytes(uintptr_t start, uintptr_t end) {
 std::string maps(MapFormat format) {
     Paths config;
     Regions guest, out;
+    std::map<uintptr_t, uintptr_t> owned_spans;
     {
         std::lock_guard lock(mu);
         config = paths;
         guest = regions;
+        owned_spans = physical_spans;
     }
     runtime_files(config, out);
+    for (const auto& [span_start, span_end] : owned_spans) {
+        erase(out, span_start, span_end);
+    }
     for (auto& [start, r] : guest) {
         erase(out, start, r.end);
         out.emplace(start, std::move(r));

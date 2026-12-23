@@ -2,10 +2,12 @@
 #include "guest/abi/bionic_callbacks.hpp"
 #include "guest/abi/guest_tls.hpp"
 #include "guest/libdl.hpp"
+#include "guest/proc_maps.hpp"
 #include "guest/abi/arm64_c11_threads.hpp"
 #include "guest/rewriter/platform.hpp"
 #include "guest/abi/bionic_mutex.hpp"
 #include "guest/abi/bionic_sem.hpp"
+#include "platform/pal.hpp"
 
 #include <pthread.h>
 #include <unistd.h>
@@ -233,6 +235,7 @@ int set_guest_tls_value(Rewriter& engine, unsigned k, uintptr_t val) {
 
 struct Attr {
     int detach;
+    bool has_guard;
     void* base;
     size_t size;
     size_t guard_size;
@@ -443,7 +446,12 @@ void install_threads(Rewriter& engine, Imports& imports) {
     });
 
     bind("pthread_attr_init", [](Registers& r, std::string&) {
-        *reinterpret_cast<Attr*>(r.x[0]) = {}; r.x[0] = 0; return true;
+        auto& a = *reinterpret_cast<Attr*>(r.x[0]);
+        a = {};
+        a.has_guard = true;
+        a.guard_size = procfs::guest_page_size();
+        r.x[0] = 0;
+        return true;
     });
     bind("pthread_attr_destroy", [](Registers& r, std::string&) { r.x[0] = 0; return true; });
     bind("pthread_attr_setstacksize", [](Registers& r, std::string&) {
@@ -492,8 +500,11 @@ void install_threads(Rewriter& engine, Imports& imports) {
     bind("pthread_getattr_np", [](Registers& r, std::string&) {
         auto thread = reinterpret_cast<pthread_t>(r.x[0]);
         auto& a = *reinterpret_cast<Attr*>(r.x[1]);
+        a = {};
         a.size = pthread_get_stacksize_np(thread);
         a.base = static_cast<char*>(pthread_get_stackaddr_np(thread)) - a.size;
+        a.has_guard = true;
+        a.guard_size = procfs::guest_page_size();
         r.x[0] = 0; return true;
     });
     bind("pthread_attr_getstack", [](Registers& r, std::string&) {
@@ -511,13 +522,15 @@ void install_threads(Rewriter& engine, Imports& imports) {
     });
     bind("pthread_attr_getguardsize", [](Registers& r, std::string&) {
         if (!r.x[0] || !r.x[1]) { r.x[0] = EINVAL; return true; }
-        const size_t g = reinterpret_cast<const Attr*>(r.x[0])->guard_size;
-        *reinterpret_cast<size_t*>(r.x[1]) = g ? g : 4096;
+        const auto& a = *reinterpret_cast<const Attr*>(r.x[0]);
+        *reinterpret_cast<size_t*>(r.x[1]) = a.has_guard ? a.guard_size : procfs::guest_page_size();
         r.x[0] = 0; return true;
     });
     bind("pthread_attr_setguardsize", [](Registers& r, std::string&) {
         if (!r.x[0]) { r.x[0] = EINVAL; return true; }
-        reinterpret_cast<Attr*>(r.x[0])->guard_size = r.x[1];
+        auto& a = *reinterpret_cast<Attr*>(r.x[0]);
+        a.has_guard = true;
+        a.guard_size = r.x[1];
         r.x[0] = 0; return true;
     });
     bind("pthread_attr_getinheritsched", [](Registers& r, std::string&) {
@@ -552,10 +565,35 @@ void install_threads(Rewriter& engine, Imports& imports) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         if (a && a->detach) pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        const size_t host_page = pal::page_size();
         size_t size = std::max<size_t>(a ? a->size : 0, 8u << 20);
-        pthread_attr_setstacksize(&attr, (size + 16383) & ~size_t(16383));
+        if (size > SIZE_MAX - (host_page - 1)) {
+            pthread_attr_destroy(&attr);
+            r.x[0] = EINVAL;
+            return true;
+        }
+        const size_t aligned_stack = (size + host_page - 1) & ~(host_page - 1);
+        int rc = pthread_attr_setstacksize(&attr, aligned_stack);
+        if (!rc && a && a->has_guard) {
+            size_t host_guard = 0;
+            if (a->guard_size > 0) {
+                if (a->guard_size > SIZE_MAX - (host_page - 1)) {
+                    pthread_attr_destroy(&attr);
+                    r.x[0] = EINVAL;
+                    return true;
+                }
+                host_guard = std::min<size_t>((a->guard_size + host_page - 1) & ~(host_page - 1),
+                                              aligned_stack / 2);
+            }
+            rc = pthread_attr_setguardsize(&attr, host_guard);
+        }
+        if (rc) {
+            pthread_attr_destroy(&attr);
+            r.x[0] = rc;
+            return true;
+        }
         auto* info = new Start{&engine, r.x[2], r.x[3], dl::retain(r.x[2])};
-        int rc = pthread_create(reinterpret_cast<pthread_t*>(r.x[0]), &attr, start, info);
+        rc = pthread_create(reinterpret_cast<pthread_t*>(r.x[0]), &attr, start, info);
         if (rc) delete info;
         pthread_attr_destroy(&attr);
         r.x[0] = rc;
