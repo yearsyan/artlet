@@ -397,9 +397,10 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
         constexpr uint32_t kReadCtr = 0xd53b0020;    // MRS Xt, CTR_EL0
         constexpr uint32_t kReadDczid = 0xd53b00e0;  // MRS Xt, DCZID_EL0
         if (sysreg == kReadCtr || sysreg == kReadDczid) {
-            // RES1=1, DIC=1, IDC=1, CWG=4 (64B), ERG=4 (64B), DminLine=4 (64B),
-            // L1Ip=PIPT (3), IminLine=4 (64B).
-            constexpr uint64_t kCtrEl0 = 0xb444c004ull;
+            // RES1=1, DIC=0 (guest must emit IC IVAU after self-modifying writes so the
+            // rewriter invalidates translated blocks), IDC=1, CWG=4 (64B), ERG=4 (64B),
+            // DminLine=4 (64B), L1Ip=PIPT (3), IminLine=4 (64B).
+            constexpr uint64_t kCtrEl0 = 0x9444c004ull;
             // DZP=1, BS=4 (64B). The rewriter does not implement DC ZVA,
             // so guest memset routines must use their ordinary store path.
             constexpr uint64_t kDczidEl0 = 0x14;
@@ -413,11 +414,14 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
             if (rt != 31) constant(out, rt, value);
             continue;
         }
+        if ((op & 0xffffffe0) == 0xd50b7520) { // IC IVAU, Xt
+            edge(out, pc, Exit::IcacheInvalidate, op);
+            return finish(pc + 4);
+        }
         if ((op & 0xffffffe0) == 0xd50b7b20 || // DC CVAU, Xt
             (op & 0xffffffe0) == 0xd50b7a20 || // DC CVAC, Xt
-            (op & 0xffffffe0) == 0xd50b7e20 || // DC CIVAC, Xt
-            (op & 0xffffffe0) == 0xd50b7520) { // IC IVAU, Xt
-            // Guest memory is never executed directly; cache maintenance is a no-op here.
+            (op & 0xffffffe0) == 0xd50b7e20) { // DC CIVAC, Xt
+            // Guest memory is never executed directly; data-cache cleans are no-ops here.
             continue;
         }
         if ((op & 0x3b000000) == 0x18000000) { // literal load / PRFM

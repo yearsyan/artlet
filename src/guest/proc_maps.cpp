@@ -159,13 +159,32 @@ void configure(std::string package, std::string apk, std::string data, std::stri
              pack.empty() ? "" : canonical(pack) + "/", "/data/user/0/" + package + "/"};
 }
 
-void publish(const std::shared_ptr<GuestModule>& mod, std::string_view abi) {
-    // ELF pages can be 4 KiB even on a 16 KiB Darwin host. Use the same
-    // logical RELRO boundaries as the ELF loader, not Mach page protection.
-    size_t page = getpagesize();
-    for (const auto& ph : mod->phdrs) {
-        if (ph.p_type == elf::kPtLoad && ph.p_align < page) page = 4096;
+size_t image_page_size(const GuestModule& mod) {
+    const int raw_page = getpagesize();
+    const size_t host_page = raw_page > 0 ? static_cast<size_t>(raw_page) : 4096;
+    if (host_page <= 4096) return host_page;
+    for (const auto& ph : mod.phdrs) {
+        if (ph.p_type != elf::kPtLoad || !ph.p_memsz) continue;
+        if (ph.p_align < host_page) return 4096;
+        const uintptr_t seg_start = mod.load_bias + ph.p_vaddr;
+        if ((seg_start & (host_page - 1)) != 0) return 4096;
     }
+    if (mod.has_relro && mod.relro_memsz) {
+        const uintptr_t ro_start = mod.load_bias + mod.relro_vaddr;
+        const uintptr_t ro_end = ro_start + mod.relro_memsz;
+        const uintptr_t ro_end_4k = (ro_end + 4095u) & ~uintptr_t(4095);
+        if ((ro_start & (host_page - 1)) != 0 || (ro_end_4k & (host_page - 1)) != 0) {
+            return 4096;
+        }
+    }
+    return host_page;
+}
+
+void publish(const std::shared_ptr<GuestModule>& mod, std::string_view abi) {
+    // ELF pages can be 4 KiB even on a 16 KiB Darwin host (including 64 KiB
+    // PT_LOAD alignments shifted by 4 KiB around RELRO). Use the same logical
+    // granularity as the ELF loader, not Mach page protection.
+    const size_t page = image_page_size(*mod);
     std::lock_guard lock(mu);
     const auto& file = mod->source_path.empty() ? mod->canonical_id : mod->source_path;
     auto name = android_path(paths, file);
@@ -275,9 +294,10 @@ void unmapped(void* address, size_t length) {
     erase(regions, uintptr_t(address), up(uintptr_t(address) + length, getpagesize()));
 }
 
-void protected_range(void* address, size_t length, int prot) {
+void protected_range(void* address, size_t length, int prot, size_t page_size) {
     std::lock_guard lock(mu);
-    protect(uintptr_t(address), up(uintptr_t(address) + length, getpagesize()), prot);
+    const size_t gran = page_size ? page_size : static_cast<size_t>(getpagesize());
+    protect(uintptr_t(address), up(uintptr_t(address) + length, gran), prot);
 }
 
 void remapped(void* old_address, size_t old_size, void* address, size_t length) {

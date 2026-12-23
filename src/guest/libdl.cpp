@@ -220,6 +220,42 @@ void State::publish(GuestModule& module, const std::shared_ptr<GuestModule>& gro
     }
 }
 
+void State::add_exec_range(const GuestModule& module, uintptr_t start, uintptr_t end) {
+    if (start >= end) return;
+    std::lock_guard lock(mu_);
+    if (!images_.contains(&module)) return;
+    auto it = text_.lower_bound(start);
+    if (it != text_.begin() && std::prev(it)->second.end > start) --it;
+    while (it != text_.end() && it->first < end) {
+        const uintptr_t r_start = it->first;
+        const Range r = it->second;
+        it = text_.erase(it);
+        if (r_start < start) text_.emplace_hint(it, r_start, Range{start, r.owner});
+        if (r.end > end) {
+            it = text_.emplace_hint(it, end, Range{r.end, r.owner});
+            break;
+        }
+    }
+    text_[start] = {end, &module};
+}
+
+void State::remove_exec_range(uintptr_t start, uintptr_t end) {
+    if (start >= end) return;
+    std::lock_guard lock(mu_);
+    auto it = text_.lower_bound(start);
+    if (it != text_.begin() && std::prev(it)->second.end > start) --it;
+    while (it != text_.end() && it->first < end) {
+        const uintptr_t r_start = it->first;
+        const Range r = it->second;
+        it = text_.erase(it);
+        if (r_start < start) text_.emplace_hint(it, r_start, Range{start, r.owner});
+        if (r.end > end) {
+            it = text_.emplace_hint(it, end, Range{r.end, r.owner});
+            break;
+        }
+    }
+}
+
 size_t State::shadow_size() const {
     // Logical size reported by LP64 Bionic (one 16-bit slot per 256 KiB).
     // Artlet represents the same address space by sparse executable ranges.

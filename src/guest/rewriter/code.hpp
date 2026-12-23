@@ -10,7 +10,7 @@ struct cs_insn;
 
 namespace artlet::guest::a64 {
 
-enum class Exit : uint32_t { Direct, Branch, Call, Syscall, ThreadPointer, Borrow, Release, Test, Address };
+enum class Exit : uint32_t { Direct, Branch, Call, Syscall, ThreadPointer, IcacheInvalidate, Borrow, Release, Test, Address };
 struct Edge {
     uint64_t pc; // Direct target or original PC of the instruction
     Exit kind;

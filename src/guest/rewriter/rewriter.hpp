@@ -62,6 +62,7 @@ public:
     bool add_code_batch(std::span<const std::span<const std::byte>> code, std::string& error);
     uintptr_t add_import(Import fn);
     void remove_code(uintptr_t start, uintptr_t end);
+    void invalidate_code(uintptr_t start, uintptr_t end);
     bool contains(uintptr_t pc) const;
     bool is_import(uintptr_t pc) const;
     bool invoke(uintptr_t pc, const Arguments& args, Result* result, std::string& error);

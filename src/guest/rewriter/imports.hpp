@@ -6,6 +6,13 @@
 #include <algorithm>
 #include <cstring>
 
+namespace artlet::guest {
+struct GuestModule;
+namespace dl {
+class State;
+}
+}
+
 namespace artlet::guest::a64 {
 extern thread_local int guest_errno;
 inline translate::Aapcs64ArgCursor variadic(const Registers& r, int first) {
@@ -18,4 +25,6 @@ inline translate::Aapcs64ArgCursor variadic(const Registers& r, int first) {
 
 using Imports = std::map<std::string, uintptr_t, std::less<>>;
 void add_bionic_imports(Rewriter& engine, Imports& imports);
+void register_image_mapping(const GuestModule& module, dl::State* linker = nullptr);
+void unregister_image_mapping(Rewriter& engine, uintptr_t start, uintptr_t end);
 }  // namespace artlet::guest::a64

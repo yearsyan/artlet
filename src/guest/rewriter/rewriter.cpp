@@ -3,6 +3,7 @@
 #include "guest/rewriter/rewriter.hpp"
 #include "guest/rewriter/code.hpp"
 #include "guest/rewriter/platform.hpp"
+#include "guest/translate/aapcs64.hpp"
 #include "guest/abi/arm64_signal.hpp"
 #include "guest/abi/guest_process.hpp"
 #include "platform/startup_trace.hpp"
@@ -717,7 +718,10 @@ struct Rewriter::Impl {
     static_assert(offsetof(Block, pc) == 0 && offsetof(Block, entry) == 8 && offsetof(Block, next) == 16);
     static_assert(std::atomic<Block*>::is_always_lock_free);
     std::atomic<Block*> returns[65536]{};
-    std::unordered_map<uintptr_t, std::unique_ptr<Block>> blocks;
+    // Sorted by guest PC so IC IVAU / invalidate_code / remove_code retire overlapping blocks
+    // in O(log N + K) rather than scanning the whole translation cache under mu.
+    std::map<uintptr_t, std::unique_ptr<Block>> blocks;
+    size_t max_block_guest_bytes = 0;
     struct UnalignedStubKey {
         uintptr_t target_body;
         uint8_t pad;
@@ -858,6 +862,20 @@ struct Rewriter::Impl {
         }
     }
 
+    // Advance this thread's reader epoch at a quiescent dispatcher boundary (no live host block
+    // frame on stack) so long-running guest invocations allow retired translations to be recycled.
+    void refresh_reader_epoch(ReaderSlot& slot) noexcept {
+        const uint64_t cur = global_epoch.load(std::memory_order_seq_cst);
+        if (slot.epoch.load(std::memory_order_relaxed) != cur) {
+            uint64_t e = 0;
+            do {
+                e = global_epoch.load(std::memory_order_seq_cst);
+                slot.epoch.store(e, std::memory_order_seq_cst);
+            } while (global_epoch.load(std::memory_order_seq_cst) != e);
+            ensure_icache_sync(slot);
+        }
+    }
+
     // Reclaim any retired batches whose cutoff epoch is strictly older than every active reader.
     // Must be called with mu held.
     void collect_locked() {
@@ -988,6 +1006,9 @@ struct Rewriter::Impl {
                     auto& node = blocks[pc];
                     node.reset(new Block{pc, entry, head.load(std::memory_order_relaxed),
                                          host_bytes, guest_bytes});
+                    if (guest_bytes > max_block_guest_bytes) {
+                        max_block_guest_bytes = guest_bytes;
+                    }
                     const auto host_start = reinterpret_cast<uintptr_t>(entry);
                     live_host_blocks[host_start] = host_start + host_bytes;
                     // Publish new instruction generation before exposing the block to readers.
@@ -1256,6 +1277,17 @@ struct Rewriter::Impl {
                     else regs.x[op & 31] = tp;
                 }
                 break;
+            case Exit::IcacheInvalidate: {
+                const unsigned rt = op & 31;
+                const uintptr_t va = (rt == 31) ? 0 : (rt == 18 ? inv.x18 : regs.x[rt]);
+                // Strip AArch64 TBI top byte and invalidate the 64-byte CTR_EL0.IminLine cache line.
+                const uintptr_t line = translate::strip_a64_tbi(va) & ~uintptr_t(63);
+                if (line <= UINTPTR_MAX - 64) {
+                    std::lock_guard lock(mu);
+                    retire_blocks_locked(line, line + 64);
+                }
+                break;
+            }
         }
         if (const Import* fn = imports.find(target)) {
             Arm64Signals::current().poll();
@@ -1266,6 +1298,16 @@ struct Rewriter::Impl {
         ReaderSlot* slot = (tl_active_slot && tl_active_engine_id == engine_id)
                                ? tl_active_slot
                                : try_cached_slot();
+        // Quiescent boundary: Exit::Borrow already returned and no host block pointer is live.
+        // Hand off our reader epoch so long-lived invocations do not pin retired batches forever.
+        bool epoch_refreshed = false;
+        if (slot && pending.load(std::memory_order_acquire)) {
+            refresh_reader_epoch(*slot);
+            epoch_refreshed = true;
+            if (std::unique_lock lock(mu, std::try_to_lock); lock.owns_lock()) {
+                collect_locked();
+            }
+        }
         auto* entry = lookup(target, *slot, error);
         if (!entry && !error.empty()) {
             char context[96];
@@ -1274,7 +1316,8 @@ struct Rewriter::Impl {
                           static_cast<unsigned long long>(regs.x[30]), op);
             error += context;
         }
-        if (entry && kind == Exit::Direct && pc == target) {
+        if (entry && !epoch_refreshed && kind == Exit::Direct && pc == target &&
+            unlink_gen.load(std::memory_order_acquire) == unlink_before) {
             auto* patch_slot = reinterpret_cast<uint32_t*>(const_cast<Edge*>(edge)) - 5;
             if (std::atomic_ref<uint32_t>(*patch_slot).load(std::memory_order_relaxed) == 0x14000001u) {
                 if (std::unique_lock link_lock(mu, std::try_to_lock); link_lock.owns_lock()) {
@@ -1375,17 +1418,17 @@ struct Rewriter::Impl {
         }
     }
 
-    void maybe_link_unaligned_return(const Edge* edge, uint64_t cached_lr,
-                                     uint32_t* resume_stub, uint32_t* target_entry,
-                                     unsigned pad) {
-        Edge metadata;
-        std::memcpy(&metadata, edge, sizeof(metadata));
+    void maybe_link_unaligned_return(const Edge* edge, const Edge& metadata, uint64_t unlink_before,
+                                     uint64_t cached_lr, uint32_t* resume_stub,
+                                     uint32_t* target_entry, unsigned pad) {
         // Only RET x30 (with fast return-table slot) benefits from signal-free return linking.
         if (metadata.kind != Exit::Branch || metadata.insn != 0xd65f03c0u) return;
         if (imports.find(cached_lr) != nullptr) return;
+        if (unlink_gen.load(std::memory_order_acquire) != unlink_before) return;
         bool need_icache_sync = false;
         {
             std::lock_guard lock(mu);
+            if (unlink_gen.load(std::memory_order_relaxed) != unlink_before) return;
             auto bit = blocks.find(cached_lr);
             if (bit == blocks.end() || bit->second->entry != target_entry ||
                 !is_live_host_edge_locked(edge)) {
@@ -1430,6 +1473,65 @@ struct Rewriter::Impl {
         }
         if (need_icache_sync) sync_active_icache();
     }
+
+    void retire_blocks_locked(uintptr_t start, uintptr_t end) {
+        std::vector<std::unique_ptr<Block>> removed;
+        const uintptr_t search_start =
+            (start > max_block_guest_bytes) ? (start - max_block_guest_bytes) : 0;
+        for (auto bit = blocks.lower_bound(search_start); bit != blocks.end() && bit->first < end;) {
+            const uintptr_t pc = bit->first;
+            const size_t len = bit->second->guest_bytes;
+            if (pc < start && start - pc >= len) {
+                ++bit;
+                continue;
+            }
+            auto* link = &bucket(pc);
+            auto& node = bit->second;
+            while (link->load(std::memory_order_relaxed) != node.get()) {
+                link = &link->load(std::memory_order_relaxed)->next;
+            }
+            link->store(node->next.load(std::memory_order_relaxed), std::memory_order_release);
+            live_host_blocks.erase(reinterpret_cast<uintptr_t>(node->entry));
+            removed.push_back(std::move(node));
+            bit = blocks.erase(bit);
+        }
+        std::vector<RetiredStub> removed_stubs;
+        std::vector<std::unique_ptr<RetTarget>> removed_ret_targets;
+        std::vector<std::unique_ptr<std::atomic<const RetTarget*>>> removed_ret_slots;
+        if (!removed.empty() && !unaligned_stubs.empty()) {
+            for (auto sit = unaligned_stubs.begin(); sit != unaligned_stubs.end();) {
+                if (!is_live_host_target_locked(sit->first.target_body)) {
+                    removed_stubs.push_back(RetiredStub{sit->second.stub, sit->second.bytes});
+                    if (sit->second.ret_target) {
+                        removed_ret_targets.push_back(std::move(sit->second.ret_target));
+                    }
+                    sit = unaligned_stubs.erase(sit);
+                } else {
+                    ++sit;
+                }
+            }
+        }
+        if (!removed.empty()) {
+            arena.unlink();
+            for (auto& [rkey, rentry] : unaligned_ret_stubs) {
+                removed_stubs.push_back(RetiredStub{rentry.stub, 64});
+                if (rentry.slot) removed_ret_slots.push_back(std::move(rentry.slot));
+            }
+            unaligned_ret_stubs.clear();
+            active_ret_edge_stub.clear();
+            linked_ret_edges.clear();
+            unlink_gen.fetch_add(1, std::memory_order_release);
+            code_gen.fetch_add(1, std::memory_order_release);
+            const uint64_t cutoff = global_epoch.fetch_add(1, std::memory_order_seq_cst);
+            retired_batches.push_back(
+                RetiredBatch{cutoff, std::move(removed), std::move(removed_stubs),
+                             std::move(removed_ret_targets), std::move(removed_ret_slots)});
+            pending.store(true, std::memory_order_release);
+            collect_locked();
+        } else if (pending.load(std::memory_order_relaxed)) {
+            collect_locked();
+        }
+    }
 };
 
 extern "C" void* artlet_a64_resolve(Registers* regs, const Edge* edge) {
@@ -1450,6 +1552,10 @@ extern "C" void* artlet_a64_resolve(Registers* regs, const Edge* edge) {
     if (trap_kind == UnalignedTrap::kRetMismatch && entry_pad == 0) {
         inv.engine.unlink_unaligned_return(edge);
     }
+    // Snapshot edge metadata and unlink generation while our reader epoch pins `edge`.
+    Edge entry_meta;
+    std::memcpy(&entry_meta, edge, sizeof(entry_meta));
+    const uint64_t entry_unlink = inv.engine.unlink_gen.load(std::memory_order_acquire);
     void* target = inv.engine.resolve(*regs, edge, inv.error);
     if (!target) return nullptr;
     const unsigned resume_pad = static_cast<unsigned>(
@@ -1459,7 +1565,8 @@ extern "C" void* artlet_a64_resolve(Registers* regs, const Edge* edge) {
     auto* target_entry = reinterpret_cast<uint32_t*>(target);
     uint32_t* stub = inv.engine.unaligned_resume(target_entry, resume_pad, inv.error);
     if (stub && stub != target_entry && !regs->resume_sp) {
-        inv.engine.maybe_link_unaligned_return(edge, regs->x[30], stub, target_entry, resume_pad);
+        inv.engine.maybe_link_unaligned_return(
+            edge, entry_meta, entry_unlink, regs->x[30], stub, target_entry, resume_pad);
     }
     return stub;
 }
@@ -1530,59 +1637,13 @@ void Rewriter::remove_code(uintptr_t start, uintptr_t end) {
             break;
         }
     }
-    std::vector<std::unique_ptr<Impl::Block>> removed;
-    removed.reserve(impl_->blocks.size());
-    for (auto bit = impl_->blocks.begin(); bit != impl_->blocks.end();) {
-        const uintptr_t pc = bit->first;
-        const size_t len = bit->second->guest_bytes;
-        if (pc >= end || (pc < start && start - pc >= len)) {
-            ++bit;
-            continue;
-        }
-        auto* link = &impl_->bucket(pc);
-        auto& node = bit->second;
-        while (link->load(std::memory_order_relaxed) != node.get()) {
-            link = &link->load(std::memory_order_relaxed)->next;
-        }
-        link->store(node->next.load(std::memory_order_relaxed), std::memory_order_release);
-        impl_->live_host_blocks.erase(reinterpret_cast<uintptr_t>(node->entry));
-        removed.push_back(std::move(node));
-        bit = impl_->blocks.erase(bit);
-    }
-    std::vector<Impl::RetiredStub> removed_stubs;
-    std::vector<std::unique_ptr<Impl::RetTarget>> removed_ret_targets;
-    std::vector<std::unique_ptr<std::atomic<const Impl::RetTarget*>>> removed_ret_slots;
-    if (!removed.empty() && !impl_->unaligned_stubs.empty()) {
-        for (auto sit = impl_->unaligned_stubs.begin(); sit != impl_->unaligned_stubs.end();) {
-            if (!impl_->is_live_host_target_locked(sit->first.target_body)) {
-                removed_stubs.push_back(Impl::RetiredStub{sit->second.stub, sit->second.bytes});
-                if (sit->second.ret_target) {
-                    removed_ret_targets.push_back(std::move(sit->second.ret_target));
-                }
-                sit = impl_->unaligned_stubs.erase(sit);
-            } else {
-                ++sit;
-            }
-        }
-    }
-    if (!removed.empty()) {
-        impl_->arena.unlink();
-        for (auto& [rkey, rentry] : impl_->unaligned_ret_stubs) {
-            removed_stubs.push_back(Impl::RetiredStub{rentry.stub, 64});
-            if (rentry.slot) removed_ret_slots.push_back(std::move(rentry.slot));
-        }
-        impl_->unaligned_ret_stubs.clear();
-        impl_->active_ret_edge_stub.clear();
-        impl_->linked_ret_edges.clear();
-        impl_->unlink_gen.fetch_add(1, std::memory_order_release);
-        impl_->code_gen.fetch_add(1, std::memory_order_release);
-        const uint64_t cutoff = impl_->global_epoch.fetch_add(1, std::memory_order_seq_cst);
-        impl_->retired_batches.push_back(
-            Impl::RetiredBatch{cutoff, std::move(removed), std::move(removed_stubs),
-                               std::move(removed_ret_targets), std::move(removed_ret_slots)});
-        impl_->pending.store(true, std::memory_order_release);
-    }
-    impl_->collect_locked();
+    impl_->retire_blocks_locked(start, end);
+}
+
+void Rewriter::invalidate_code(uintptr_t start, uintptr_t end) {
+    if (start >= end) return;
+    std::lock_guard lock(impl_->mu);
+    impl_->retire_blocks_locked(start, end);
 }
 
 bool Rewriter::contains(uintptr_t pc) const {
