@@ -18,6 +18,7 @@ import dev.artlet.window.HostWindowManager;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -30,6 +31,10 @@ import java.util.concurrent.Executor;
 public final class HostServiceBindings {
     private final ArtletProcess process;
     private final List<Client> clients = new ArrayList<>(); // guarded by this
+    // Android registers a dispatcher before resolving a service. A failed bind still
+    // requires a matching unbind, but must not participate in service lifetimes.
+    private final Map<HostContext, IdentityHashMap<ServiceConnection, Boolean>> failedBinds =
+            new IdentityHashMap<>();
     private final Map<ComponentName, Record> running = new HashMap<>(); // main thread
     // A stop can race queued starts from other threads. Reserve IDs before
     // returning to the caller and serialize all actual callbacks on the Looper.
@@ -168,10 +173,10 @@ public final class HostServiceBindings {
         ComponentName name = resolve(intent);
         TelemetryLog.record(name == null ? TelemetryLog.Tier.MISSING_SERVICE : TelemetryLog.Tier.HANDLED,
                 "HostServiceBindings", "resolve");
-        if (name == null) return false;
-        Client client = new Client(owner, connection, intent, executor);
         synchronized (this) {
             if (closed) return false;
+            if (name == null) return failedBind(owner, connection);
+            Client client = new Client(owner, connection, intent, executor);
             Requests state = requests.get(name);
             boolean requested = state != null && state.started;
             for (Client existing : clients) {
@@ -180,12 +185,19 @@ public final class HostServiceBindings {
                 if (existing.owner == owner && existing.connection == connection
                         && existing.filter.equals(client.filter)) return true;
             }
-            if (!requested && (flags & Context.BIND_AUTO_CREATE) == 0) return false;
+            if (!requested && (flags & Context.BIND_AUTO_CREATE) == 0) {
+                return failedBind(owner, connection);
+            }
             clients.add(client);
             if (process.mainHandler.post(() -> connect(client))) return true;
             clients.remove(client);
-            return false;
+            return failedBind(owner, connection);
         }
+    }
+
+    private boolean failedBind(HostContext owner, ServiceConnection connection) {
+        failedBinds.computeIfAbsent(owner, key -> new IdentityHashMap<>()).put(connection, true);
+        return false;
     }
 
     private Record create(ComponentName name, Intent intent) throws ReflectiveOperationException {
@@ -263,6 +275,9 @@ public final class HostServiceBindings {
     }
 
     private boolean cancel(HostContext owner, ServiceConnection connection) {
+        Map<ServiceConnection, Boolean> failed = failedBinds.get(owner);
+        boolean rejected = failed != null && (connection == null || failed.remove(connection) != null);
+        if (failed != null && (connection == null || failed.isEmpty())) failedBinds.remove(owner);
         return clients.removeIf(client -> {
             if (client.owner != owner || (connection != null && client.connection != connection)) {
                 return false;
@@ -270,7 +285,7 @@ public final class HostServiceBindings {
             client.cancelled = true;
             process.mainHandler.post(() -> disconnect(client));
             return true;
-        });
+        }) || rejected;
     }
 
     private void disconnect(Client client) {
@@ -312,6 +327,7 @@ public final class HostServiceBindings {
             closed = true;
             for (Client client : clients) client.cancelled = true;
             clients.clear();
+            failedBinds.clear();
         }
         // The queue may quit before pending disconnect messages run.
         for (ComponentName name : new ArrayList<>(running.keySet())) {

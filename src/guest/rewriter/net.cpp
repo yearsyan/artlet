@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <libproc.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -21,6 +22,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace artlet::guest::a64 {
@@ -240,7 +244,55 @@ struct BionicMmsghdr {
 };
 static_assert(sizeof(BionicMmsghdr) == 64);
 
+// Darwin has no AF_UNIX SOCK_SEQPACKET. An unnamed datagram pair preserves
+// local message boundaries and SCM_RIGHTS. Track only pairs created here,
+// never assign this process's credentials to an external Unix peer.
+struct LocalEndpoint {
+    uint64_t id;
+    uint64_t peer;
+    bool passcred;
+};
+std::mutex endpoints_mu;
+std::unordered_map<int, std::shared_ptr<LocalEndpoint>> endpoints;
+
+uint64_t socket_id(int fd, uint64_t* peer = nullptr) {
+    socket_fdinfo info{};
+    if (proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info)) != sizeof(info)
+        || info.psi.soi_kind != SOCKINFO_UN) return 0;
+    if (peer) *peer = info.psi.soi_proto.pri_un.unsi_conn_so;
+    return info.psi.soi_so;
+}
+
+int local_pair(int type, int protocol, int* pair) {
+    if (type != SOCK_SEQPACKET) return resource_limits::socket_pair(AF_UNIX, type, protocol, pair);
+    if (resource_limits::socket_pair(AF_UNIX, SOCK_DGRAM, protocol, pair)) return -1;
+    const auto a = socket_id(pair[0]), b = socket_id(pair[1]);
+    if (a && b) {
+        std::lock_guard lock(endpoints_mu);
+        endpoints[pair[0]] = std::make_shared<LocalEndpoint>(LocalEndpoint{a, b, false});
+        endpoints[pair[1]] = std::make_shared<LocalEndpoint>(LocalEndpoint{b, a, false});
+    }
+    return 0;
+}
+
+bool local_option(int fd, int& value, bool set, bool type = false) {
+    std::lock_guard lock(endpoints_mu);
+    auto it = endpoints.find(fd);
+    if (it == endpoints.end()) return false;
+    uint64_t peer = 0;
+    auto& endpoint = *it->second;
+    if (socket_id(fd, &peer) != endpoint.id || endpoint.peer != peer) return false;
+    if (set) endpoint.passcred = value != 0;
+    else value = type ? SOCK_SEQPACKET : int(endpoint.passcred);
+    return true;
+}
+
 int do_setsockopt(int fd, int g_level, int g_opt, const void* val, socklen_t len) {
+    if (g_level == 1 && g_opt == 16 && val && len >= sizeof(int)) { // SO_PASSCRED
+        int on;
+        std::memcpy(&on, val, sizeof(on));
+        if (local_option(fd, on, true)) return 0;
+    }
     int h_level = 0, h_opt = 0;
     bool is_tv = false, is_err = false;
     if (translate_sockopt(g_level, g_opt, &h_level, &h_opt, &is_tv, &is_err) != 0) {
@@ -257,6 +309,14 @@ int do_setsockopt(int fd, int g_level, int g_opt, const void* val, socklen_t len
 }
 
 int do_getsockopt(int fd, int g_level, int g_opt, void* val, socklen_t* g_len) {
+    if (g_level == 1 && (g_opt == 16 || g_opt == 3) && val && g_len) {
+        int value;
+        if (local_option(fd, value, false, g_opt == 3)) {
+            *g_len = std::min<socklen_t>(*g_len, sizeof(value));
+            std::memcpy(val, &value, *g_len);
+            return 0;
+        }
+    }
     int h_level = 0, h_opt = 0;
     bool is_tv = false, is_err = false;
     if (translate_sockopt(g_level, g_opt, &h_level, &h_opt, &is_tv, &is_err) != 0) {
@@ -377,6 +437,21 @@ ssize_t do_recvmsg(int fd, BionicMsghdr* g_msg, uint64_t gflags) {
             if (data_len > 0) std::memcpy(dst + out_off + sizeof(BionicCmsghdr), CMSG_DATA(hc), data_len);
             out_off += g_space;
         }
+        int passcred = 0;
+        if (local_option(fd, passcred, false) && passcred) {
+            const uint32_t cred[] = {static_cast<uint32_t>(getpid()), rewriter_logical_uid(),
+                                     rewriter_logical_uid()};
+            const size_t len = sizeof(BionicCmsghdr) + sizeof(cred);
+            const size_t space = (len + 7) & ~size_t(7);
+            if (out_off + len <= g_msg->msg_controllen) {
+                const BionicCmsghdr header{len, 1, 2}; // SOL_SOCKET, SCM_CREDENTIALS
+                std::memcpy(dst + out_off, &header, sizeof(header));
+                std::memcpy(dst + out_off + sizeof(header), cred, sizeof(cred));
+                out_off = std::min<size_t>(g_msg->msg_controllen, out_off + space);
+            } else {
+                g_msg->msg_flags |= 0x0008;
+            }
+        }
         g_msg->msg_controllen = out_off;
     }
     return rc;
@@ -407,6 +482,14 @@ int do_recvmmsg(int fd, BionicMmsghdr* vec, unsigned vlen, uint64_t gflags) {
 
 }  // namespace
 
+void update_local_socket_alias(int source, int target) {
+    if (target < 0 || source == target) return;
+    std::lock_guard lock(endpoints_mu);
+    auto it = endpoints.find(source);
+    if (it == endpoints.end()) endpoints.erase(target);
+    else endpoints[target] = it->second;
+}
+
 std::optional<int64_t> net_syscall(uint64_t number, const uint64_t* args) {
     auto sys_rc = [](int64_t rc) -> int64_t {
         return rc < 0 ? -static_cast<int64_t>(darwin_to_linux_errno(errno)) : rc;
@@ -427,8 +510,7 @@ std::optional<int64_t> net_syscall(uint64_t number, const uint64_t* args) {
             auto* pair = reinterpret_cast<int*>(args[3]);
             if (!pair) return -static_cast<int64_t>(darwin_to_linux_errno(EFAULT));
             const uint64_t gtype = args[1];
-            const int rc = resource_limits::socket_pair(AF_UNIX, static_cast<int>(gtype & 0x0f),
-                                                        static_cast<int>(args[2]), pair);
+            const int rc = local_pair(static_cast<int>(gtype & 0x0f), static_cast<int>(args[2]), pair);
             if (rc == 0) {
                 apply_socket_flags(pair[0], gtype);
                 apply_socket_flags(pair[1], gtype);
@@ -565,7 +647,7 @@ void install_net(Rewriter& engine, Imports& imports) {
         if (h_af != AF_UNIX) { errno = EAFNOSUPPORT; return net_result(r, -1); }
         const uint64_t gtype = r.x[1];
         auto* pair = reinterpret_cast<int*>(r.x[3]);
-        const int rc = resource_limits::socket_pair(AF_UNIX, static_cast<int>(gtype & 0x0f), static_cast<int>(r.x[2]), pair);
+        const int rc = local_pair(static_cast<int>(gtype & 0x0f), static_cast<int>(r.x[2]), pair);
         if (rc == 0) {
             apply_socket_flags(pair[0], gtype);
             apply_socket_flags(pair[1], gtype);

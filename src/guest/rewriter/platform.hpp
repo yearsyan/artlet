@@ -13,6 +13,7 @@ void install_threads(Rewriter& engine, Imports& imports);
 void set_io_root(const std::string& lib64);
 std::optional<int64_t> io_syscall(uint64_t number, const uint64_t* args);
 std::optional<int64_t> net_syscall(uint64_t number, const uint64_t* args);
+void update_local_socket_alias(int source, int target);
 int64_t vm_syscall(Rewriter& engine, uint64_t number, const uint64_t* args);
 void install_io(Rewriter& engine, Imports& imports);
 void install_net(Rewriter& engine, Imports& imports);

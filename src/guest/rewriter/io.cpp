@@ -478,6 +478,11 @@ bool open_fd(Registers& r, bool at, vfs::Source source = vfs::Source::Native) {
                                   open_flags(int(r.x[at + 1])), int(r.x[at + 2]) & 0777, source));
 }
 
+int alias_fd(int source, int target) {
+    update_local_socket_alias(source, target);
+    return pipes::alias(source, target);
+}
+
 bool close_fd(Registers& r, std::string&) {
     int fd = int(r.x[0]);
     if (fd >= 0 && fd <= STDERR_FILENO && session::descriptor(fd) != fd)
@@ -516,6 +521,7 @@ bool close_fd(Registers& r, std::string&) {
     }
     forget_dir_stream(fd);
     pipes::forget(fd);
+    update_local_socket_alias(-1, fd);
     return result(r, close(fd));
 }
 
@@ -718,7 +724,7 @@ bool do_memfd_create(Registers& r) {
 bool do_fcntl(Registers& r) {
     int fd = session::descriptor(int(r.x[0])), arg = int(r.x[2]);
     switch (int(r.x[1])) {
-        case 0: return result(r, pipes::alias(fd, resource_limits::control(fd, F_DUPFD, arg)));
+        case 0: return result(r, alias_fd(fd, resource_limits::control(fd, F_DUPFD, arg)));
         case 1: return result(r, fcntl(fd, F_GETFD));
         case 2: return result(r, fcntl(fd, F_SETFD, arg));
         case 3: {
@@ -762,7 +768,7 @@ bool do_fcntl(Registers& r) {
             }
             return result(r, rc);
         }
-        case 1030: return result(r, pipes::alias(fd, resource_limits::control(fd, F_DUPFD_CLOEXEC, arg)));
+        case 1030: return result(r, alias_fd(fd, resource_limits::control(fd, F_DUPFD_CLOEXEC, arg)));
         case 1033: return result(r, 0);  // F_ADD_SEALS (memfd sealing no-op)
         case 1034: return result(r, 0);  // F_GET_SEALS
         default: errno = EINVAL; return result(r, -1);
@@ -837,11 +843,11 @@ std::optional<int64_t> io_syscall(uint64_t number, const uint64_t* args) {
             do_epoll_wait(r);
             break;
         case 23: // dup
-            result(r, pipes::alias(int(args[0]), resource_limits::duplicate(int(args[0]))));
+            result(r, alias_fd(int(args[0]), resource_limits::duplicate(int(args[0]))));
             break;
         case 24: { // dup3
             if (args[0] == args[1]) { errno = EINVAL; result(r, -1); break; }
-            int fd = pipes::alias(int(args[0]), resource_limits::duplicate_to(int(args[0]), int(args[1])));
+            int fd = alias_fd(int(args[0]), resource_limits::duplicate_to(int(args[0]), int(args[1])));
             if (fd >= 0 && (args[2] & 0x80000)) fcntl(fd, F_SETFD, FD_CLOEXEC);
             result(r, fd);
             break;
@@ -1115,7 +1121,7 @@ void install_io(Rewriter& engine, Imports& imports) {
     imports["fallocate64"] = imports.at("fallocate");
     bind("fsync", [](Registers& r, std::string&) { return result(r,fsync(int(r.x[0]))); });
     imports["fdatasync"] = imports.at("fsync");
-    bind("dup", [](Registers& r, std::string&) { return result(r,pipes::alias(int(r.x[0]), resource_limits::duplicate(int(r.x[0])))); });
+    bind("dup", [](Registers& r, std::string&) { return result(r,alias_fd(int(r.x[0]), resource_limits::duplicate(int(r.x[0])))); });
     bind("isatty", [](Registers& r, std::string&) { return result(r,isatty(session::descriptor(int(r.x[0])))); });
     bind("pipe", [](Registers& r, std::string&) { return result(r,pipes::create(reinterpret_cast<int*>(r.x[0]), 0)); });
     bind("pipe2", [](Registers& r, std::string&) { return do_pipe2(r); });

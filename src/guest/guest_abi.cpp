@@ -835,7 +835,8 @@ void* GuestAbi::resolve_symbol_in_virtual_library(void* virtual_handle, const ch
     }
     if (h == 11u) {
         const std::string_view symbol(name);
-        if (!symbol.starts_with("AMedia") && !symbol.starts_with("AMEDIAFORMAT_KEY_")) return nullptr;
+        if (!symbol.starts_with("AMedia") && !symbol.starts_with("AMEDIAFORMAT_KEY_") &&
+            !symbol.starts_with("AImageReader_") && !symbol.starts_with("AImage_")) return nullptr;
         auto it = g_exports.find(name);
         return it != g_exports.end() ? it->second : nullptr;
     }

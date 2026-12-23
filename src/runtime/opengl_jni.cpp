@@ -454,7 +454,11 @@ jboolean egl14_surface_attrib(JNIEnv* env, jclass, jobject dpy, jobject surf, ji
                : JNI_FALSE;
 }
 
-jboolean egl14_noop_tex_image(JNIEnv*, jclass, jobject, jobject, jint) { return JNI_FALSE; }
+template<bool Bind>
+jboolean egl14_tex_image(JNIEnv* env, jclass, jobject dpy, jobject surf, jint buffer) {
+    return HostEglLayer::instance().egl_tex_image(
+            get_egl14_handle(env, dpy), get_egl14_handle(env, surf), buffer, Bind) ? JNI_TRUE : JNI_FALSE;
+}
 
 jboolean egl14_swap_interval(JNIEnv* env, jclass, jobject dpy, jint interval) {
     return HostEglLayer::instance().egl_swap_interval(get_egl14_handle(env, dpy), interval)
@@ -1115,10 +1119,10 @@ bool register_egl14(JNIEnv* env) {
                     reinterpret_cast<void*>(&egl14_surface_attrib)),
         make_method("eglBindTexImage",
                     "(Landroid/opengl/EGLDisplay;Landroid/opengl/EGLSurface;I)Z",
-                    reinterpret_cast<void*>(&egl14_noop_tex_image)),
+                    reinterpret_cast<void*>(&egl14_tex_image<true>)),
         make_method("eglReleaseTexImage",
                     "(Landroid/opengl/EGLDisplay;Landroid/opengl/EGLSurface;I)Z",
-                    reinterpret_cast<void*>(&egl14_noop_tex_image)),
+                    reinterpret_cast<void*>(&egl14_tex_image<false>)),
         make_method("eglSwapInterval", "(Landroid/opengl/EGLDisplay;I)Z",
                     reinterpret_cast<void*>(&egl14_swap_interval)),
         make_method("eglCreateContext",

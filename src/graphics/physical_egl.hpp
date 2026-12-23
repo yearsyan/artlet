@@ -22,6 +22,8 @@ struct PhysEglFns {
     EGLBoolean (*getConfigs)(void*, void**, EGLint, EGLint*) = nullptr;
     EGLBoolean (*getConfigAttrib)(void*, void*, EGLint, EGLint*) = nullptr;
     void* (*createPbufferSurface)(void*, void*, const EGLint*) = nullptr;
+    EGLBoolean (*bindTexImage)(void*, void*, EGLint) = nullptr;
+    EGLBoolean (*releaseTexImage)(void*, void*, EGLint) = nullptr;
     EGLBoolean (*destroySurface)(void*, void*) = nullptr;
     void* (*createContext)(void*, void*, void*, const EGLint*) = nullptr;
     EGLBoolean (*destroyContext)(void*, void*) = nullptr;

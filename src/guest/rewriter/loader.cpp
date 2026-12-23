@@ -61,6 +61,7 @@ struct Runtime {
     Module map_image(const std::string& spec, const std::string& caller_dir, dl::Request& req,
                      dl::Modules& created, dl::Modules& order, std::string& error);
     bool relocate(GuestModule& mod, std::string& error);
+    bool resolve_ifunc(uintptr_t resolver, uint64_t& target, std::string& error);
 };
 
 // ART may retain trampoline addresses until process exit, including after
@@ -143,8 +144,10 @@ bool lookup_symbol(Registers& r, bool versioned) {
                 if (std::find(scope.begin(), scope.end(), dep) == scope.end()) scope.push_back(dep);
         }
         auto sym = mod->lookup_defined_symbol(name, version, true);
-        if (sym.found && sym.sym_type != elf::kSttGnuIfunc) {
-            if (sym.sym_type == elf::kSttTls) {
+        if (sym.found) {
+            if (sym.sym_type == elf::kSttGnuIfunc) {
+                if (!rt.resolve_ifunc(sym.address, r.x[0], dl_error)) r.x[0] = 0;
+            } else if (sym.sym_type == elf::kSttTls) {
                 r.x[0] = mod->tls_module_id
                     ? reinterpret_cast<uintptr_t>(
                           GuestTlsRegistry::instance().get_tls_addr(mod->tls_module_id, sym.raw_value))
@@ -455,12 +458,20 @@ bool Runtime::relocate(GuestModule& mod, std::string& error) {
         slot[1] = reinterpret_cast<uint64_t>(&mod.tlsdesc_args.back());
         return true;
     };
-    if (!elf::relocate_a64(&mod, resolve, tls, &error)) return false;
-    if (!mod.pending_ifuncs.empty()) {
-        error = mod.display_name() + ": IFUNC is not supported";
-        return false;
-    }
-    return elf::protect_a64_image(&mod, &error);
+    return elf::relocate_a64(&mod, resolve, tls, &error);
+}
+
+bool Runtime::resolve_ifunc(uintptr_t resolver, uint64_t& target, std::string& error) {
+    // Bionic's AArch64 resolver ABI passes HWCAP plus a size-tagged argument.
+    struct Info { uint64_t size, hwcap, hwcap2; };
+    Info info{sizeof(Info), guest_hwcap(), 0};
+    Arguments args{};
+    args.x[0] = info.hwcap | (uint64_t{1} << 62);
+    args.x[1] = reinterpret_cast<uintptr_t>(&info);
+    Result result{};
+    if (!engine.invoke(resolver, args, &result, error)) return false;
+    target = result.x0;
+    return true;
 }
 
 Module Runtime::map_image(const std::string& spec, const std::string& caller_dir, dl::Request& req,
@@ -515,8 +526,8 @@ Module Runtime::load(const std::string& spec, std::string& error, dl::Request* o
     dl::Modules created, order;
     auto root = map_image(spec, caller_dir, req, created, order, error);
     if (root && created.empty()) return root;
-    // No executable ranges or constructors escape until placement, relocation
-    // and final protection for the whole group have succeeded.
+    // Register the whole dependency group before running guest resolvers.
+    // Original pages stay host-NX. RELRO must follow the last resolver write.
     std::vector<std::span<const std::byte>> ranges;
     for (const auto& m : created) {
         for (const auto& r : m->load_ranges) {
@@ -524,9 +535,27 @@ Module Runtime::load(const std::string& spec, std::string& error, dl::Request* o
                 ranges.emplace_back(reinterpret_cast<const std::byte*>(r.start), r.end - r.start);
         }
     }
-    if (!root || (req.plan && !req.plan->finish(created, &error)) ||
-        !engine.add_code_batch(ranges, error)) {
+    const bool registered = root && engine.add_code_batch(ranges, error);
+    auto finalize = [&] {
+        for (const auto& m : order) {
+            for (const auto& item : m->pending_ifuncs) {
+                uint64_t target = 0;
+                if (!item.slot || !item.resolver) {
+                    error = m->display_name() + ": invalid IFUNC relocation";
+                    return false;
+                }
+                if (!resolve_ifunc(item.resolver, target, error)) return false;
+                *item.slot = target + static_cast<uint64_t>(item.addend);
+            }
+            m->pending_ifuncs.clear();
+        }
+        for (const auto& m : created)
+            if (!elf::protect_a64_image(m.get(), &error)) return false;
+        return !req.plan || req.plan->finish(created, &error);
+    };
+    if (!registered || !finalize()) {
         for (const auto& m : created) {
+            if (registered) engine.remove_code(m->map_start, m->map_end);
             m->dependencies.clear();
             if (m->tls_module_id) GuestTlsRegistry::instance().unregister_module(m->tls_module_id);
         }

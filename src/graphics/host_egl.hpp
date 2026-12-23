@@ -100,6 +100,9 @@ constexpr EGLint kEglClientApis = 0x308D;
 constexpr EGLint kEglRgbBuffer = 0x308E;
 constexpr EGLint kEglRenderBuffer = 0x3086;
 constexpr EGLint kEglBackBuffer = 0x3084;
+constexpr EGLint kEglTextureFormat = 0x3080;
+constexpr EGLint kEglTextureTarget = 0x3081;
+constexpr EGLint kEglMipmapTexture = 0x3082;
 constexpr EGLint kEglSingleBuffer = 0x3085;
 constexpr EGLint kEglSwapBehavior = 0x3093;
 constexpr EGLint kEglBufferPreserved = 0x3094;
@@ -188,6 +191,7 @@ public:
                                   EGLint attribute,
                                   EGLint value);
     EGLBoolean egl_bind_api(EGLenum api);
+    EGLBoolean egl_tex_image(EGLDisplay dpy, EGLSurface surface, EGLint buffer, bool bind);
     EGLenum egl_query_api();
     EGLBoolean egl_wait_client();
     EGLBoolean egl_wait_gl();
@@ -274,6 +278,7 @@ public:
     };
     void pace_swap(SwapState& state, int interval);
     void cancel_swap(const std::shared_ptr<SwapState>& state);
+    static EGLBoolean set_error(EGLint err, EGLBoolean ret = kEglFalse);
 
 private:
     HostEglLayer() = default;
@@ -293,8 +298,6 @@ private:
     bool recreate_window_pbuffer_locked(SurfaceRecord& surf, int32_t w, int32_t h);
     void reap_context_if_unreferenced_locked(ContextRecord* rec);
     void reap_surface_if_unreferenced_locked(SurfaceRecord* rec);
-    static EGLBoolean set_error(EGLint err, EGLBoolean ret = kEglFalse);
-
     mutable std::mutex mu_;
 
     // The Looper must never acquire the driver lock to deliver a pulse.
@@ -375,6 +378,12 @@ ARTLET_GFX_API EGLSurface artlet_eglCreatePlatformWindowSurfaceEXT(EGLDisplay dp
 ARTLET_GFX_API EGLSurface artlet_eglCreatePbufferSurface(EGLDisplay dpy,
                                                          EGLConfig config,
                                                          const EGLint* attrib_list);
+ARTLET_GFX_API EGLBoolean artlet_eglBindTexImage(EGLDisplay, EGLSurface, EGLint);
+ARTLET_GFX_API EGLBoolean artlet_eglReleaseTexImage(EGLDisplay, EGLSurface, EGLint);
+ARTLET_GFX_API EGLBoolean artlet_eglCopyBuffers(EGLDisplay, EGLSurface, EGLNativePixmapType);
+ARTLET_GFX_API EGLSurface artlet_eglCreatePixmapSurface(EGLDisplay, EGLConfig, EGLNativePixmapType, const EGLint*);
+ARTLET_GFX_API EGLSurface artlet_eglCreatePlatformPixmapSurface(EGLDisplay, EGLConfig, void*, const EGLAttrib*);
+ARTLET_GFX_API EGLSurface artlet_eglCreatePbufferFromClientBuffer(EGLDisplay, EGLenum, EGLClientBuffer, EGLConfig, const EGLint*);
 ARTLET_GFX_API EGLBoolean artlet_eglDestroySurface(EGLDisplay dpy, EGLSurface surface);
 ARTLET_GFX_API EGLBoolean artlet_eglQuerySurface(EGLDisplay dpy,
                                                  EGLSurface surface,

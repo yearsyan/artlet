@@ -103,6 +103,7 @@ public final class HostContext extends ContextWrapper {
     private final Looper mMainLooper;
     private final Executor mMainExecutor;
     private final HostWindowManager mWindowManager;
+    private android.os.IBinder mWindowContextToken;
     private final Display mDisplay;
     private LayoutInflater mLayoutInflater;
     private android.hardware.display.DisplayManager mDisplayManager;
@@ -1238,6 +1239,27 @@ public final class HostContext extends ContextWrapper {
     @Override
     public Context createDisplayContext(Display display) {
         return this;
+    }
+
+    @Override
+    public Context createWindowContext(int type, Bundle options) {
+        return createWindowContext(mDisplay, type, options);
+    }
+
+    @Override
+    public Context createWindowContext(Display display, int type, Bundle options) {
+        if (display == null) throw new NullPointerException("display");
+        if (display.getDisplayId() != getDisplayId()) {
+            throw new IllegalArgumentException("Unsupported display " + display.getDisplayId());
+        }
+        HostContext context = new HostContext(this, mStorageRoot, mDeviceProtectedStorage,
+                mPackageNameOverride, mResources, mAppInfo, false);
+        context.mWindowContextToken = new android.os.Binder();
+        return context;
+    }
+
+    public android.os.IBinder getWindowContextToken() {
+        return mWindowContextToken;
     }
 
     @Override

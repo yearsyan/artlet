@@ -2803,6 +2803,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         setFieldIfPresent(viewRootCls, vri, "mDisplay", mContext.getDisplay());
         setFieldIfPresent(viewRootCls, vri, "mBasePackageName", mContext.getPackageName());
         setFieldIfPresent(viewRootCls, vri, "mWindowSession", session);
+        setFieldIfPresent(viewRootCls, vri, "mTransformHintListeners", new ArrayList<>());
         WindowManager.LayoutParams winAttrs = frame != null ? frame.params : null;
         setFieldIfPresent(viewRootCls, vri, "mWindowAttributes",
                 winAttrs != null ? winAttrs : new WindowManager.LayoutParams());

@@ -337,6 +337,8 @@ bool HostEglLayer::ensure_physical_display_locked() {
     }
 
     load_egl("eglGetPlatformDisplayEXT", &fns_->getPlatformDisplayEXT);
+    load_egl("eglBindTexImage", &fns_->bindTexImage);
+    load_egl("eglReleaseTexImage", &fns_->releaseTexImage);
     load_egl("eglCreateImageKHR", &fns_->createImageKHR);
     load_egl("eglDestroyImageKHR", &fns_->destroyImageKHR);
     load_egl("eglCreateSyncKHR", &fns_->createSyncKHR);
@@ -481,8 +483,10 @@ void HostEglLayer::load_virtual_configs_locked() {
         vc.native_visual_type = 0;
         vc.native_renderable = kEglTrue;
         vc.transparent_type = kEglNone;
-        vc.bind_rgb = q(pc, kEglBindToTextureRgb, kEglTrue);
-        vc.bind_rgba = q(pc, kEglBindToTextureRgba, kEglTrue);
+        if (fns_->bindTexImage && fns_->releaseTexImage) {
+            vc.bind_rgb = q(pc, kEglBindToTextureRgb, kEglFalse);
+            vc.bind_rgba = q(pc, kEglBindToTextureRgba, kEglFalse);
+        }
         vc.luminance_size = q(pc, kEglLuminanceSize, 0);
         vc.alpha_mask_size = q(pc, kEglAlphaMaskSize, 0);
         configs_.push_back(vc);
@@ -727,6 +731,7 @@ EGLBoolean HostEglLayer::egl_choose_config(EGLDisplay dpy,
     EGLint req_color_buf = kEglRgbBuffer;
     EGLint req_level = 0;
     EGLint req_transparent = kEglDontCare;
+    EGLint req_bind_rgb = kEglDontCare, req_bind_rgba = kEglDontCare;
     bool has_r = false, has_g = false, has_b = false, has_a = false;
 
     if (attrib_list) {
@@ -791,11 +796,11 @@ EGLBoolean HostEglLayer::egl_choose_config(EGLDisplay dpy,
                 case kEglTransparentType:
                     req_transparent = val;
                     break;
+                case kEglBindToTextureRgb: req_bind_rgb = val; break;
+                case kEglBindToTextureRgba: req_bind_rgba = val; break;
                 case kEglRecordableAndroid:
                 case kEglFramebufferTargetAndroid:
                 case kEglNativeRenderable:
-                case kEglBindToTextureRgb:
-                case kEglBindToTextureRgba:
                 case kEglMinSwapInterval:
                 case kEglMaxSwapInterval:
                 case kEglLuminanceSize:
@@ -831,6 +836,8 @@ EGLBoolean HostEglLayer::egl_choose_config(EGLDisplay dpy,
         if (req_caveat != kEglDontCare && vc.caveat != req_caveat) continue;
         if (vc.color_buffer_type != req_color_buf) continue;
         if (vc.level != req_level) continue;
+        if (req_bind_rgb != kEglDontCare && req_bind_rgb != vc.bind_rgb) continue;
+        if (req_bind_rgba != kEglDontCare && req_bind_rgba != vc.bind_rgba) continue;
         if (req_transparent != kEglDontCare && vc.transparent_type != req_transparent) continue;
         matched.push_back(&vc);
     }
@@ -1031,6 +1038,7 @@ EGLSurface HostEglLayer::egl_create_pbuffer_surface(EGLDisplay dpy,
     int32_t w = 1;
     int32_t h = 1;
     EGLint largest = kEglFalse;
+    std::vector<EGLint> pb_attribs;
     if (attrib_list) {
         for (int i = 0; attrib_list[i] != kEglNone; i += 2) {
             const EGLint attr = attrib_list[i];
@@ -1043,6 +1051,8 @@ EGLSurface HostEglLayer::egl_create_pbuffer_surface(EGLDisplay dpy,
                 h = val;
             } else if (attr == kEglLargestPbuffer) {
                 largest = val;
+            } else if (attr == kEglTextureFormat || attr == kEglTextureTarget || attr == kEglMipmapTexture) {
+                pb_attribs.insert(pb_attribs.end(), {attr, val});
             }
         }
     }
@@ -1059,13 +1069,9 @@ EGLSurface HostEglLayer::egl_create_pbuffer_surface(EGLDisplay dpy,
         set_error(kEglBadConfig);
         return nullptr;
     }
-    const EGLint pb_attribs[] = {
-        kEglWidth, pb_w,
-        kEglHeight, pb_h,
-        kEglLargestPbuffer, largest,
-        kEglNone,
-    };
-    void* pb = fns_->createPbufferSurface(phys_display_, vc->phys_config, pb_attribs);
+    pb_attribs.insert(pb_attribs.end(), {kEglWidth, pb_w, kEglHeight, pb_h,
+                                        kEglLargestPbuffer, largest, kEglNone});
+    void* pb = fns_->createPbufferSurface(phys_display_, vc->phys_config, pb_attribs.data());
     if (!pb) {
         set_error(kEglBadAlloc);
         return nullptr;
@@ -1195,6 +1201,19 @@ EGLBoolean HostEglLayer::egl_surface_attrib(EGLDisplay dpy,
     if (attribute == kEglSwapBehavior) {
         it->second->swap_behavior = value;
     }
+    return set_error(kEglSuccess, kEglTrue);
+}
+
+EGLBoolean HostEglLayer::egl_tex_image(EGLDisplay dpy, EGLSurface surface, EGLint buffer, bool bind) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!validate_display_locked(dpy, true)) return set_error(kEglNotInitialized);
+    auto it = surfaces_.find(surface);
+    if (it == surfaces_.end() || !it->second || it->second->pending_destroy)
+        return set_error(kEglBadSurface);
+    if (buffer != kEglBackBuffer) return set_error(kEglBadParameter);
+    auto fn = bind ? fns_->bindTexImage : fns_->releaseTexImage;
+    if (!fn || it->second->is_window) return set_error(kEglBadMatch);
+    if (!fn(phys_display_, it->second->phys_pbuffer, buffer)) return set_error(fns_->getError());
     return set_error(kEglSuccess, kEglTrue);
 }
 
@@ -2011,6 +2030,12 @@ EGLProc HostEglLayer::egl_get_proc_address(const char* procname) {
         if (std::strcmp(procname, "eglCreatePbufferSurface") == 0) return reinterpret_cast<EGLProc>(&artlet_eglCreatePbufferSurface);
         if (std::strcmp(procname, "eglDestroySurface") == 0) return reinterpret_cast<EGLProc>(&artlet_eglDestroySurface);
         if (std::strcmp(procname, "eglQuerySurface") == 0) return reinterpret_cast<EGLProc>(&artlet_eglQuerySurface);
+        if (std::strcmp(procname, "eglBindTexImage") == 0) return reinterpret_cast<EGLProc>(&artlet_eglBindTexImage);
+        if (std::strcmp(procname, "eglReleaseTexImage") == 0) return reinterpret_cast<EGLProc>(&artlet_eglReleaseTexImage);
+        if (std::strcmp(procname, "eglCopyBuffers") == 0) return reinterpret_cast<EGLProc>(&artlet_eglCopyBuffers);
+        if (std::strcmp(procname, "eglCreatePixmapSurface") == 0) return reinterpret_cast<EGLProc>(&artlet_eglCreatePixmapSurface);
+        if (std::strcmp(procname, "eglCreatePlatformPixmapSurface") == 0) return reinterpret_cast<EGLProc>(&artlet_eglCreatePlatformPixmapSurface);
+        if (std::strcmp(procname, "eglCreatePbufferFromClientBuffer") == 0) return reinterpret_cast<EGLProc>(&artlet_eglCreatePbufferFromClientBuffer);
         if (std::strcmp(procname, "eglSurfaceAttrib") == 0) return reinterpret_cast<EGLProc>(&artlet_eglSurfaceAttrib);
         if (std::strcmp(procname, "eglBindAPI") == 0) return reinterpret_cast<EGLProc>(&artlet_eglBindAPI);
         if (std::strcmp(procname, "eglQueryAPI") == 0) return reinterpret_cast<EGLProc>(&artlet_eglQueryAPI);
@@ -2460,6 +2485,28 @@ EGLBoolean artlet_eglQuerySurface(EGLDisplay dpy,
                                   EGLint attribute,
                                   EGLint* value) {
     return HostEglLayer::instance().egl_query_surface(dpy, surface, attribute, value);
+}
+EGLBoolean artlet_eglBindTexImage(EGLDisplay dpy, EGLSurface surface, EGLint buffer) {
+    return HostEglLayer::instance().egl_tex_image(dpy, surface, buffer, true);
+}
+EGLBoolean artlet_eglReleaseTexImage(EGLDisplay dpy, EGLSurface surface, EGLint buffer) {
+    return HostEglLayer::instance().egl_tex_image(dpy, surface, buffer, false);
+}
+// EGL core entry points remain discoverable without native pixmaps or OpenVG.
+EGLBoolean artlet_eglCopyBuffers(EGLDisplay, EGLSurface, EGLNativePixmapType) {
+    return HostEglLayer::set_error(kEglBadNativePixmap);
+}
+EGLSurface artlet_eglCreatePixmapSurface(EGLDisplay, EGLConfig, EGLNativePixmapType, const EGLint*) {
+    HostEglLayer::set_error(kEglBadNativePixmap);
+    return nullptr;
+}
+EGLSurface artlet_eglCreatePlatformPixmapSurface(EGLDisplay, EGLConfig, void*, const EGLAttrib*) {
+    HostEglLayer::set_error(kEglBadNativePixmap);
+    return nullptr;
+}
+EGLSurface artlet_eglCreatePbufferFromClientBuffer(EGLDisplay, EGLenum, EGLClientBuffer, EGLConfig, const EGLint*) {
+    HostEglLayer::set_error(kEglBadParameter);
+    return nullptr;
 }
 EGLBoolean artlet_eglSurfaceAttrib(EGLDisplay dpy,
                                    EGLSurface surface,
