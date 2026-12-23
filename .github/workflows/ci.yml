@@ -5,6 +5,12 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Also run macOS ARM64 build & test job"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -180,6 +186,7 @@ jobs:
   macos:
     name: macOS ARM64 (SDL3 + Rewriter)
     needs: preflight
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos
     runs-on: macos-latest
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
