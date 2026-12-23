@@ -391,6 +391,7 @@ void Runtime::unload() {
         });
     }
     for (auto& m : retiring) {
+        unregister_image_mapping(engine, m->map_start, m->map_end);
         engine.remove_code(m->map_start, m->map_end);
         linker.forget(*m);
         dl::release_image(*m);
@@ -535,6 +536,7 @@ Module Runtime::load(const std::string& spec, std::string& error, dl::Request* o
     for (const auto& m : created) {
         linker.publish(*m, root);
         procfs::publish(m, "arm64");
+        register_image_mapping(*m, &linker);
         m->state = ModuleState::Relocated;
     }
     if (req.plan) req.plan->publish();

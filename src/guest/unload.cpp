@@ -201,8 +201,7 @@ Modules State::take_retired(Modules& modules) {
 
 void State::forget(const GuestModule& module) {
     std::lock_guard lock(mu_);
-    for (const auto& seg : module.load_ranges)
-        if (seg.elf_flags & elf::kPfX) text_.erase(seg.start);
+    std::erase_if(text_, [&](const auto& entry) { return entry.second.owner == &module; });
     images_.erase(&module);
 }
 

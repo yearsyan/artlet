@@ -117,6 +117,8 @@ public:
     // Publish after relocation and before constructors. The sparse index uses
     // exact guest ranges, even on hosts where adjacent images share a CFI page.
     void publish(GuestModule& module, const std::shared_ptr<GuestModule>& group_root = {});
+    void add_exec_range(const GuestModule& module, uintptr_t start, uintptr_t end);
+    void remove_exec_range(uintptr_t start, uintptr_t end);
     size_t shadow_size() const;
     uintptr_t check_for(uintptr_t pc) const;
     [[noreturn]] static void invalid_target();
