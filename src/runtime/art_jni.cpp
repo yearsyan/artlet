@@ -562,6 +562,29 @@ void native_bridge_on_ready(JNIEnv* env, jclass, jstring pkg, jstring act, jstri
     }
 }
 
+jboolean native_bridge_wants_app_icon(JNIEnv*, jclass) {
+    auto* b = g_active_backend.load(std::memory_order_acquire);
+    return (b && b->wants_app_icon()) ? JNI_TRUE : JNI_FALSE;
+}
+
+void native_bridge_set_app_icon(JNIEnv* env, jclass, jint width, jint height, jbyteArray rgba_arr) {
+    if (!rgba_arr || width <= 0 || height <= 0 || width > 1024 || height > 1024) return;
+    const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    const jsize len = env->GetArrayLength(rgba_arr);
+    if (len < 0 || static_cast<size_t>(len) != expected) return;
+    std::vector<uint8_t> rgba(expected);
+    env->GetByteArrayRegion(rgba_arr, 0, len, reinterpret_cast<jbyte*>(rgba.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return;
+    }
+    if (auto* b = g_active_backend.load(std::memory_order_acquire)) {
+        b->on_java_set_app_icon(static_cast<uint32_t>(width),
+                                static_cast<uint32_t>(height),
+                                std::move(rgba));
+    }
+}
+
 void native_bridge_on_error(JNIEnv* env, jclass, jstring msg) {
     if (auto* b = g_active_backend.load(std::memory_order_acquire)) {
         b->on_java_error(to_string(env, msg));
@@ -2393,6 +2416,24 @@ bool register_native_bridge(JNIEnv* env, ArtRuntimeBackend* backend, std::string
         }
         if (error) *error = "failed to register NativeBridge JNI methods";
         return false;
+    }
+
+    // Register optional desktop app icon hooks individually so older framework JARs within the
+    // same 0.1.* series remain compatible when staged via ARTLET_FRAMEWORK_JAR or Runtime Pack.
+    const JNINativeMethod kOptionalIconMethods[] = {
+        make_jni_method("nativeWantsAppIcon", "()Z",
+                        reinterpret_cast<void*>(&native_bridge_wants_app_icon)),
+        make_jni_method("nativeSetAppIcon", "(II[B)V",
+                        reinterpret_cast<void*>(&native_bridge_set_app_icon)),
+    };
+    for (const auto& method : kOptionalIconMethods) {
+        if (env->GetStaticMethodID(cls, method.name, method.signature) != nullptr) {
+            if (env->RegisterNatives(cls, &method, 1) != JNI_OK && env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        } else if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
     }
 
     register_camera_host_service_natives(env);

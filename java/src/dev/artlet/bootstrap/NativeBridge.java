@@ -20,6 +20,10 @@ public final class NativeBridge {
 
     public static native void nativeOnReady(String packageName, String activityName, String appLabel);
 
+    public static native boolean nativeWantsAppIcon();
+
+    public static native void nativeSetAppIcon(int width, int height, byte[] rgba);
+
     public static native void nativeOnError(String message);
 
     public static native void nativeOnRuntimeError(String source, String detail);

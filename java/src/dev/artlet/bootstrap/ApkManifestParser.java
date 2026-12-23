@@ -19,6 +19,7 @@ public final class ApkManifestParser {
 
     public static final class ParsedActivity {
         public String className = "";
+        public String componentName = "";
         public int themeResId = 0;
         public boolean enabled = true;
     }
@@ -26,6 +27,7 @@ public final class ApkManifestParser {
     public static final class ParsedManifest {
         public String packageName = "dev.artlet.app";
         public String launcherActivityClassName = "";
+        public String launcherComponentName = "";
         public String firstActivityClassName = "";
         public int applicationThemeResId = 0;
         public int requiredGlEsVersion;
@@ -107,8 +109,11 @@ public final class ApkManifestParser {
                                 (targetActivity != null && !targetActivity.isEmpty())
                                         ? targetActivity
                                         : (rawName != null ? rawName : ""));
+                        String resolvedName = resolveClassName(
+                                out.packageName, rawName != null ? rawName : "");
                         ParsedActivity act = new ParsedActivity();
                         act.className = resolved;
+                        act.componentName = !resolvedName.isEmpty() ? resolvedName : resolved;
                         act.themeResId = parser.getAttributeResourceValue(ANDROID_NS, "theme", 0);
                         act.enabled = parser.getAttributeBooleanValue(ANDROID_NS, "enabled", true);
                         currentActivity = act;
@@ -143,6 +148,7 @@ public final class ApkManifestParser {
                                 && out.launcherActivityClassName.isEmpty()
                                 && !currentActivity.className.isEmpty()) {
                             out.launcherActivityClassName = currentActivity.className;
+                            out.launcherComponentName = currentActivity.componentName;
                             out.activityThemeResId = currentActivity.themeResId;
                         }
                         currentFilter = null;

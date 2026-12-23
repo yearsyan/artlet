@@ -1,3 +1,4 @@
+#import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <SDL3/SDL.h>
@@ -619,6 +620,41 @@ std::unique_ptr<MetalPresenter> MetalPresenter::create(SDL_Renderer* renderer) {
             return nullptr;
         }
         return p;
+    }
+}
+
+void set_macos_app_icon(uint32_t width, uint32_t height, const uint8_t* rgba) {
+    if (!rgba || width == 0 || height == 0 || width > 1024u || height > 1024u) return;
+    @autoreleasepool {
+        if (!NSApp || !NSThread.isMainThread) return;
+        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL
+                          pixelsWide:static_cast<NSInteger>(width)
+                          pixelsHigh:static_cast<NSInteger>(height)
+                       bitsPerSample:8
+                     samplesPerPixel:4
+                            hasAlpha:YES
+                            isPlanar:NO
+                      colorSpaceName:NSCalibratedRGBColorSpace
+                        bitmapFormat:0
+                         bytesPerRow:static_cast<NSInteger>(width * 4u)
+                        bitsPerPixel:32];
+        if (!rep || !rep.bitmapData) return;
+        uint8_t* dst = rep.bitmapData;
+        const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint32_t a = rgba[i * 4 + 3];
+            dst[i * 4 + 0] = static_cast<uint8_t>((rgba[i * 4 + 0] * a + 127u) / 255u);
+            dst[i * 4 + 1] = static_cast<uint8_t>((rgba[i * 4 + 1] * a + 127u) / 255u);
+            dst[i * 4 + 2] = static_cast<uint8_t>((rgba[i * 4 + 2] * a + 127u) / 255u);
+            dst[i * 4 + 3] = static_cast<uint8_t>(a);
+        }
+        NSBitmapImageRep* srgb =
+            [rep bitmapImageRepByRetaggingWithColorSpace:NSColorSpace.sRGBColorSpace];
+        NSBitmapImageRep* final_rep = srgb ? srgb : rep;
+        NSImage* image = [[NSImage alloc] initWithSize:NSMakeSize(width * 0.5, height * 0.5)];
+        [image addRepresentation:final_rep];
+        [NSApp setApplicationIconImage:image];
     }
 }
 

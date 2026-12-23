@@ -445,6 +445,21 @@ public final class ArtletBootstrap {
             }
 
             NativeBridge.nativeOnReady(manifest.packageName, activityClassName, appLabel);
+            boolean wantsIcon = false;
+            try {
+                wantsIcon = NativeBridge.nativeWantsAppIcon();
+            } catch (UnsatisfiedLinkError ignored) {
+                // Older CLI binaries within the same 0.1.* series do not register app icon hooks.
+            }
+            if (wantsIcon) {
+                final String iconPkg = manifest.packageName;
+                final String iconAct = activityClassName;
+                final String launcherComp = manifest.launcherComponentName;
+                final boolean explicitEntry = entryActivity != null && !entryActivity.isEmpty();
+                sMainHandler.post(() -> HostAppIcon.publish(
+                        appContext, sharedPm, appInfo, iconPkg, iconAct,
+                        launcherComp, explicitEntry));
+            }
 
             // 12. Enter live Android main Looper (handles Activity transitions, Compose Recomposer, VSYNC, input, stop).
             Looper.loop();

@@ -530,12 +530,43 @@ bool SdlWindow::prepare(bool hidden, std::string* error) {
     return true;
 }
 
+bool SdlWindow::supports_window_icon() const {
+    if (!window || !video_ready) return false;
+    const char* vdrv = SDL_GetCurrentVideoDriver();
+    return !(vdrv && std::strcmp(vdrv, "dummy") == 0);
+}
+
 bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                     const std::function<bool()>& should_stop, std::string* error) {
     if (!renderer && !prepare(false, error)) return false;
     if (std::string app_title = backend.window_title(); !app_title.empty()) {
         SDL_SetWindowTitle(window, app_title.c_str());
     }
+    const char* vdrv_init = SDL_GetCurrentVideoDriver();
+    const bool is_dummy_driver = vdrv_init && std::strcmp(vdrv_init, "dummy") == 0;
+    auto apply_window_icon = [&]() -> bool {
+        if (is_dummy_driver) return false;
+        uint32_t iw = 0, ih = 0;
+        std::vector<uint8_t> icon_rgba;
+        if (!backend.copy_window_icon(&iw, &ih, &icon_rgba) ||
+            iw == 0 || ih == 0 ||
+            icon_rgba.size() != static_cast<size_t>(iw) * static_cast<size_t>(ih) * 4u) {
+            return false;
+        }
+#if defined(__APPLE__)
+        set_macos_app_icon(iw, ih, icon_rgba.data());
+#else
+        SDL_Surface* surf = SDL_CreateSurfaceFrom(
+            static_cast<int>(iw), static_cast<int>(ih), SDL_PIXELFORMAT_RGBA32,
+            icon_rgba.data(), static_cast<int>(iw * 4u));
+        if (surf) {
+            SDL_SetWindowIcon(window, surf);
+            SDL_DestroySurface(surf);
+        }
+#endif
+        return true;
+    };
+    bool app_icon_applied = apply_window_icon();
     if (prepared_hidden && !SDL_ShowWindow(window)) {
         if (error) *error = std::string("SDL_ShowWindow failed: ") + SDL_GetError();
         return false;
@@ -544,8 +575,6 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
     uint32_t fb_w = options.display_width > 0 ? options.display_width : runtime::kDefaultDisplayWidth;
     uint32_t fb_h = options.display_height > 0 ? options.display_height : runtime::kDefaultDisplayHeight;
     const bool freeform_mode = options.freeform;
-    const char* vdrv_init = SDL_GetCurrentVideoDriver();
-    const bool is_dummy_driver = vdrv_init && std::strcmp(vdrv_init, "dummy") == 0;
     const int desired_vsync = (is_dummy_driver || backend.is_controlled_clock()) ? 0 : 1;
     const bool vsync_set_ok = SDL_SetRenderVSync(renderer, desired_vsync);
     int actual_vsync = 0;
@@ -627,6 +656,7 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
     // Desktop UX state mirrored from Android callbacks onto the SDL main thread.
     std::atomic<int32_t> desired_pointer_icon{1000};
     std::atomic<bool> pointer_icon_dirty{false};
+    std::atomic<bool> app_icon_dirty{false};
     std::mutex desktop_ui_mu;
     runtime::ImeFocusRect pending_ime_rect{};
     bool ime_rect_dirty = false;
@@ -960,6 +990,13 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
         }
         push_desktop_ui_wake();
     });
+    backend.set_app_icon_listener([&]() {
+        app_icon_dirty.store(true, std::memory_order_release);
+        push_desktop_ui_wake();
+    });
+    if (!app_icon_applied) {
+        app_icon_applied = apply_window_icon();
+    }
 
     set_file_dialog_handler([&](const std::string& mode,
                                 const std::string& mime_type,
@@ -2012,9 +2049,14 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
 
         if (quit) break;
 
-        // Apply Android-driven desktop UX updates (cursor icon, IME rect, outbound clipboard)
+        // Apply Android-driven desktop UX updates (app icon, cursor icon, IME rect, outbound clipboard)
         // safely on the SDL main thread.
         desktop_ui_wake_pending.store(false, std::memory_order_release);
+        if (!is_dummy_driver && app_icon_dirty.exchange(false, std::memory_order_acq_rel)) {
+            if (apply_window_icon()) {
+                app_icon_applied = true;
+            }
+        }
         if (!is_dummy_driver && pointer_icon_dirty.exchange(false, std::memory_order_acq_rel)) {
             const int32_t icon_type = desired_pointer_icon.load(std::memory_order_acquire);
             if (icon_type != applied_pointer_icon) {
@@ -2346,6 +2388,7 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
     backend.set_ime_focus_rect_listener(nullptr);
     backend.set_clipboard_listener(nullptr);
     backend.set_display_resize_listener(nullptr);
+    backend.set_app_icon_listener(nullptr);
     dispatcher.stop();
     clear_transition_resources();
     if (cursor_hidden) {
