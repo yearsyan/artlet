@@ -20,6 +20,8 @@ import android.view.MotionEvent;
 import android.view.PointerIcon;
 import android.view.Surface;
 import android.view.SurfaceControl;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
@@ -33,6 +35,8 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.EditText;
 import android.widget.TextView;
+
+import com.android.internal.view.RootViewSurfaceTaker;
 
 import dev.artlet.bootstrap.NativeBridge;
 import dev.artlet.inspection.ViewTreeInspector;
@@ -113,6 +117,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     private final java.util.WeakHashMap<Object, Rect[]> mDisplayFrames = new java.util.WeakHashMap<>();
     private final View mDecorView;
     private HostInputQueue mInputQueue;
+    private SurfaceView mTakenSurface;
     private final HostContext mContext;
     private final HostWindowManager mWindowManager;
     private final Handler mMainHandler;
@@ -606,6 +611,21 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         }
     }
 
+    // Window.takeSurface gives the app a producer of its own. Keep it separate
+    // from the renderer's surface, which still composites this window and overlays.
+    // The existing BLAST path owns size, visibility, redraw and teardown callbacks.
+    private void attachTakenSurface() {
+        if (!(mDecorView instanceof RootViewSurfaceTaker)
+                || !(mDecorView instanceof ViewGroup)) return;
+        SurfaceHolder.Callback2 callback = ((RootViewSurfaceTaker) mDecorView).willYouTakeTheSurface();
+        if (callback == null) return;
+        mTakenSurface = new SurfaceView(mDecorView.getContext());
+        mTakenSurface.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        mTakenSurface.getHolder().addCallback(callback);
+        ((ViewGroup) mDecorView).addView(mTakenSurface,
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+    }
+
     public void attach() throws Exception {
         if (mAttached) return;
 
@@ -615,6 +635,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
             tracedFirstRoot = true;
             NativeBridge.markStartup("root_renderer_ready");
         }
+        attachTakenSurface();
         attachRootView(mDecorView, mMainWindow.attachInfo, /*isDecorView=*/true);
         mInputQueue = HostInputQueue.attach(mDecorView);
         seedWindowInsetsBestEffort(mRenderer.getWidth(), mRenderer.getHeight(), false);
@@ -656,6 +677,10 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         mUnderlays = Collections.emptyList();
         mPresenter = null;
         mAttached = false;
+        if (mTakenSurface != null) {
+            ((ViewGroup) mDecorView).removeView(mTakenSurface);
+            mTakenSurface = null;
+        }
         if (mInputQueue != null) {
             HostInputQueue queue = mInputQueue;
             mInputQueue = null;

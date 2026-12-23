@@ -16,6 +16,7 @@
 #include "guest/rewriter/platform.hpp"
 #include "guest/rewriter/jni.hpp"
 #include "guest/ndk/ndk_apis.hpp"
+#include "guest/translate/aapcs64.hpp"
 #include "platform/app_paths.hpp"
 #include "platform/resource_limits.hpp"
 #include "platform/guest_session.hpp"
@@ -331,6 +332,25 @@ void install_platform(Rewriter& engine, Imports& imports) {
     register_ndk_media_format_symbols(add, data);
     register_ndk_media_codec_symbols(add);
     register_ndk_egl_symbols(add);
+    auto vulkan = std::make_shared<Imports>();
+    register_ndk_vulkan_symbols([&](const VulkanSymbol& symbol) {
+        auto token = engine.add_import([symbol, vulkan](Registers& r, std::string&) {
+            VulkanArgs args{};
+            std::memcpy(args.x, r.x, sizeof(args.x));
+            for (size_t i = 0; i < 3; ++i) std::memcpy(&args.fp[i], r.q[i], sizeof(uint32_t));
+            args.stack = reinterpret_cast<const uint64_t*>(r.guest_sp());
+            uint64_t value = symbol.invoke(args);
+            if (symbol.proc_address && value) {
+                const auto* name = reinterpret_cast<const char*>(translate::strip_a64_tbi(args.x[1]));
+                auto it = vulkan->find(name);
+                value = it == vulkan->end() ? 0 : it->second;
+            }
+            r.x[0] = value;
+            return true;
+        });
+        imports.emplace(symbol.name, token);
+        vulkan->emplace(symbol.name, token);
+    });
     register_ndk_sync_symbols(add);
     register_ndk_nativehelper_symbols(add, +[](void* host_vm) -> void* {
         return Jni::guest_vm_for(host_vm);

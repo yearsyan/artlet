@@ -169,6 +169,10 @@ struct HostEglLayer::ContextRecord {
 };
 
 struct HostEglLayer::SurfaceRecord {
+    ~SurfaceRecord() {
+        if (host_surface_id) HostSurfaceRegistry::instance().replace_producer(host_surface_id, this, nullptr);
+    }
+
     EGLSurface handle = nullptr;
     void* phys_pbuffer = nullptr;
     void* phys_config = nullptr;
@@ -916,9 +920,13 @@ EGLSurface HostEglLayer::egl_create_window_surface(EGLDisplay dpy,
     rec->config = vc->logical_handle;
     rec->config_id = vc->config_id;
     rec->is_window = true;
+    if (!HostSurfaceRegistry::instance().replace_producer(host_surface_id, nullptr, rec.get())) {
+        set_error(kEglBadAlloc);
+        return nullptr;
+    }
+    rec->host_surface_id = host_surface_id;
     rec->pacing = std::make_shared<SwapState>();
     rec->opaque_alpha = (vc->alpha_size == 0);
-    rec->host_surface_id = host_surface_id;
     rec->native_window = win;
     rec->gl_colorspace = colorspace;
     if (!recreate_window_pbuffer_locked(*rec, w, h)) {

@@ -249,6 +249,14 @@ public:
     using RefreshCallback = void (*)(int64_t period_ns);
     void set_refresh_callback(RefreshCallback callback);
 
+    // FIFO producers share the display clock, with independent release slots.
+    struct SwapState {
+        int64_t last_release_ns = 0;
+        bool cancelled = false;
+    };
+    void pace_swap(SwapState& state, int interval);
+    void cancel_swap(const std::shared_ptr<SwapState>& state);
+
 private:
     HostEglLayer() = default;
 
@@ -272,12 +280,6 @@ private:
     mutable std::mutex mu_;
 
     // The Looper must never acquire the driver lock to deliver a pulse.
-    struct SwapState {
-        int64_t last_release_ns = 0;
-        bool cancelled = false;
-    };
-    void pace_swap(SwapState& state, int interval);
-    void cancel_swap(const std::shared_ptr<SwapState>& state);
     std::mutex pace_mu_;
     std::condition_variable pace_cv_;
     SwapTimeline timeline_;

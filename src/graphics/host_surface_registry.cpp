@@ -431,6 +431,15 @@ uint64_t HostSurfaceRegistry::find_surface_id_by_window(const void* native_windo
     return ops.find_surface_id_by_window ? ops.find_surface_id_by_window(native_window) : 0;
 }
 
+bool HostSurfaceRegistry::replace_producer(uint64_t id, const void* expected, const void* next) {
+    std::lock_guard lock(mu_);
+    auto it = producers_.find(id);
+    if ((it == producers_.end() ? nullptr : it->second) != expected) return false;
+    if (next) producers_[id] = next;
+    else if (it != producers_.end()) producers_.erase(it);
+    return true;
+}
+
 bool HostSurfaceRegistry::get_consumer_size(const void* native_window,
                                             int32_t* out_w,
                                             int32_t* out_h) const {

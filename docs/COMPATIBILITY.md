@@ -6,9 +6,9 @@ This document summarizes Artlet's current compatibility across **native librarie
 
 ## 1. Native Libraries (`.so` / NDK ABI)
 
-Coverage is audited by `scripts/audit_ndk_abi.py` across all **26** public `.so` libraries in the Android NDK r28 (API 35) ARM64 sysroot. Both **Linux ARM64 (Dynarmic)** and **macOS ARM64 (Rewriter)** statically register **2,747** symbols with **zero cross-backend drift**, while `libGLESv2.so` and `libGLESv3.so` dispatch dynamically through `HostGlesDispatch`. Linux x86_64 (`GuestLoader`) shares the same Bionic and NDK adaptation layer.
+The matrix covers **26** public `.so` libraries in the Android NDK r28 (API 35) ARM64 sysroot. The static audit (`scripts/audit_ndk_abi.py`) finds the same **2,896** registered symbols on **Linux ARM64 (Dynarmic)** and **macOS ARM64 (Rewriter)**. The GLES libraries dispatch dynamically through `HostGlesDispatch`. Linux x86_64 (`GuestLoader`) shares the same Bionic and NDK adaptation layer.
 
-Of the 26 public NDK libraries, **11 are complete or symbol-complete**, **5 are functional**, **2 are partial**, **1 is app-bundled**, **2 are unimplemented**, and **5 are out of scope / deprecated**.
+Of the 26 public NDK libraries, **11 are complete or symbol-complete**, **5 are functional**, **3 are partial**, **1 is app-bundled**, **1 is unimplemented**, and **5 are out of scope / deprecated**.
 
 | Library | ARM64 Symbol Coverage | Status | Notes |
 | --- | ---: | --- | --- |
@@ -31,13 +31,32 @@ Of the 26 public NDK libraries, **11 are complete or symbol-complete**, **5 are 
 | `libmediandk.so` | 71 / 304 (23.4%) | Partial | `AMediaFormat` typed accessors and synchronous `AMediaCodec` AVC/HEVC encode/decode + `Surface` output; `AMediaDrm` reports no DRM schemes; omits `AMediaExtractor`/`AMediaMuxer` and async codec callbacks |
 | `libjnigraphics.so` | 6 / 39 (15.4%) | Partial | Full `AndroidBitmap_*` family (6/6, including `getHardwareBuffer` and PNG `compress`); omits `AImageDecoder_*` (33) |
 | `libc++.so` | App-bundled | App-bundled | Linker script (`INPUT(-lc++_shared)`) in the NDK; apps ship `libc++_shared.so` or link statically over Artlet's Bionic/locale/`dl_iterate_phdr` base |
-| `libvulkan.so` | 0 / 233 (0.0%) | Unimplemented | Vulkan API (3D engines such as Flutter, Unity, and Unreal fall back to OpenGL ES / ANGLE) |
+| `libvulkan.so` | 149 / 233 (63.9%) | Partial | Vulkan 1.0 entry points, instance version query, Android surfaces and FIFO swapchains. See [Guest Vulkan](#guest-vulkan). |
 | `libcamera2ndk.so` | 0 / 72 (0.0%) | Unimplemented | NDK Camera2 API |
 | `libGLESv1_CM.so` | 0 / 278 (0.0%) | Out of scope | Legacy fixed-function OpenGL ES 1.x |
 | `libOpenMAXAL.so` | 0 / 44 (0.0%) | Out of scope | Superseded by `libmediandk.so` |
 | `libbinder_ndk.so` | 0 / 148 (0.0%) | Out of scope | Multi-process NDK Binder IPC (Artlet is a single-process container) |
 | `libneuralnetworks.so` | 0 / 69 (0.0%) | Out of scope | NNAPI hardware delegation (deprecated in Android 15; ML frameworks fall back to CPU) |
 | `libamidi.so` | 0 / 14 (0.0%) | Out of scope | Hardware MIDI device API |
+
+### Guest Vulkan
+
+Artlet provides a virtual `libvulkan.so` for APKs. It reports Vulkan 1.0 and exposes
+`VK_KHR_surface`, `VK_KHR_android_surface` and `VK_KHR_swapchain`. The NDK count
+measures registered entry points. It does not measure Vulkan conformance.
+
+- Linux loads `libvulkan.so.1`. The selected ICD can be a GPU driver or a software
+  implementation such as Mesa lavapipe. Check the device name in the
+  `[Artlet][Vulkan]` swapchain log.
+- Apple Silicon loads `libMoltenVK.dylib` directly. The Homebrew installation
+  (`brew install molten-vk`) is supported. The loader and driver are optional for GLES apps.
+- `--renderer` selects the Android UI renderer. `ARTLET_ANGLE_BACKEND` selects the
+  macOS guest GLES backend. Neither setting forces an APK to use Vulkan.
+- FIFO swapchains support 2–4 single-layer RGBA8 or BGRA8 images. Presentation
+  waits for the GPU copy and reads the image back for composition. No Android
+  hardware buffer import/export, external synchronization or zero-copy presentation
+  is provided. Guest validation layers and custom allocation callbacks are
+  unsupported. The bridge uses the driver's default allocator.
 
 ### Key Native Subsystem Notes
 

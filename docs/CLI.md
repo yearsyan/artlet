@@ -90,7 +90,7 @@ Explicit CLI or environment paths are **fail-fast**: Artlet does not silently fa
 
 | Flag | Value | Default | Env Var | Description |
 | --- | --- | --- | --- | --- |
-| `--renderer` | `auto \| gpu \| cpu` | `auto` | `ARTLET_RENDERER` | Graphics pipeline selection. `auto` prefers host GPU (EGL/GLES on Linux, ANGLE Metal on macOS) and falls back to Skia CPU. |
+| `--renderer` | `auto \| gpu \| cpu` | `auto` | `ARTLET_RENDERER` | Android UI rendering. `auto` prefers the host GPU (EGL/GLES on Linux, ANGLE Metal on macOS) and falls back to Skia CPU. APKs select [guest Vulkan](COMPATIBILITY.md#guest-vulkan) independently. |
 | `--webview` | `auto \| none \| <id>` | `auto` | `ARTLET_WEBVIEW` | Lazy WebView plugin mode (`auto` picks first compatible `webview-*` plugin; `none` forces `NullEngine`; `<id>` selects `webview-<id>`). See [WEBVIEW.md](WEBVIEW.md). |
 | `--webview-plugins` | `<dir>` | `<exe_dir>/plugins` | `ARTLET_WEBVIEW_PLUGINS` | Directory containing trusted `webview-<id>` plugins. Must exist if specified explicitly. |
 | `--audio` | `auto \| sdl \| off` | `auto` | `ARTLET_AUDIO` | Host audio backend. `auto` enables SDL3 audio for windowed runs and disables it in `--headless`; `sdl` enables SDL3 audio even in `--headless`; `off` (or any other value) uses a nominal-rate silent clock. |

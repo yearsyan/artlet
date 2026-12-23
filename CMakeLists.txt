@@ -344,6 +344,9 @@ add_library(artlet_guest STATIC
     src/guest/ndk/android_sensors.cpp
     src/guest/ndk/android_gles.cpp
     src/guest/ndk/android_egl.cpp
+    src/guest/ndk/android_vulkan.cpp
+    src/guest/ndk/vulkan_transfer.cpp
+    src/guest/ndk/vulkan_wsi.cpp
     src/guest/ndk/android_native_window.cpp
     src/guest/ndk/android_surface_control.cpp
     src/guest/ndk/android_graphics.cpp
@@ -361,6 +364,19 @@ target_include_directories(artlet_guest PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_include_directories(artlet_guest PRIVATE ${JNI_INCLUDE_DIRS})
+# Only the Vulkan declarations are needed. Load a driver on demand so APKs
+# using GLES continue to run on installations without a Vulkan loader.
+find_path(ARTLET_VULKAN_HEADERS vulkan/vulkan_android.h)
+if(NOT ARTLET_VULKAN_HEADERS)
+    include(FetchContent)
+    FetchContent_Declare(artlet_vulkan_headers
+        URL https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/refs/tags/v1.3.296
+        URL_HASH SHA256=e204e0b3c19f622d197df945737f5db913d6621830999b8578d34e80a7c90585
+        SOURCE_SUBDIR headers_only)
+    FetchContent_MakeAvailable(artlet_vulkan_headers)
+    set(ARTLET_VULKAN_HEADERS "${artlet_vulkan_headers_SOURCE_DIR}/include")
+endif()
+target_include_directories(artlet_guest SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
 target_link_libraries(artlet_guest PRIVATE artlet_audio_decoder)
 target_link_libraries(artlet_guest PUBLIC artlet_gfx artlet_warnings ${CMAKE_DL_LIBS} Threads::Threads resolv)
 target_link_libraries(artlet_guest PRIVATE framework_connectivity_jni)
