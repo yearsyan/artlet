@@ -147,7 +147,7 @@ Explicit CLI or environment paths are **fail-fast**: Artlet does not silently fa
 | `wait-idle` | `wait-idle [mode] [--timeout-ms <1..600000>] [--after-input <seq>]` | Block until the app reaches the requested idle barrier (`main`, `frame`, `ui`, `test`, or `stable`; default `ui`, default timeout `2000` ms). `--timeout` is an alias for `--timeout-ms`. |
 | `wait-for` | `wait-for [<selector>] [--gone] [--activity <substr>] [--change] [--since-tree-version <v>] [--since-frame <id>] [--timeout-ms <ms>] [--interval-ms <ms>] [--include-tree] [--compact] [--interactive]` | Wait non-blockingly until a UI selector appears (or disappears with `--gone`), the foreground Activity matches `<substr>`, or the tree/frame advances. Exits `0` if matched, `1` on timeout (`matched: false`). |
 | `snapshot` | `snapshot <out.png> [--unmerged] [--compact] [--interactive] [--annotate] [--max-dim <128..4096>] [--scale <0.1..1.0>]` | Atomically capture the current UI tree and RGBA framebuffer, write `<out.png>`, and print snapshot metadata + tree JSON to stdout. See [§4.5](#45-snapshots--set-of-mark). |
-| `frame-stats` | `frame-stats [--reset] [--samples]` | Query (and optionally reset or include per-frame samples from) VSync scheduling telemetry. |
+| `frame-stats` | `frame-stats [--reset] [--samples]` | Query VSync scheduling telemetry. `vsync.requestToDispatchMs` measures the time from the first request to dispatch. `vsync.lateLatchesTotal` counts real-time requests served on a pulse whose boundary had just passed. |
 | `stop` | `stop` | Request graceful Activity teardown and process exit. |
 
 ### 4.2 Unified Node Selector Flags

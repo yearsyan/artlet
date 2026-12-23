@@ -122,6 +122,7 @@ uint64_t FrameTelemetry::reset() {
     ++reset_generation_;
     window_start_ns_ = pal::host_monotonic_ns();
     vsync_missed_slots_total_ = 0;
+    vsync_late_latches_total_ = 0;
     vsync_anomalies_total_ = 0;
     frames_visual_changed_ = 0;
     has_prev_frame_ = false;
@@ -170,6 +171,10 @@ void FrameTelemetry::record_vsync(const VsyncSample& sample) {
     if (!enabled()) return;
     std::lock_guard<std::mutex> lock(mu_);
     vsync_ring_.push(sample);
+    if (!(sample.flags & kVsyncFlagPumpedSync) && sample.scheduled_ns > 0 &&
+        sample.request_ns >= sample.scheduled_ns) {
+        ++vsync_late_latches_total_;
+    }
     if (sample.missed_slots > 0) {
         vsync_missed_slots_total_ += static_cast<uint64_t>(sample.missed_slots);
     }
@@ -397,6 +402,7 @@ json::Value FrameTelemetry::build_stats_json(bool include_samples) const {
     {
         std::vector<double> dev_ms;
         std::vector<double> wake_to_disp_ms;
+        std::vector<double> request_to_disp_ms;
         std::vector<double> disp_to_frame_ms;
         std::vector<double> interval_ms;
 
@@ -426,6 +432,9 @@ json::Value FrameTelemetry::build_stats_json(bool include_samples) const {
             }
             if (!pumped && v.wake_ns > 0 && v.dispatch_ns >= v.wake_ns) {
                 wake_to_disp_ms.push_back(static_cast<double>(v.dispatch_ns - v.wake_ns) / 1e6);
+            }
+            if (!pumped && v.request_ns > 0 && v.dispatch_ns >= v.request_ns) {
+                request_to_disp_ms.push_back(static_cast<double>(v.dispatch_ns - v.request_ns) / 1e6);
             }
             if (v.frame_start_ns > 0 && v.dispatch_ns > 0 && v.frame_start_ns >= v.dispatch_ns) {
                 disp_to_frame_ms.push_back(static_cast<double>(v.frame_start_ns - v.dispatch_ns) / 1e6);
@@ -471,6 +480,8 @@ json::Value FrameTelemetry::build_stats_json(bool include_samples) const {
         vo["stored"] = static_cast<uint64_t>(vsync_ring_.count);
         vo["overwritten"] = vsync_ring_.overwritten;
         vo["missedSlotsTotal"] = vsync_missed_slots_total_;
+        vo["lateLatchesTotal"] = vsync_late_latches_total_;
+        vo["requestToDispatchMs"] = dist_json(std::move(request_to_disp_ms));
         vo["anomaliesTotal"] = vsync_anomalies_total_;
         vo["dispatchDeviationMs"] = dist_json(std::move(dev_ms));
         vo["wakeToDispatchMs"] = dist_json(std::move(wake_to_disp_ms));

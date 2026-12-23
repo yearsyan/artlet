@@ -788,6 +788,7 @@ void on_native_child_scene_invalidated(uint64_t root_sc_id, uint64_t surface_id,
         return;
     }
     if (env) {
+        if (surface_id) gfx::HostVsyncEngine::instance().note_child_update();
         env->CallStaticVoidMethod(cls, mid, static_cast<jlong>(root_sc_id),
                                   static_cast<jlong>(surface_id));
         if (env->ExceptionCheck()) env->ExceptionClear();

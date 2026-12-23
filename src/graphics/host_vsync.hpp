@@ -69,9 +69,9 @@ public:
 
     void reset(uint32_t refresh_num = 60, uint32_t refresh_den = 1, uint32_t cadence_divisor = 1);
 
-    // Arms the next valid slot strictly after both last_delivered_slot_ and now_ns.
-    // Idempotent if already armed.
-    VsyncArmResult arm(int64_t now_ns);
+    // Ordinary requests target a future slot. A fresh child update may still
+    // use the next undelivered slot just after its boundary. Idempotent while armed.
+    VsyncArmResult arm(int64_t now_ns, int64_t child_update_ns = 0);
 
     // Consumes an expired timer wakeup at now_ns.
     // - If not armed -> Action::None.
@@ -145,6 +145,7 @@ private:
     uint64_t next_vsync_id_ = 1;
 
     bool armed_ = false;
+    int64_t last_realtime_wake_ns_ = 0;
     int64_t armed_target_slot_ = -1;
     int64_t armed_target_ns_ = 0;
     int64_t first_request_ns_ = 0;
@@ -171,6 +172,9 @@ public:
 
     // Called from Java HostVsyncScheduler.scheduleVsync() when realtime delivery is needed.
     void schedule_next();
+
+    // Producer hint only. The main Looper still owns the request and timer.
+    void note_child_update();
 
     // Called from Java MessageQueue FD listener when wake_fd becomes readable.
     // Drains the FD, consumes due slot, re-arms if early/anomalous, and returns true if
@@ -229,6 +233,7 @@ private:
 
     mutable std::mutex mu_;
     std::atomic<bool> initialized_{false};
+    std::atomic<int64_t> child_update_ns_{0};
     bool controlled_ = false;
     bool paused_ = false;
     uint32_t max_fps_cap_ = 0;

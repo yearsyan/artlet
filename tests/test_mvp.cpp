@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -473,7 +474,7 @@ void test_frame_telemetry() {
         vs.generation = 1;
         vs.slot = i + 1;
         vs.vsync_id = static_cast<uint64_t>(i + 1);
-        vs.request_ns = sched - 10'000'000LL;
+        vs.request_ns = i == 2 ? sched + 50'000LL : sched - 10'000'000LL;
         vs.scheduled_ns = sched;
         vs.wake_ns = sched + 100'000LL;
         vs.dispatch_ns = disp;
@@ -529,6 +530,8 @@ void test_frame_telemetry() {
     ARTLET_CHECK(stats.get("resetGeneration").as_int() == static_cast<int64_t>(gen1));
     ARTLET_CHECK(stats.get("vsync").get("total").as_int() == 10);
     ARTLET_CHECK(stats.get("vsync").get("missedSlotsTotal").as_int() == 1);
+    ARTLET_CHECK(stats.get("vsync").get("lateLatchesTotal").as_int() == 1);
+    ARTLET_CHECK(stats.get("vsync").get("requestToDispatchMs").get("count").as_int() == 10);
     ARTLET_CHECK(stats.get("vsync").get("dispatchDeviationMs").get("p50").as_double() > 0.49);
     ARTLET_CHECK(stats.get("vsync").get("dispatchDeviationMs").get("p50").as_double() < 0.51);
     // Missed slot at index 5 splits the 10 samples into two clean streaks of 5 (P2c).
@@ -575,6 +578,7 @@ void test_frame_telemetry() {
 
     const uint64_t gen2 = tel.reset();
     ARTLET_CHECK(gen2 == gen1 + 1);
+    ARTLET_CHECK(tel.build_stats_json(false).get("vsync").get("lateLatchesTotal").as_int() == 0);
     ARTLET_CHECK(tel.build_stats_json(false).get("frames").get("total").as_int() == 0);
     tel.set_enabled(false);
     std::cout << "[PASS] test_frame_telemetry\n";
@@ -733,6 +737,63 @@ void test_vsync_timeline_and_engine() {
         ARTLET_CHECK(latest.deadline_ns > c120.pulse.intended_vsync_ns + 300'000LL);
         ARTLET_CHECK(latest.expected_presentation_ns > latest.deadline_ns);
         ARTLET_CHECK(latest.vsync_id > c120.pulse.vsync_id);
+    }
+
+    // A child producer can straddle consecutive display boundaries. Preserve
+    // the exact grid, including when the UI receives the update one tick late.
+    for (const auto hz : {60u, 120u}) {
+        VsyncTimeline tl;
+        tl.reset(hz, 1, 1);
+        const auto first = tl.arm(1'000'000'000LL);
+        tl.consume_due(first.target_ns);
+        const int64_t jitter = tl.frame_interval_ns() / 10;
+        for (int slot = 2; slot <= 121; ++slot) {
+            const auto boundary = tl.slot_time_ns(slot);
+            const auto request = boundary + (slot % 2 ? -jitter : jitter);
+            const auto update = request - 100'000;
+            const auto armed = tl.arm(request, update);
+            ARTLET_CHECK(armed.newly_armed && armed.target_ns == boundary);
+            ARTLET_CHECK(!tl.arm(request, update).newly_armed);
+            const auto wake = std::max(request, boundary);
+            const auto pulse = tl.consume_due(wake);
+            ARTLET_CHECK(pulse.action == VsyncConsumeResult::Action::Deliver);
+            ARTLET_CHECK(pulse.pulse.slot == slot && pulse.pulse.missed_slots == 0);
+            ARTLET_CHECK(pulse.pulse.request_ns == request);
+            ARTLET_CHECK(pulse.pulse.deadline_ns == tl.slot_time_ns(slot + 1));
+            ARTLET_CHECK(tl.consume_due(wake).action == VsyncConsumeResult::Action::None);
+        }
+
+        const auto t = tl.slot_time_ns(122);
+        const auto window = tl.frame_interval_ns() / 2;
+        const auto next = [&tl](int64_t now, int64_t update) {
+            auto copy = tl;
+            return copy.arm(now, update).target_slot;
+        };
+        ARTLET_CHECK(next(t + window, t - window) == 122);
+        ARTLET_CHECK(next(t + window + 1, t) == 123);
+        ARTLET_CHECK(next(t + jitter, t - window - 1) == 123);
+        ARTLET_CHECK(next(t + jitter, 0) == 123);
+        const auto idle = tl.slot_time_ns(130);
+        ARTLET_CHECK(next(idle, idle) == 131);
+
+        auto paused = tl;
+        paused.cancel_arm();
+        ARTLET_CHECK(paused.arm(t, t).target_slot == 123);
+        auto pumped = tl;
+        pumped.consume_sync_pump(tl.slot_time_ns(121) + jitter);
+        ARTLET_CHECK(pumped.arm(t, t).target_slot == 123);
+
+        auto changed = tl;
+        changed.reconfigure_rate(144, 1, 1, t);
+        const auto next_rate_tick = changed.slot_time_ns(1);
+        ARTLET_CHECK(changed.arm(next_rate_tick, next_rate_tick).target_slot == 2);
+
+        // The Looper woke near the end of its previous slot. It must not
+        // deliver two callbacks only a few microseconds apart.
+        tl.arm(t - jitter);
+        const auto following = tl.slot_time_ns(123);
+        tl.consume_due(following - 50'000);
+        ARTLET_CHECK(tl.arm(following, following).target_slot == 124);
     }
 
     // 2b. Zero-epoch arming (P2a), 120Hz DisplayLink + divisor 2 phase stability & non-starvation (P0 #3),

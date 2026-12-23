@@ -122,6 +122,20 @@ transitions. An explicit pixel request downloads the image once for that
 frame. If the display probe or frame export fails, HWUI can publish RGBA
 through the existing callback.
 
+### Child surface scheduling
+
+A child surface update records a monotonic timestamp before notifying the
+main Looper. The Looper coalesces invalidations and requests a traversal
+through Choreographer. When a request arrives just after an unarmed VSync
+boundary, the scheduler can still deliver that pulse once. The update and
+request must fall within half a period of the boundary, the preceding
+pulse must have been delivered in real time, and at least half
+of a period must have elapsed since that wake. The original display
+timestamps and deadlines stay on the same refresh grid.
+
+Ordinary requests target the next future pulse. Idle gaps, synchronous
+pumps, pause and refresh rate changes do not trigger catch-up delivery.
+
 ### Guest GLES presentation
 
 For a GPU-backed scene, `eglSwapBuffers` can publish a SurfaceView through the
