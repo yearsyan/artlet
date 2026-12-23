@@ -137,7 +137,10 @@ struct GlFns {
     PFNGLBINDBUFFERPROC glBindBuffer = nullptr;
     PFNGLBUFFERDATAPROC glBufferData = nullptr;
     PFNGLENABLEVERTEXATTRIBARRAYPROC glEnableVertexAttribArray = nullptr;
-    PFNGLDISABLEVERTEXATTRIBARRAYPROC glDisableVertexAttribArray = nullptr;
+    PFNGLGENVERTEXARRAYSOESPROC glGenVertexArrays = nullptr;
+    PFNGLBINDVERTEXARRAYOESPROC glBindVertexArray = nullptr;
+    PFNGLDELETEVERTEXARRAYSOESPROC glDeleteVertexArrays = nullptr;
+    PFNGLGETSTRINGPROC glGetString = nullptr;
     PFNGLVERTEXATTRIBPOINTERPROC glVertexAttribPointer = nullptr;
     PFNGLDRAWARRAYSPROC glDrawArrays = nullptr;
     PFNGLVIEWPORTPROC glViewport = nullptr;
@@ -215,7 +218,10 @@ struct GlFns {
                lg("glBindBuffer", &glBindBuffer) &&
                lg("glBufferData", &glBufferData) &&
                lg("glEnableVertexAttribArray", &glEnableVertexAttribArray) &&
-               lg("glDisableVertexAttribArray", &glDisableVertexAttribArray) &&
+               lg("glGetString", &glGetString) &&
+               lg("glGenVertexArraysOES", &glGenVertexArrays) &&
+               lg("glBindVertexArrayOES", &glBindVertexArray) &&
+               lg("glDeleteVertexArraysOES", &glDeleteVertexArrays) &&
                lg("glVertexAttribPointer", &glVertexAttribPointer) &&
                lg("glDrawArrays", &glDrawArrays) &&
                lg("glViewport", &glViewport) &&
@@ -237,6 +243,7 @@ struct SavedGlState {
     GLint active_tex = 0;
     GLint tex2d = 0;
     GLint array_buf = 0;
+    GLint vao = 0;
     GLboolean blend = GL_FALSE;
     GLboolean scissor = GL_FALSE;
 
@@ -245,8 +252,10 @@ struct SavedGlState {
         gl.glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
         gl.glGetIntegerv(GL_VIEWPORT, vp);
         gl.glGetIntegerv(GL_ACTIVE_TEXTURE, &active_tex);
+        if (active_tex != GL_TEXTURE0) gl.glActiveTexture(GL_TEXTURE0);
         gl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex2d);
         gl.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array_buf);
+        gl.glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &vao);
         blend = gl.glIsEnabled(GL_BLEND);
         scissor = gl.glIsEnabled(GL_SCISSOR_TEST);
     }
@@ -255,8 +264,10 @@ struct SavedGlState {
         gl.glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(fbo));
         gl.glViewport(vp[0], vp[1], vp[2], vp[3]);
         gl.glUseProgram(static_cast<GLuint>(prog));
-        gl.glActiveTexture(static_cast<GLenum>(active_tex));
+        gl.glActiveTexture(GL_TEXTURE0);
         gl.glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(tex2d));
+        if (active_tex != GL_TEXTURE0) gl.glActiveTexture(static_cast<GLenum>(active_tex));
+        gl.glBindVertexArray(static_cast<GLuint>(vao));
         gl.glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(array_buf));
         if (blend) gl.glEnable(GL_BLEND); else gl.glDisable(GL_BLEND);
         if (scissor) gl.glEnable(GL_SCISSOR_TEST); else gl.glDisable(GL_SCISSOR_TEST);
@@ -308,6 +319,7 @@ public:
 
     ~LinuxGlPresenter() override {
         clear_resize_snapshot();
+        if (quad_vao_) gl_.glDeleteVertexArrays(1, &quad_vao_);
         if (overlay_tex_) gl_.glDeleteTextures(1, &overlay_tex_);
         if (quad_screen_vbo_) gl_.glDeleteBuffers(1, &quad_screen_vbo_);
         if (quad_fbo_vbo_) gl_.glDeleteBuffers(1, &quad_fbo_vbo_);
@@ -319,7 +331,11 @@ public:
     }
 
     bool init() {
+        const auto* extensions = reinterpret_cast<const char*>(gl_.glGetString(GL_EXTENSIONS));
+        if (!extensions || !std::strstr(extensions, "GL_OES_vertex_array_object")) return false;
         SavedGlState guard(gl_);
+        gl_.glGenVertexArrays(1, &quad_vao_);
+        if (!quad_vao_) return false;
         prog_image_ = compile_program(gl_, kFragImage);
         prog_alpha_ = compile_program(gl_, kFragImageAlpha);
         prog_blur_ = compile_program(gl_, kFragBlur);
@@ -719,6 +735,9 @@ private:
     }
 
     void draw_quad(GLuint vbo = 0) {
+        // SDL caches its attribute enables and pointers across presents. Keep
+        // them intact when the next frame switches back to SDL_RenderTexture.
+        gl_.glBindVertexArray(quad_vao_);
         gl_.glBindBuffer(GL_ARRAY_BUFFER, vbo ? vbo : quad_screen_vbo_);
         gl_.glEnableVertexAttribArray(0);
         gl_.glEnableVertexAttribArray(1);
@@ -726,11 +745,10 @@ private:
         gl_.glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
                                   reinterpret_cast<const void*>(2 * sizeof(float)));
         gl_.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        gl_.glDisableVertexAttribArray(0);
-        gl_.glDisableVertexAttribArray(1);
     }
 
     SDL_Renderer* renderer_ = nullptr;
+    GLuint quad_vao_ = 0;
     EGLDisplay dpy_ = EGL_NO_DISPLAY;
     GlFns gl_{};
     GLuint prog_image_ = 0;
