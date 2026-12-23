@@ -55,6 +55,16 @@ final class HostWindowScene {
     }
 
     final List<Layer> layers = new ArrayList<>();
+    boolean reuseSoftwareContent;
+
+    boolean hasBufferLayer() {
+        for (Layer layer : layers) {
+            for (HostChildLayer child : layer.children) {
+                if (child != null && child.bufferBacked) return true;
+            }
+        }
+        return false;
+    }
 
     void addSystemBar(View view, Object attachInfo, int top, HostRenderer renderer) {
         layers.add(new Layer(view, attachInfo, 0, top, null, Collections.emptyList(), renderer));
@@ -81,10 +91,10 @@ final class HostWindowScene {
                         hasBehind = true;
                     }
                 }
-                // A CLEAR operation (notably SurfaceView hole punching) must never erase a
-                // lower window. The ordinary opaque, single-window case needs no extra layer.
+                // Isolate CLEAR (including SurfaceView hole punching) from lower layers.
+                // A software window has already applied CLEAR to its own bitmap.
                 int content = canvas.getSaveCount();
-                if (hasBehind || (i > 0 && layer.alpha == 255)) {
+                if (layer.softwareContent == null && (hasBehind || (i > 0 && layer.alpha == 255))) {
                     canvas.saveLayer(0, 0, width, height, null);
                 }
                 if (layer.softwareContent != null) {

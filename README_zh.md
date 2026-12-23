@@ -23,7 +23,7 @@ Artlet 不启动虚拟机或容器，也不依赖内核 `/dev/binder` 驱动与�
 | **调试与控制** | 本地 JSON-RPC + 共享内存同帧 UI 树/截图、基础 ADB / `scrcpy`（不支持 `am instrument`） | 内置 `adbd`，直接支持 `adb install` 与 `am instrument` 测试 |
 | **软件兼容性** | 系统服务部分实现，不支持多进程和 DRM，加固壳 APK 易失败 | 较高；官方 AOSP 桩与原生 WebView 更成熟，但 Linux 下需 APK 自带 `x86_64` 库 |
 
-使用 Vulkan 的 APK 在 Linux 上需要 Vulkan 加载器和驱动，在 Apple Silicon 上需要 MoltenVK（`brew install molten-vk`）。Artlet 按需加载这些库。驱动和运行时包支持时，HWUI 会通过共享 GPU 图像采样 Vulkan 画面。其他配置会回退到像素读回。详见 [Vulkan 支持范围](docs/COMPATIBILITY.md#guest-vulkan)。
+使用 Vulkan 的 APK 在 Linux 上需要 Vulkan 加载器和驱动，在 Apple Silicon 上需要 MoltenVK（`brew install molten-vk`）。Artlet 按需加载这些库。驱动和运行时包支持时，HWUI 会通过共享 GPU 图像采样 [GLES](docs/COMPATIBILITY.md#guest-gles) 和 Vulkan 的 SurfaceView 画面。其他配置会回退到像素读回。详见 [Vulkan 支持范围](docs/COMPATIBILITY.md#guest-vulkan)。
 
 ## 基本用法
 

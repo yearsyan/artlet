@@ -813,8 +813,11 @@ json::Value ArtRuntimeBackend::status_json() const {
             gfx["childFramesPublished"] = surf_st.child_frames_published;
             gfx["vulkanSharedFrames"] = surf_st.vulkan_shared_frames;
             gfx["vulkanReadbacks"] = surf_st.vulkan_readbacks;
+            gfx["glesSharedFrames"] = surf_st.gles_shared_frames;
+            gfx["glesReadbacks"] = surf_st.gles_readbacks;
             gfx["gpuBufferDraws"] = surf_st.gpu_buffer_draws;
             gfx["rasterBufferDraws"] = surf_st.raster_buffer_draws;
+            gfx["bufferReadbacks"] = surf_st.buffer_readbacks;
             gfx["bufferDrawFailures"] = surf_st.buffer_draw_failures;
         }
         if (!graphics_telemetry_.fallback_reason.empty()) {

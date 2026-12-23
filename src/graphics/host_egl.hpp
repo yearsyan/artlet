@@ -14,6 +14,7 @@
 
 namespace artlet::gfx {
 
+struct PhysEglFns;
 namespace ahb { struct Buffer; struct ExternalImage; }
 
 // Portable Khronos EGL 1.5 ABI types (exact ABI match with Android NDK & Linux libEGL).
@@ -270,7 +271,6 @@ private:
     struct SurfaceRecord;
     struct DisplayRecord;
     struct ThreadEglState;
-    struct PhysEglFns;
 
     static ThreadEglState& tls();
     bool ensure_physical_display_locked();

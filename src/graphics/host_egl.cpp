@@ -20,6 +20,7 @@
 #include <thread>
 
 #include "graphics/host_gles_dispatch.hpp"
+#include "graphics/physical_egl.hpp"
 #include "graphics/hardware_buffer.hpp"
 #include "graphics/host_surface_registry.hpp"
 #include "platform/startup_trace.hpp"
@@ -37,6 +38,34 @@ constexpr uintptr_t kSyncHandleMask = 0x50000000u;
 
 constexpr int32_t kWindowFormatRgba8888 = 1;
 constexpr int32_t kWindowFormatRgbx8888 = 2;
+
+#if defined(__APPLE__)
+template <class Copy>
+bool read_pack_buffer(const HostGlesDispatch::CoreFns& gl, int w, int h, Copy copy) {
+    const auto bytes = static_cast<GLsizeiptr>(w) * h * 4;
+    // A client-memory read on ANGLE Metal can wait for work from another
+    // context while holding the share-group lock. Queue the copy on the GPU
+    // first, then finish our own commands before mapping the result.
+    if (!gl.genBuffers || !gl.deleteBuffers || !gl.bindBuffer || !gl.bufferData ||
+        !gl.mapBufferRange || !gl.unmapBuffer || !gl.finish) return false;
+    constexpr GLenum kGlStreamRead = 0x88E1;
+    constexpr GLbitfield kGlMapReadBit = 0x0001;
+    GLuint pbo = 0;
+    gl.genBuffers(1, &pbo);
+    if (!pbo) return false;
+    gl.bindBuffer(kGlPixelPackBuffer, pbo);
+    gl.bufferData(kGlPixelPackBuffer, bytes, nullptr, kGlStreamRead);
+    gl.readPixels(0, 0, w, h, kGlRgba, kGlUnsignedByte, nullptr);
+    gl.finish();
+    const auto* mapped = static_cast<const uint8_t*>(
+        gl.mapBufferRange(kGlPixelPackBuffer, 0, bytes, kGlMapReadBit));
+    if (mapped) copy(mapped);
+    const bool ok = mapped && gl.unmapBuffer(kGlPixelPackBuffer);
+    gl.bindBuffer(kGlPixelPackBuffer, 0);
+    gl.deleteBuffers(1, &pbo);
+    return ok;
+}
+#endif
 
 bool read_window_pixels(const HostGlesDispatch::CoreFns& gl, [[maybe_unused]] bool es3,
                         int32_t w, int32_t h, bool opaque_alpha, std::vector<uint8_t>& top_down) {
@@ -64,28 +93,7 @@ bool read_window_pixels(const HostGlesDispatch::CoreFns& gl, [[maybe_unused]] bo
     };
 
 #if defined(__APPLE__)
-    // A client-memory read on ANGLE Metal can wait for work from another
-    // context while holding the share-group lock. Queue the copy on the GPU
-    // first, then finish our own commands before mapping the result.
-    if (es3 && gl.genBuffers && gl.deleteBuffers && gl.bindBuffer && gl.bufferData &&
-        gl.mapBufferRange && gl.unmapBuffer && gl.finish) {
-        constexpr GLenum kGlStreamRead = 0x88E1;
-        constexpr GLbitfield kGlMapReadBit = 0x0001;
-        GLuint pbo = 0;
-        gl.genBuffers(1, &pbo);
-        if (!pbo) return false;
-        gl.bindBuffer(kGlPixelPackBuffer, pbo);
-        gl.bufferData(kGlPixelPackBuffer, top_down.size(), nullptr, kGlStreamRead);
-        gl.readPixels(0, 0, w, h, kGlRgba, kGlUnsignedByte, nullptr);
-        gl.finish();
-        const auto* mapped = static_cast<const uint8_t*>(
-            gl.mapBufferRange(kGlPixelPackBuffer, 0, top_down.size(), kGlMapReadBit));
-        if (mapped) copy(mapped);
-        const bool ok = mapped && gl.unmapBuffer(kGlPixelPackBuffer);
-        gl.bindBuffer(kGlPixelPackBuffer, 0);
-        gl.deleteBuffers(1, &pbo);
-        return ok;
-    }
+    if (es3) return read_pack_buffer(gl, w, h, copy);
     // ES2 fallback needs a completed resolve before reading a multisampled Pbuffer.
     if (gl.finish) gl.finish();
 #endif
@@ -95,37 +103,86 @@ bool read_window_pixels(const HostGlesDispatch::CoreFns& gl, [[maybe_unused]] bo
     return true;
 }
 
-}  // namespace
+bool read_guest_window(const HostGlesDispatch::CoreFns& gl, int client_ver, int w, int h,
+                       bool opaque_alpha, std::vector<uint8_t>& top_down) {
+    // Save GL framebuffer & pixel-pack state cleanly (ES2 vs ES3 aware).
+    bool is_es3 = client_ver >= 3;
+    // Mesa and ANGLE can return ES3 for an ES2 request. Use the actual
+    // version both for the pack-buffer path and for saving guest GL state.
+    if (!is_es3 && gl.getString) {
+        constexpr GLenum kGlVersion = 0x1F02;
+        const auto* version = reinterpret_cast<const char*>(gl.getString(kGlVersion));
+        is_es3 = version && std::strncmp(version, "OpenGL ES 3.", 12) == 0;
+    }
+    GLint prev_draw_fbo = 0;
+    GLint prev_read_fbo = 0;
+    GLint prev_default_read_buf = static_cast<GLint>(kGlBack);
+    GLint prev_pack_pbo = 0;
+    GLint prev_pack_align = 4;
+    GLint prev_pack_row_len = 0;
+    GLint prev_pack_skip_rows = 0;
+    GLint prev_pack_skip_pixels = 0;
 
-struct HostEglLayer::PhysEglFns {
-    EGLProc (*getProcAddress)(const char*) = nullptr;
-    const char* (*queryString)(void*, EGLint) = nullptr;
-    void* (*getDisplay)(void*) = nullptr;
-    void* (*getPlatformDisplayEXT)(EGLenum, void*, const EGLint*) = nullptr;
-    EGLBoolean (*initialize)(void*, EGLint*, EGLint*) = nullptr;
-    EGLBoolean (*bindAPI)(EGLenum) = nullptr;
-    EGLBoolean (*getConfigs)(void*, void**, EGLint, EGLint*) = nullptr;
-    EGLBoolean (*getConfigAttrib)(void*, void*, EGLint, EGLint*) = nullptr;
-    void* (*createPbufferSurface)(void*, void*, const EGLint*) = nullptr;
-    EGLBoolean (*destroySurface)(void*, void*) = nullptr;
-    void* (*createContext)(void*, void*, void*, const EGLint*) = nullptr;
-    EGLBoolean (*destroyContext)(void*, void*) = nullptr;
-    EGLBoolean (*makeCurrent)(void*, void*, void*, void*) = nullptr;
-    EGLDisplay (*getCurrentDisplay)() = nullptr;
-    EGLContext (*getCurrentContext)() = nullptr;
-    EGLSurface (*getCurrentSurface)(EGLint) = nullptr;
-    EGLBoolean (*releaseThread)(void) = nullptr;
-    EGLBoolean (*waitClient)(void) = nullptr;
-    EGLint (*getError)(void) = nullptr;
-    void* (*createImageKHR)(void*, void*, EGLenum, void*, const EGLint*) = nullptr;
-    EGLBoolean (*destroyImageKHR)(void*, void*) = nullptr;
-    void* (*createSyncKHR)(void*, EGLenum, const EGLint*) = nullptr;
-    EGLBoolean (*destroySyncKHR)(void*, void*) = nullptr;
-    EGLint (*clientWaitSyncKHR)(void*, void*, EGLint, EGLTime) = nullptr;
-    EGLBoolean (*getSyncAttribKHR)(void*, void*, EGLint, EGLint*) = nullptr;
-    EGLint (*waitSyncKHR)(void*, void*, EGLint) = nullptr;
-    EGLint (*dupNativeFenceFDANDROID)(void*, void*) = nullptr;
-};
+    if (is_es3) {
+        gl.getIntegerv(kGlDrawFramebufferBinding, &prev_draw_fbo);
+        gl.getIntegerv(kGlReadFramebufferBinding, &prev_read_fbo);
+        gl.getIntegerv(kGlPixelPackBufferBinding, &prev_pack_pbo);
+        gl.getIntegerv(kGlPackRowLength, &prev_pack_row_len);
+        gl.getIntegerv(kGlPackSkipRows, &prev_pack_skip_rows);
+        gl.getIntegerv(kGlPackSkipPixels, &prev_pack_skip_pixels);
+    } else {
+        gl.getIntegerv(kGlFramebufferBinding, &prev_draw_fbo);
+        prev_read_fbo = prev_draw_fbo;
+    }
+    gl.getIntegerv(kGlPackAlignment, &prev_pack_align);
+
+    if (is_es3) {
+        if (prev_read_fbo != 0) gl.bindFramebuffer(kGlReadFramebuffer, 0);
+        // GL_READ_BUFFER is per-FBO state in ES 3.0; save and restore default FBO 0's own value
+        // while FBO 0 is bound so neither FBO 0 nor a custom FBO's read buffer is clobbered.
+        // Mesa Pbuffers can report GL_FRONT, which GLES cannot set explicitly.
+        // Only override GL_NONE. Leave an already readable buffer selected.
+        gl.getIntegerv(kGlReadBuffer, &prev_default_read_buf);
+        if (gl.readBuffer && prev_default_read_buf == 0) {
+            gl.readBuffer(kGlBack);
+        }
+        if (gl.bindBuffer && prev_pack_pbo != 0) gl.bindBuffer(kGlPixelPackBuffer, 0);
+        if (prev_pack_row_len != 0) gl.pixelStorei(kGlPackRowLength, 0);
+        if (prev_pack_skip_rows != 0) gl.pixelStorei(kGlPackSkipRows, 0);
+        if (prev_pack_skip_pixels != 0) gl.pixelStorei(kGlPackSkipPixels, 0);
+    } else {
+        if (prev_draw_fbo != 0) gl.bindFramebuffer(kGlFramebuffer, 0);
+    }
+    if (prev_pack_align != 4) gl.pixelStorei(kGlPackAlignment, 4);
+
+    const size_t row_bytes = static_cast<size_t>(w) * 4u;
+    top_down.resize(row_bytes * static_cast<size_t>(h));
+    const bool read_ok = read_window_pixels(gl, is_es3, w, h, opaque_alpha, top_down);
+
+    // Restore saved GL state in exact reverse order.
+    if (prev_pack_align != 4) gl.pixelStorei(kGlPackAlignment, prev_pack_align);
+    if (is_es3) {
+        if (prev_pack_skip_pixels != 0) gl.pixelStorei(kGlPackSkipPixels, prev_pack_skip_pixels);
+        if (prev_pack_skip_rows != 0) gl.pixelStorei(kGlPackSkipRows, prev_pack_skip_rows);
+        if (prev_pack_row_len != 0) gl.pixelStorei(kGlPackRowLength, prev_pack_row_len);
+        if (gl.bindBuffer && prev_pack_pbo != 0) {
+            gl.bindBuffer(kGlPixelPackBuffer, static_cast<GLuint>(prev_pack_pbo));
+        }
+        if (gl.readBuffer && prev_default_read_buf == 0) {
+            gl.readBuffer(static_cast<GLenum>(prev_default_read_buf));
+        }
+        if (prev_read_fbo != 0) {
+            gl.bindFramebuffer(kGlReadFramebuffer, static_cast<GLuint>(prev_read_fbo));
+        }
+    } else {
+        if (prev_draw_fbo != 0) {
+            gl.bindFramebuffer(kGlFramebuffer, static_cast<GLuint>(prev_draw_fbo));
+        }
+    }
+    return read_ok;
+}
+
+}  // namespace
 
 struct HostEglLayer::VirtualConfig {
     EGLConfig logical_handle = nullptr;
@@ -198,6 +255,7 @@ struct HostEglLayer::SurfaceRecord {
     EGLint gl_colorspace = kEglGlColorspaceLinear;
     int64_t presentation_time_ns = 0;
     std::shared_ptr<SwapState> pacing;
+    std::shared_ptr<GlesFrameCopier> copier;
     uint32_t bound_count = 0;
     bool pending_destroy = false;
 };
@@ -296,8 +354,9 @@ bool HostEglLayer::ensure_physical_display_locked() {
         }
         if (vulkan)
             std::fprintf(stderr, "[Artlet][EGL] guest ANGLE Vulkan, required GLES=0x%x\n", required_gles_);
-        const EGLint attrs[] = {0x3203, vulkan ? 0x3450 : 0x3489, 0x3038};
-        phys_display_ = fns_->getPlatformDisplayEXT(0x3202, nullptr, attrs);
+        const EGLint attrs[] = {kPlatformTypeAngle,
+                                vulkan ? kPlatformTypeVulkanAngle : kPlatformTypeMetalAngle, kEglNone};
+        phys_display_ = fns_->getPlatformDisplayEXT(kPlatformAngle, nullptr, attrs);
     }
 #endif
     const char* client_exts = fns_->queryString(nullptr, kEglExtensions);
@@ -944,6 +1003,7 @@ EGLSurface HostEglLayer::egl_create_window_surface(EGLDisplay dpy,
     }
     rec->host_surface_id = host_surface_id;
     rec->pacing = std::make_shared<SwapState>();
+    rec->copier = std::make_shared<GlesFrameCopier>(*fns_, phys_display_, rec->phys_config);
     rec->opaque_alpha = (vc->alpha_size == 0);
     rec->native_window = win;
     rec->gl_colorspace = colorspace;
@@ -1532,6 +1592,7 @@ EGLBoolean HostEglLayer::egl_swap_buffers(EGLDisplay dpy, EGLSurface surface) {
     bool need_temp_rebind = false;
     EGLint swap_interval = 1;
     std::shared_ptr<SwapState> pacing;
+    std::shared_ptr<GlesFrameCopier> copier;
 
     auto& st = tls();
     {
@@ -1568,6 +1629,7 @@ EGLBoolean HostEglLayer::egl_swap_buffers(EGLDisplay dpy, EGLSurface surface) {
         phys_dpy = phys_display_;
         swap_interval = surf.swap_interval;
         pacing = surf.pacing;
+        copier = surf.copier;
 
         if (st.current_read != surface && st.current_read != nullptr) {
             auto rit = surfaces_.find(st.current_read);
@@ -1590,96 +1652,35 @@ EGLBoolean HostEglLayer::egl_swap_buffers(EGLDisplay dpy, EGLSurface surface) {
     static startup::First first_swap;
     first_swap.mark("guest_swap_begin");
 
-    // If draw != read surface, temporarily bind (draw, draw) so glReadPixels reads from draw.
-    if (need_temp_rebind && fns_ && fns_->makeCurrent) {
-        fns_->makeCurrent(phys_dpy, phys_draw_pb, phys_draw_pb, phys_ctx);
+    auto& registry = HostSurfaceRegistry::instance();
+    std::shared_ptr<ahb::Buffer> frame;
+    if (copier && registry.accepts_buffer_layer(host_surface_id, BufferProducer::Gles) &&
+        !copier->capture(phys_draw_pb, w, h, frame)) {
+        return set_error(kEglBadAccess);
     }
-
-    // Save GL framebuffer & pixel-pack state cleanly (ES2 vs ES3 aware).
-    bool is_es3 = client_ver >= 3;
-    // Mesa and ANGLE can return ES3 for an ES2 request. Use the actual
-    // version both for the pack-buffer path and for saving guest GL state.
-    if (!is_es3 && gl.getString) {
-        constexpr GLenum kGlVersion = 0x1F02;
-        const auto* version = reinterpret_cast<const char*>(gl.getString(kGlVersion));
-        is_es3 = version && std::strncmp(version, "OpenGL ES 3.", 12) == 0;
-    }
-    GLint prev_draw_fbo = 0;
-    GLint prev_read_fbo = 0;
-    GLint prev_default_read_buf = static_cast<GLint>(kGlBack);
-    GLint prev_pack_pbo = 0;
-    GLint prev_pack_align = 4;
-    GLint prev_pack_row_len = 0;
-    GLint prev_pack_skip_rows = 0;
-    GLint prev_pack_skip_pixels = 0;
-
-    if (is_es3) {
-        gl.getIntegerv(kGlDrawFramebufferBinding, &prev_draw_fbo);
-        gl.getIntegerv(kGlReadFramebufferBinding, &prev_read_fbo);
-        gl.getIntegerv(kGlPixelPackBufferBinding, &prev_pack_pbo);
-        gl.getIntegerv(kGlPackRowLength, &prev_pack_row_len);
-        gl.getIntegerv(kGlPackSkipRows, &prev_pack_skip_rows);
-        gl.getIntegerv(kGlPackSkipPixels, &prev_pack_skip_pixels);
+    if (frame) {
+        if (!registry.publish_buffer(host_surface_id, std::move(frame), opaque_alpha,
+                                     BufferProducer::Gles, pres_time_ns))
+            return set_error(kEglBadNativeWindow);
     } else {
-        gl.getIntegerv(kGlFramebufferBinding, &prev_draw_fbo);
-        prev_read_fbo = prev_draw_fbo;
-    }
-    gl.getIntegerv(kGlPackAlignment, &prev_pack_align);
+        // Readback is still required for SurfaceTexture, software UI and older packs.
+        if (need_temp_rebind && !fns_->makeCurrent(phys_dpy, phys_draw_pb, phys_draw_pb, phys_ctx))
+            return set_error(kEglBadAccess);
 
-    if (is_es3) {
-        if (prev_read_fbo != 0) gl.bindFramebuffer(kGlReadFramebuffer, 0);
-        // GL_READ_BUFFER is per-FBO state in ES 3.0; save and restore default FBO 0's own value
-        // while FBO 0 is bound so neither FBO 0 nor a custom FBO's read buffer is clobbered.
-        // Mesa Pbuffers can report GL_FRONT, which GLES cannot set explicitly.
-        // Only override GL_NONE. Leave an already readable buffer selected.
-        gl.getIntegerv(kGlReadBuffer, &prev_default_read_buf);
-        if (gl.readBuffer && prev_default_read_buf == 0) {
-            gl.readBuffer(kGlBack);
-        }
-        if (gl.bindBuffer && prev_pack_pbo != 0) gl.bindBuffer(kGlPixelPackBuffer, 0);
-        if (prev_pack_row_len != 0) gl.pixelStorei(kGlPackRowLength, 0);
-        if (prev_pack_skip_rows != 0) gl.pixelStorei(kGlPackSkipRows, 0);
-        if (prev_pack_skip_pixels != 0) gl.pixelStorei(kGlPackSkipPixels, 0);
-    } else {
-        if (prev_draw_fbo != 0) gl.bindFramebuffer(kGlFramebuffer, 0);
-    }
-    if (prev_pack_align != 4) gl.pixelStorei(kGlPackAlignment, 4);
+        std::vector<uint8_t> top_down;
+        const bool read_ok = read_guest_window(gl, client_ver, w, h, opaque_alpha, top_down);
+        if (need_temp_rebind && !fns_->makeCurrent(phys_dpy, phys_draw_pb, phys_read_pb, phys_ctx))
+            return set_error(kEglBadAccess);
 
-    const size_t row_bytes = static_cast<size_t>(w) * 4u;
-    std::vector<uint8_t> top_down(row_bytes * static_cast<size_t>(h));
-    const bool read_ok = read_window_pixels(gl, is_es3, w, h, opaque_alpha, top_down);
+        if (!read_ok) return set_error(kEglBadAlloc);
+        registry.record_gles_readback();
+        static startup::First first_readback;
+        first_readback.mark("guest_readback_ready");
 
-    // Restore saved GL state in exact reverse order.
-    if (prev_pack_align != 4) gl.pixelStorei(kGlPackAlignment, prev_pack_align);
-    if (is_es3) {
-        if (prev_pack_skip_pixels != 0) gl.pixelStorei(kGlPackSkipPixels, prev_pack_skip_pixels);
-        if (prev_pack_skip_rows != 0) gl.pixelStorei(kGlPackSkipRows, prev_pack_skip_rows);
-        if (prev_pack_row_len != 0) gl.pixelStorei(kGlPackRowLength, prev_pack_row_len);
-        if (gl.bindBuffer && prev_pack_pbo != 0) {
-            gl.bindBuffer(kGlPixelPackBuffer, static_cast<GLuint>(prev_pack_pbo));
+        if (!registry.publish_rgba(
+                host_surface_id, top_down.data(), w, h, w * 4, pres_time_ns)) {
+            return set_error(kEglBadNativeWindow);
         }
-        if (gl.readBuffer && prev_default_read_buf == 0) {
-            gl.readBuffer(static_cast<GLenum>(prev_default_read_buf));
-        }
-        if (prev_read_fbo != 0) {
-            gl.bindFramebuffer(kGlReadFramebuffer, static_cast<GLuint>(prev_read_fbo));
-        }
-    } else {
-        if (prev_draw_fbo != 0) {
-            gl.bindFramebuffer(kGlFramebuffer, static_cast<GLuint>(prev_draw_fbo));
-        }
-    }
-    if (need_temp_rebind && fns_ && fns_->makeCurrent) {
-        fns_->makeCurrent(phys_dpy, phys_draw_pb, phys_read_pb, phys_ctx);
-    }
-
-    if (!read_ok) return set_error(kEglBadAlloc);
-    static startup::First first_readback;
-    first_readback.mark("guest_readback_ready");
-
-    if (!HostSurfaceRegistry::instance().publish_rgba(
-            host_surface_id, top_down.data(), w, h, static_cast<int32_t>(row_bytes), pres_time_ns)) {
-        return set_error(kEglBadNativeWindow);
     }
 
     // Check for dynamic window surface resize after swap and update backing Pbuffer if needed.
@@ -2086,7 +2087,12 @@ bool HostEglLayer::transfer_buffer(std::shared_ptr<void>& image, int width, int 
     }
 #endif
     if (!transfer_context_) {
+#ifdef __APPLE__
+        // Metal storage can be private. Download through an ES3 pack buffer.
+        const EGLint attrs[] = {kEglContextClientVersion, 3, kEglNone};
+#else
         const EGLint attrs[] = {kEglContextClientVersion, 2, kEglNone};
+#endif
         transfer_context_ = egl.createContext(dpy, config, nullptr, attrs);
         if (!transfer_context_) return false;
     }
@@ -2127,7 +2133,15 @@ bool HostEglLayer::transfer_buffer(std::shared_ptr<void>& image, int width, int 
                 gl.bindFramebuffer(kGlFramebuffer, fb);
                 attach(kGlFramebuffer, 0x8ce0, kGlTexture2D, tex, 0);
                 ok = fb && status(kGlFramebuffer) == 0x8cd5;
-                if (ok) gl.readPixels(0, 0, width, height, kGlRgba, kGlUnsignedByte, pixels);
+                if (ok) {
+#ifdef __APPLE__
+                    ok = read_pack_buffer(gl, width, height, [&](const uint8_t* bytes) {
+                        std::memcpy(pixels, bytes, size_t(width) * height * 4);
+                    });
+#else
+                    gl.readPixels(0, 0, width, height, kGlRgba, kGlUnsignedByte, pixels);
+#endif
+                }
                 gl.bindFramebuffer(kGlFramebuffer, 0);
                 del(1, &fb);
             }

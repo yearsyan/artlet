@@ -107,6 +107,35 @@ Artlet executes unmodified Android `.so` libraries in-process through an Android
 
 ---
 
+### Guest GLES presentation
+
+For a GPU-backed scene, `eglSwapBuffers` can publish a SurfaceView through the
+same internal `AHardwareBuffer` layer used by Vulkan. The application owns the
+pbuffer and may overwrite it on its next draw. A private GLES 3 context reads
+its default framebuffer and blits it into an independent RGBA8 texture, flipping
+rows to match the compositor. Using a separate context leaves guest framebuffer
+bindings, pixel pack state and GL errors alone. An EGL fence orders guest draws
+before the blit when server-side waits are available. Otherwise the guest
+context finishes first.
+
+On Linux a second fence orders later guest draws after the blit. The copied
+buffer carries that fence to its first consumer, which waits before handing
+the image to HWUI or reading its pixels. A superseded buffer can release its
+fence without a client wait. Drivers without EGL sync and the macOS path
+finish the copy before publication.
+
+Linux exports the texture as an EGLImage on the HWUI display. On macOS, ANGLE
+Metal renders the copy into an imported Metal texture. For a separate ANGLE
+Vulkan display, Artlet exports the image with `eglExportVkImageANGLE` and
+imports its Metal texture on the HWUI display. The buffer retains both images
+so GPU sampling and CPU access each use a handle local to their display.
+
+A window using a software Canvas can have accelerated SurfaceViews. When such
+a scene contains a shared buffer, a separate hardware presenter composites the
+child layers with the window bitmap. The parent keeps its original renderer
+and view acceleration flags. A child-only update can reuse the parent bitmap
+when there is no pending window work or additional window in the scene.
+
 ### Guest Vulkan presentation
 
 The NDK bridge resolves ELF imports, `dlsym` and Vulkan procedure queries against

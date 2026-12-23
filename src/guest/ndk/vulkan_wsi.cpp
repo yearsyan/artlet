@@ -448,7 +448,7 @@ VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
         VkResult status;
         auto& registry = gfx::HostSurfaceRegistry::instance();
         const auto id = chain->surface->id;
-        const bool layer = registry.accepts_buffer_layer(id);
+        const bool layer = registry.accepts_buffer_layer(id, gfx::BufferProducer::Vulkan);
         std::shared_ptr<gfx::ahb::Buffer> frame;
         {
             std::lock_guard lock(q->mutex);
@@ -465,7 +465,8 @@ VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
             auto [w, h] = chain->extent;
             if (!frame || !gfx::ahb::gpu_image(frame.get())) registry.record_vulkan_readback();
             bool published = frame
-                ? registry.publish_vulkan_buffer(id, std::move(frame), chain->images.opaque())
+                ? registry.publish_buffer(id, std::move(frame), chain->images.opaque(),
+                                          gfx::BufferProducer::Vulkan)
                 : registry.publish_rgba(id, chain->images.pixels(), w, h, w * 4);
             if (!published)
                 status = VK_ERROR_SURFACE_LOST_KHR;

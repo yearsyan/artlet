@@ -424,7 +424,8 @@ public final class HostHardwareRenderer implements HostRenderer {
                     sAttachDrawingTime.setLong(layer.attachInfo, drawingTimeMs);
                 }
                 if (layer.renderer instanceof HostSoftwareRenderer) {
-                    layer.softwareContent = ((HostSoftwareRenderer) layer.renderer).drawForHardwareScene(layer.view);
+                    layer.softwareContent = ((HostSoftwareRenderer) layer.renderer)
+                            .drawForHardwareScene(layer.view, scene.reuseSoftwareContent);
                 } else {
                     layer.node = updateViewTreeDisplayList(layer.view);
                 }

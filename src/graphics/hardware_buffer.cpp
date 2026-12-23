@@ -123,14 +123,27 @@ struct Buffer {
     unsigned readers = 0;
     bool writing = false;
     FileKey file{};
+    // The optional producer sibling belongs to a separate guest EGL display.
+    // Retain it through the lifetime of the corresponding HWUI image.
+    mutable std::shared_ptr<void> producer_image;
     mutable std::shared_ptr<void> image;
+    mutable std::function<bool()> acquire_wait;
+
+    bool ready_locked() const {
+        if (!acquire_wait) return true;
+        if (!acquire_wait()) return false;
+        acquire_wait = {};
+        return true;
+    }
 
     bool transfer(bool upload) const {
-        return HostEglLayer::instance().transfer_buffer(image, desc.width, desc.height, pixels, upload);
+        auto& local = producer_image ? producer_image : image;
+        return HostEglLayer::instance().transfer_buffer(local, desc.width, desc.height, pixels, upload);
     }
 
     bool download() const {
-        // Only internal Vulkan snapshots can arrive without a CPU mapping.
+        if (!ready_locked()) return false;
+        // Only internal GPU snapshots can arrive without a CPU mapping.
         // Allocate one on demand if a software canvas needs to read the layer.
         if (!pixels) {
             auto* mapping = mmap(nullptr, layout.bytes, PROT_READ | PROT_WRITE,
@@ -217,24 +230,40 @@ int allocate(const Desc* desc, Buffer** out) {
 }
 
 Buffer* import_image(const ExternalImage& source) {
-    Desc desc{source.width, source.height, 1, kRgba, kSampled | kFramebuffer, source.width, 0, 0};
+    return adopt_image(source.width, source.height,
+                       HostEglLayer::instance().import_buffer_image(source));
+}
+
+Buffer* adopt_image(uint32_t width, uint32_t height, std::shared_ptr<void> image,
+                    std::shared_ptr<void> producer_image) {
+    if (!image) return nullptr;
+    Desc desc{width, height, 1, kRgba, kSampled | kFramebuffer, width, 0, 0};
     Layout l;
     if (!layout(desc, l)) return nullptr;
-    auto image = HostEglLayer::instance().import_buffer_image(source);
-    if (!image) return nullptr;
     auto* b = new (std::nothrow) Buffer;
     if (!b) return nullptr;
     b->desc = desc;
     b->layout = l;
     b->id = next_id();
+    b->producer_image = std::move(producer_image);
     b->image = std::move(image);
     return b;
+}
+
+void set_acquire_wait(Buffer* b, std::function<bool()> wait) {
+    b->acquire_wait = std::move(wait);
+}
+
+bool has_gpu_image(const Buffer* b) {
+    if (!b) return false;
+    std::lock_guard guard(b->mu);
+    return b->image != nullptr;
 }
 
 void* gpu_image(const Buffer* b) {
     if (!b) return nullptr;
     std::lock_guard guard(b->mu);
-    return b->image.get();
+    return b->ready_locked() ? b->image.get() : nullptr;
 }
 
 void acquire(Buffer* b) {

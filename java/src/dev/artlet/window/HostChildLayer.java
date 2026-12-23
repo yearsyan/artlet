@@ -44,7 +44,7 @@ public final class HostChildLayer {
     public final int bgColorArgb;
     public final int frameWidth;
     public final int frameHeight;
-    private final boolean bufferBacked;
+    final boolean bufferBacked;
 
     public HostChildLayer(long surfaceId,
                           long frameNumber,

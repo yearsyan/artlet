@@ -18,8 +18,10 @@ void* create_metal_image(void* display, void* (*create)(void*, void*, uint32_t, 
         desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
         if (!texture) return nullptr;
-        [texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0
-                     withBytes:pixels bytesPerRow:static_cast<NSUInteger>(width) * 4];
+        if (pixels) {
+            [texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0
+                         withBytes:pixels bytesPerRow:static_cast<NSUInteger>(width) * 4];
+        }
         constexpr uint32_t kMetalTextureAngle = 0x34a7;
         return create(display, nullptr, kMetalTextureAngle, (__bridge void*)texture, nullptr);
     }

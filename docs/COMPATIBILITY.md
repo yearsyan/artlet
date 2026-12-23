@@ -57,6 +57,26 @@ contexts. Use an EGL fence between GPU producers and consumers. Hosts with
 Cross-process handles transfer CPU mappings only. Explicit
 `SurfaceControl.Transaction.setBuffer` submissions still take a CPU snapshot.
 
+### Guest GLES
+
+On the GPU renderer, eligible EGL window surfaces publish a GPU copy to HWUI
+through a shared buffer. This requires a runtime pack with the buffer drawable,
+a compatible GLES 3 copy context and EGLImage support. A software Canvas in the
+parent window can still use GPU layer composition. A CPU renderer, an older pack,
+a SurfaceTexture consumer or a failed image copy uses the pixel path. Set
+`ARTLET_GLES_SHARING=0` to force that path independently of Vulkan.
+
+On macOS the ANGLE Vulkan backend also needs image export and a direct MoltenVK
+driver exposing the legacy `vkGetMTLTextureMVK` entry point for cross-display
+sharing. The ANGLE Metal backend does not need this extension.
+
+In `artlet ctl status`, compare changes in `graphics.eglSwaps`, `glesSharedFrames`
+and `glesReadbacks` on the producer side. On the compositor side, check
+`gpuBufferDraws`, `bufferDrawFailures` and `bufferReadbacks`. A window can redraw
+the same buffer or skip intermediate submissions. Final display delivery is
+independent. For example, a host without DMA-BUF export can sample the guest
+buffer on the GPU and still use `rgbaGpuFrames` to present the finished scene.
+
 ### Guest Vulkan
 
 Artlet provides a virtual `libvulkan.so` for APKs. It reports Vulkan 1.0 and exposes

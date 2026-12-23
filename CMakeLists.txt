@@ -71,6 +71,7 @@ add_library(artlet_gfx SHARED
     src/graphics/surface_transaction.cpp
     src/graphics/host_gles_dispatch.cpp
     src/graphics/host_egl.cpp
+    src/graphics/gles_frame.cpp
     src/graphics/host_surface_texture.cpp
     src/graphics/hardware_buffer.cpp
 )
@@ -382,6 +383,9 @@ if(NOT ARTLET_VULKAN_HEADERS)
     set(ARTLET_VULKAN_HEADERS "${artlet_vulkan_headers_SOURCE_DIR}/include")
 endif()
 target_include_directories(artlet_guest SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
+if(APPLE)
+    target_include_directories(artlet_gfx SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
+endif()
 target_link_libraries(artlet_guest PRIVATE artlet_audio_decoder)
 target_link_libraries(artlet_guest PUBLIC artlet_gfx artlet_warnings ${CMAKE_DL_LIBS} Threads::Threads resolv)
 target_link_libraries(artlet_guest PRIVATE framework_connectivity_jni)

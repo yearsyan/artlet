@@ -358,7 +358,7 @@ static jboolean draw_buffer(JNIEnv* env, jclass, jobject canvas, jlong surface_i
     if (draw(wrapper, snap->width, snap->height, width, height, alpha, snap->opaque,
              image, owner,
              [](void* p) -> const void* {
-                 return gfx::ahb::compositor_pixels(static_cast<Owner*>(p)->buffer.get());
+                 return gfx::HostSurfaceRegistry::instance().read_buffer_pixels(static_cast<Owner*>(p)->buffer.get());
              },
              [](void* p) { delete static_cast<Owner*>(p); },
              [](void* p, int32_t result) {

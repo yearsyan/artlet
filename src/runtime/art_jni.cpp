@@ -868,7 +868,7 @@ jintArray native_bridge_read_child_surface_argb(JNIEnv* env,
     if (px_count > static_cast<size_t>(std::numeric_limits<jsize>::max()) ||
         (!snap->hardware_buffer && snap->rgba.size() < px_count * 4u)) return nullptr;
     const uint8_t* src = snap->hardware_buffer
-        ? gfx::ahb::compositor_pixels(snap->hardware_buffer.get()) : snap->rgba.data();
+        ? gfx::HostSurfaceRegistry::instance().read_buffer_pixels(snap->hardware_buffer.get()) : snap->rgba.data();
     if (!src) return nullptr;
 
     // A producer may have resized since Java took its layer snapshot.

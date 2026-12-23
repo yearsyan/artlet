@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include "graphics/gfx_export.hpp"
 
 namespace artlet::gfx::ahb {
@@ -29,6 +31,13 @@ struct ExternalImage {
     void* metal_texture = nullptr;
 };
 ARTLET_GFX_API Buffer* import_image(const ExternalImage&);
+// Internal compositor snapshots own a physical EGLImage from the HWUI display.
+Buffer* adopt_image(uint32_t width, uint32_t height, std::shared_ptr<void> image,
+                    std::shared_ptr<void> producer_image = {});
+// Set before publication. The first consumer waits for the producer copy.
+// Dropped frames release the fence without waiting.
+void set_acquire_wait(Buffer*, std::function<bool()>);
+bool has_gpu_image(const Buffer*);
 ARTLET_GFX_API void* gpu_image(const Buffer*);
 ARTLET_GFX_API int supported(const Desc*);
 ARTLET_GFX_API int allocate(const Desc*, Buffer**);
