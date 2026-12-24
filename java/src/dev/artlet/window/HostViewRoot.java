@@ -373,7 +373,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
             for (Rect frame : frames) frame.set(0, 0, width, height);
         }
         mApplyInsetsRequested = true;
-        finishNestedWheel();
+        cancelWheelSession();
         dispatchHoverExitIfActive();
         return true;
     }
@@ -431,7 +431,8 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     /** Release foreground ownership immediately, before we know if the next window occludes us. */
     public void pauseInput() {
         if (!mActive) return;
-        finishNestedWheel();
+        cancelWheelSession();
+        mLastSettledBottomView = null;
         mActive = false;
         mUnderlays = Collections.emptyList();
         mRootGeneration = 0L;
@@ -694,7 +695,8 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     }
 
     public void detachAndRelease() {
-        finishNestedWheel();
+        cancelWheelSession();
+        mLastSettledBottomView = null;
         dispatchHoverExitIfActive();
         mKeyDownTimes.clear();
         mConsumedButtonsMask = 0;
@@ -841,7 +843,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
             return;
         }
         mOverlays.add(ov);
-        finishNestedWheel();
+        cancelWheelSession();
         refreshWindowFocus();
         dispatchHoverExitIfActive();
         mLayoutRequested = true;
@@ -873,7 +875,9 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
             }
         }
         if (removed != null) {
-            if (removed.rootView == mWheelWindow) finishNestedWheel();
+            if (removed.rootView == mWheelWindow || removed.rootView == mWheelBottomWindow) {
+                cancelWheelSession();
+            }
             refreshWindowFocus();
             dispatchHoverExitIfActive();
             detachOverlayWindow(removed);
@@ -1549,6 +1553,9 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     // Wheel events have no end marker in Android. Include the momentum tail
     // and close the nested scroll after a short pause in the stream.
     private static final int WHEEL_IDLE_MS = 90;
+    private static final long WHEEL_BOTTOM_REARM_MS = 500L;
+    private static volatile boolean sScrollOffsetInit;
+    private static Method sComputeVerticalScrollOffset;
     private float mScrollRemainderX, mScrollRemainderY;
     private long mLastScrollTime;
     private long mScrollGeneration;
@@ -1557,13 +1564,52 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     private View mWheelWindow;
     private int mWheelX, mWheelY, mWheelCrossAxis;
     private final int[] mWheelConsumed = new int[2];
+    private View mWheelBottomTarget;
+    private View mWheelBottomWindow;
+    private int mWheelBottomX, mWheelBottomY;
+    private java.lang.ref.WeakReference<View> mLastSettledBottomView;
+    private long mLastSettledBottomTime;
+    private boolean mWheelIdleScheduled;
     private final Runnable mEndWheel = this::finishWheelIfIdle;
 
+    private void scheduleWheelIdle(long delayMs) {
+        if (mMainHandler == null) return;
+        if (mWheelIdleScheduled) mMainHandler.removeCallbacks(mEndWheel);
+        mWheelIdleScheduled = true;
+        mMainHandler.postDelayed(mEndWheel, Math.max(1L, delayMs));
+    }
+
+    private void clearWheelBottomSettle() {
+        mWheelBottomTarget = null;
+        mWheelBottomWindow = null;
+    }
+
+    private void cancelWheelSession() {
+        clearWheelBottomSettle();
+        if (mMainHandler != null && mWheelIdleScheduled) {
+            mMainHandler.removeCallbacks(mEndWheel);
+        }
+        mWheelIdleScheduled = false;
+        finishNestedWheel();
+    }
+
     private void finishWheelIfIdle() {
-        if (mNestedWheelChild == null) return;
+        mWheelIdleScheduled = false;
+        if (mNestedWheelChild == null && mWheelBottomTarget == null) return;
         long remaining = mLastScrollTime + WHEEL_IDLE_MS - SystemClock.uptimeMillis();
-        if (remaining > 0) mMainHandler.postDelayed(mEndWheel, remaining);
-        else finishNestedWheel();
+        if (remaining > 0) {
+            scheduleWheelIdle(remaining);
+            return;
+        }
+        View bottomTarget = mWheelBottomTarget;
+        View bottomWindow = mWheelBottomWindow;
+        int bx = mWheelBottomX;
+        int by = mWheelBottomY;
+        clearWheelBottomSettle();
+        finishNestedWheel();
+        if (bottomTarget != null && bottomWindow != null) {
+            settleWheelAtBottom(bottomTarget, bottomWindow, bx, by);
+        }
     }
 
     private void finishNestedWheel() {
@@ -1572,8 +1618,129 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         mNestedWheelChild = null;
         mWheelWindow = null;
         mWheelCrossAxis = 0;
-        mMainHandler.removeCallbacks(mEndWheel);
+        if (mWheelBottomTarget == null && mMainHandler != null && mWheelIdleScheduled) {
+            mMainHandler.removeCallbacks(mEndWheel);
+            mWheelIdleScheduled = false;
+        }
         child.stopNestedScroll();
+    }
+
+    private static int verticalScrollOffset(View view) {
+        if (!sScrollOffsetInit) {
+            try {
+                Method m = View.class.getDeclaredMethod("computeVerticalScrollOffset");
+                m.setAccessible(true);
+                sComputeVerticalScrollOffset = m;
+            } catch (Throwable ignored) {
+                sComputeVerticalScrollOffset = null;
+            }
+            sScrollOffsetInit = true;
+        }
+        Method m = sComputeVerticalScrollOffset;
+        if (m == null) return -1;
+        try {
+            Object result = m.invoke(view);
+            return result instanceof Integer ? (Integer) result : -1;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static View findVerticalScrollTarget(View root, int x, int y) {
+        for (View v = findDeepestVisibleViewAt(root, x, y); v != null;
+                v = v.getParent() instanceof View ? (View) v.getParent() : null) {
+            if (v instanceof android.webkit.WebView
+                    || v instanceof android.view.SurfaceView
+                    || v instanceof android.view.TextureView
+                    || isWidget(v, "androidx.compose.ui.platform.AndroidComposeView")) {
+                return null;
+            }
+            if (v.canScrollVertically(1) || v.canScrollVertically(-1)) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    private static void dispatchSyntheticTouch(View windowRoot, long downTime, long eventTime,
+                                               int action, float x, float y) {
+        MotionEvent ev = obtainFingerMotionEvent(downTime, eventTime, action, x, y);
+        try {
+            windowRoot.dispatchTouchEvent(ev);
+        } finally {
+            ev.recycle();
+        }
+    }
+
+    // Many Android feed adapters trigger bottom pagination on RecyclerView's
+    // SCROLL_STATE_DRAGGING -> SCROLL_STATE_IDLE transition or touch overscroll,
+    // neither of which fires for ACTION_SCROLL. Emit a zero-velocity drag crossing
+    // touchSlop once a downward wheel stream settles at the bottom boundary.
+    private void settleWheelAtBottom(View scrollTarget, View windowRoot, int lx, int ly) {
+        if (!mActive || mTouchActive || mInputQueue != null || mDecorView == null) return;
+        if (!windowRoot.isAttachedToWindow() || !windowRoot.isShown()) return;
+        if (!scrollTarget.isAttachedToWindow() || !scrollTarget.isShown()) return;
+        if (scrollTarget.canScrollVertically(1) || !scrollTarget.canScrollVertically(-1)) return;
+
+        int[] winLoc = new int[2];
+        int[] viewLoc = new int[2];
+        windowRoot.getLocationInWindow(winLoc);
+        scrollTarget.getLocationInWindow(viewLoc);
+        int relLeft = viewLoc[0] - winLoc[0];
+        int relTop = viewLoc[1] - winLoc[1];
+        int left = Math.max(0, relLeft);
+        int top = Math.max(0, relTop);
+        int right = Math.min(windowRoot.getWidth(), relLeft + scrollTarget.getWidth());
+        int bottom = Math.min(windowRoot.getHeight(), relTop + scrollTarget.getHeight());
+        int slop = ViewConfiguration.get(mContext).getScaledTouchSlop();
+        int interceptDist = Math.max(slop + 2, 12);
+        int dragDist = interceptDist + 4;
+        if (right - left <= 2 || bottom - top <= dragDist + 4) return;
+
+        float startX = Math.max(left + 1, Math.min(right - 1, lx));
+        float startY = Math.max(top + dragDist + 2, Math.min(bottom - 2, ly));
+        if (findVerticalScrollTarget(windowRoot, Math.round(startX), Math.round(startY)) != scrollTarget) {
+            startX = (left + right) * 0.5f;
+            startY = Math.max(top + dragDist + 2, (top + bottom) * 0.5f);
+            if (findVerticalScrollTarget(windowRoot, Math.round(startX), Math.round(startY)) != scrollTarget) {
+                return;
+            }
+        }
+        float midY = startY - interceptDist;
+        float endY = startY - dragDist;
+
+        long now = SystemClock.uptimeMillis();
+        if (now < 150L) return;
+        mLastSettledBottomView = new java.lang.ref.WeakReference<>(scrollTarget);
+        mLastSettledBottomTime = now;
+
+        // Cross touchSlop on MOVE #1 so the scrollable container intercepts and cancels
+        // any child press, deliver a 4px touch drag on MOVE #2 for TYPE_TOUCH nested
+        // scroll listeners, then hold stationary across VelocityTracker's 100ms horizon
+        // so ACTION_UP settles to SCROLL_STATE_IDLE with zero fling velocity.
+        long downTime = now - 150L;
+        boolean downSent = false;
+        try {
+            dispatchSyntheticTouch(windowRoot, downTime, downTime, MotionEvent.ACTION_DOWN, startX, startY);
+            downSent = true;
+            dispatchSyntheticTouch(windowRoot, downTime, downTime + 16L, MotionEvent.ACTION_MOVE, startX, midY);
+            dispatchSyntheticTouch(windowRoot, downTime, downTime + 32L, MotionEvent.ACTION_MOVE, startX, endY);
+            dispatchSyntheticTouch(windowRoot, downTime, now - 16L, MotionEvent.ACTION_MOVE, startX, endY);
+            dispatchSyntheticTouch(windowRoot, downTime, now, MotionEvent.ACTION_UP, startX, endY);
+            downSent = false;
+        } catch (Throwable t) {
+            if (downSent) {
+                try {
+                    dispatchSyntheticTouch(windowRoot, downTime, SystemClock.uptimeMillis(),
+                            MotionEvent.ACTION_CANCEL, startX, endY);
+                } catch (Throwable ignored) {
+                    // Best-effort cleanup if app touch handling threw.
+                }
+            }
+            throw t;
+        }
+        mDirty = true;
+        scheduleTraversals();
     }
 
     // AndroidX classes belong to the APK's class loader.
@@ -1622,7 +1789,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
                     || !list.startNestedScroll(View.SCROLL_AXIS_VERTICAL)) return false;
             mNestedWheelChild = list;
             mWheelWindow = root;
-            mMainHandler.postDelayed(mEndWheel, WHEEL_IDLE_MS);
+            scheduleWheelIdle(WHEEL_IDLE_MS);
         } else if (Math.abs(dx) > Math.abs(dy)) {
             // A small diagonal sample must not stop and re-snap the app bar.
             mWheelCrossAxis += dx;
@@ -1639,7 +1806,27 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         mWheelConsumed[0] = mWheelConsumed[1] = 0;
         list.dispatchNestedPreScroll(0, dy, mWheelConsumed, null);
         int rest = dy - mWheelConsumed[1];
-        if (rest != 0 && list.canScrollVertically(rest)) list.scrollBy(0, rest);
+        int consumed = 0;
+        if (rest != 0 && list.canScrollVertically(rest)) {
+            int before = verticalScrollOffset(list);
+            list.scrollBy(0, rest);
+            if (list.canScrollVertically(rest)) {
+                consumed = rest;
+            } else {
+                int after = verticalScrollOffset(list);
+                if (before >= 0 && after >= 0) {
+                    int delta = after - before;
+                    consumed = rest > 0 ? Math.max(0, Math.min(rest, delta))
+                            : Math.min(0, Math.max(rest, delta));
+                } else {
+                    consumed = rest;
+                }
+            }
+        }
+        int unconsumed = rest - consumed;
+        if (consumed != 0 || unconsumed != 0) {
+            list.dispatchNestedScroll(0, consumed, 0, unconsumed, null);
+        }
         return true;
     }
 
@@ -1656,7 +1843,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         long now = SystemClock.uptimeMillis();
         if (now - mLastScrollTime > WHEEL_IDLE_MS || mScrollGeneration != mRootGeneration
                 || mScrollMeta != metaState) {
-            finishNestedWheel();
+            cancelWheelSession();
             mScrollRemainderX = mScrollRemainderY = 0;
         }
         mLastScrollTime = now;
@@ -1674,21 +1861,62 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         View target = window.rootView;
         if (target == null) return;
         syncPendingInputSeq(inputSeq);
+        int lx = x - window.left;
+        int ly = y - window.top;
+        int scrollDy = -py;
+        View scrollTarget = null;
+        if (mWheelBottomWindow != null && target != mWheelBottomWindow) {
+            clearWheelBottomSettle();
+        }
+        if (mTouchActive || metaState != 0 || mMainHandler == null
+                || mInputQueue != null || window.inputReceiver != null) {
+            clearWheelBottomSettle();
+        } else if (scrollDy < 0) {
+            clearWheelBottomSettle();
+            mLastSettledBottomView = null;
+        } else if (scrollDy > 0 && Math.abs(py) >= Math.abs(px)) {
+            scrollTarget = findVerticalScrollTarget(target, lx, ly);
+            if (scrollTarget == null) {
+                clearWheelBottomSettle();
+            }
+        }
         ViewConfiguration config = ViewConfiguration.get(mContext);
         MotionEvent scroll = obtainMouseMotionEvent(
-                now, now, MotionEvent.ACTION_SCROLL, x - window.left, y - window.top, 0, metaState,
+                now, now, MotionEvent.ACTION_SCROLL, lx, ly, 0, metaState,
                 scrollAxis(px, config.getScaledHorizontalScrollFactor()),
                 scrollAxis(py, config.getScaledVerticalScrollFactor()));
+        boolean surfaceHandled = false;
         try {
             // RecyclerView can move content and still return false. Never follow
             // an unhandled wheel event with a second, synthetic touch gesture.
-            if (dispatchSurfaceInput(target, scroll)
-                    || scrollCoordinatedList(target, x - window.left, y - window.top, px, -py, metaState)
+            surfaceHandled = dispatchSurfaceInput(target, scroll);
+            if (surfaceHandled
+                    || scrollCoordinatedList(target, lx, ly, px, scrollDy, metaState)
                     || dispatchGenericMotion(target, scroll)) {
                 mDirty = true;
             }
         } finally {
             scroll.recycle();
+        }
+        if (surfaceHandled) {
+            clearWheelBottomSettle();
+        } else if (scrollTarget != null && scrollTarget.isShown()) {
+            if (scrollTarget.canScrollVertically(1)) {
+                if (mWheelBottomTarget == scrollTarget) clearWheelBottomSettle();
+                if (mLastSettledBottomView != null && mLastSettledBottomView.get() == scrollTarget) {
+                    mLastSettledBottomView = null;
+                }
+            } else if (scrollTarget.canScrollVertically(-1)) {
+                View lastSettled = mLastSettledBottomView != null ? mLastSettledBottomView.get() : null;
+                if (lastSettled != scrollTarget
+                        || (now - mLastSettledBottomTime) >= WHEEL_BOTTOM_REARM_MS) {
+                    mWheelBottomTarget = scrollTarget;
+                    mWheelBottomWindow = target;
+                    mWheelBottomX = lx;
+                    mWheelBottomY = ly;
+                    scheduleWheelIdle(WHEEL_IDLE_MS);
+                }
+            }
         }
     }
 
@@ -1717,6 +1945,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
             // Matching press was routed to fallback navigation (e.g. Back); drop stray release.
             return;
         }
+        if (isPress) cancelWheelSession();
         long now = SystemClock.uptimeMillis();
         float lx = (float) (x - offX);
         float ly = (float) (y - offY);
@@ -1777,7 +2006,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         }
         if (!mActive || mDecorView == null) return;
         if (action == 0 /* MULTI_DOWN */) {
-            finishNestedWheel();
+            cancelWheelSession();
             dispatchHoverExitIfActive();
             if (mTouchActive) {
                 dispatchTouchCancel(inputSeq);
@@ -1912,7 +2141,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
 
     public void dispatchTouchDown(int x, int y, long inputSeq) {
         if (!mActive) return;
-        finishNestedWheel();
+        cancelWheelSession();
         if (inputSeq > mPendingInputSeq) {
             mPendingInputSeq = inputSeq;
         }
