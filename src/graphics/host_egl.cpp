@@ -46,6 +46,39 @@ constexpr EGLint kResetStrategyCore = 0x31bd;
 constexpr EGLint kNoResetNotification = 0x31be;
 constexpr EGLint kLoseContextOnReset = 0x31bf;
 
+// Some EGL 1.5 drivers accept the core robustness tokens only for desktop GL.
+// A dispatch stub for glGetGraphicsResetStatus says nothing about GLES support.
+bool supports_core_robustness(const PhysEglFns& egl, EGLDisplay display, EGLConfig config) {
+    const auto& gl = HostGlesDispatch::instance().core();
+    if (!gl.getIntegerv || !gl.getError || !egl.queryAPI) return false;
+    const auto api = egl.queryAPI();
+    if (api != kEglOpenglEsApi && !egl.bindAPI(kEglOpenglEsApi)) return false;
+    const auto previous = egl.getCurrentContext();
+    const auto previous_display = egl.getCurrentDisplay();
+    const auto draw = egl.getCurrentSurface(kEglDraw);
+    const auto read = egl.getCurrentSurface(kEglRead);
+    constexpr EGLint attrs[] = {kEglContextClientVersion, 2, kRobustAccessCore, kEglTrue,
+                                kResetStrategyCore, kLoseContextOnReset, kEglNone};
+    constexpr EGLint size[] = {kEglWidth, 1, kEglHeight, 1, kEglNone};
+    auto ctx = egl.createContext(display, config, nullptr, attrs);
+    auto pb = ctx ? egl.createPbufferSurface(display, config, size) : nullptr;
+    bool supported = false;
+    if (pb && egl.makeCurrent(display, pb, pb, ctx)) {
+        GLint strategy = 0;
+        gl.getIntegerv(0x8256 /* GL_RESET_NOTIFICATION_STRATEGY */, &strategy);
+        supported = gl.getError() == kGlNoError && strategy == 0x8252 /* GL_LOSE_CONTEXT_ON_RESET */;
+        if (!egl.makeCurrent(previous ? previous_display : display, draw, read, previous)) {
+            egl.makeCurrent(display, nullptr, nullptr, nullptr);
+            supported = false;
+        }
+    }
+    if (pb) egl.destroySurface(display, pb);
+    if (ctx) egl.destroyContext(display, ctx);
+    if (api != kEglOpenglEsApi && !egl.bindAPI(api)) supported = false;
+    egl.getError();
+    return supported;
+}
+
 bool has_extension(const char* list, std::string_view name) {
     std::string_view rest = list ? list : "";
     while (!rest.empty()) {
@@ -242,6 +275,9 @@ struct HostEglLayer::DisplayRecord {
 };
 
 struct HostEglLayer::ContextRecord {
+#ifdef __APPLE__
+    std::vector<GLenum> saved_errors;
+#endif
     EGLint reset_strategy = kNoResetNotification;
     EGLContext handle = nullptr;
     void* phys_ctx = nullptr;
@@ -283,6 +319,9 @@ struct HostEglLayer::SurfaceRecord {
 };
 
 struct HostEglLayer::ThreadEglState {
+#ifdef __APPLE__
+    ContextRecord* bound = nullptr;  // Kept alive by bound_threads.
+#endif
     GlesWorkarounds rules;
     EGLint last_error = kEglSuccess;
     EGLenum bound_api = kEglOpenglEsApi;
@@ -355,6 +394,7 @@ bool HostEglLayer::ensure_physical_display_locked() {
         return false;
     }
 
+    load_egl("eglQueryAPI", &fns_->queryAPI);
     load_egl("eglGetPlatformDisplayEXT", &fns_->getPlatformDisplayEXT);
     load_egl("eglBindTexImage", &fns_->bindTexImage);
     load_egl("eglReleaseTexImage", &fns_->releaseTexImage);
@@ -413,13 +453,12 @@ bool HostEglLayer::ensure_physical_display_locked() {
         "EGL_EXT_swap_buffers_with_damage EGL_KHR_partial_update";
     // Android clients use EXT tokens. EGL 1.5 promoted both attributes
     // with different token values, including on ANGLE's Metal backend.
+    load_virtual_configs_locked();
     const auto* physical = fns_->queryString(phys_display_, kEglExtensions);
     if (has_extension(physical, "EGL_EXT_create_context_robustness")) {
         robustness_ = Robustness::Ext;
-    } else if ((maj > 1 || (maj == 1 && min >= 5)) &&
-               (fns_->getProcAddress("glGetGraphicsResetStatusKHR") ||
-                fns_->getProcAddress("glGetGraphicsResetStatusEXT") ||
-                fns_->getProcAddress("glGetGraphicsResetStatus"))) {
+    } else if ((maj > 1 || (maj == 1 && min >= 5)) && !configs_.empty() &&
+               supports_core_robustness(*fns_, phys_display_, configs_.front().phys_config)) {
         robustness_ = Robustness::Core;
     }
     if (robustness_ != Robustness::None) exts += " EGL_EXT_create_context_robustness";
@@ -448,7 +487,6 @@ bool HostEglLayer::ensure_physical_display_locked() {
     }
     advertised_extensions_ = std::move(exts);
 
-    load_virtual_configs_locked();
     default_display_ = std::make_unique<DisplayRecord>();
     phys_ready_ = !configs_.empty();
     return phys_ready_;
@@ -1308,6 +1346,9 @@ EGLBoolean HostEglLayer::egl_release_thread() {
             const EGLSurface old_read = st.current_read;
             st.current_display = nullptr;
             st.current_context = nullptr;
+#ifdef __APPLE__
+            st.bound = nullptr;
+#endif
             st.rules = {};
             st.current_draw = nullptr;
             st.current_read = nullptr;
@@ -1594,6 +1635,9 @@ EGLBoolean HostEglLayer::egl_make_current(EGLDisplay dpy,
 
     st.current_display = ctx ? dpy : nullptr;
     st.current_context = ctx;
+#ifdef __APPLE__
+    st.bound = new_ctx;
+#endif
     st.current_draw = draw;
     st.current_read = read;
 
@@ -1869,7 +1913,7 @@ EGLImage HostEglLayer::egl_create_image_khr(EGLDisplay dpy,
                                             EGLenum target,
                                             EGLClientBuffer buffer,
                                             const EGLint* attrib_list) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock lock(mu_);
     if (!validate_display_locked(dpy, true)) {
         set_error(kEglNotInitialized);
         return nullptr;
@@ -1903,14 +1947,25 @@ EGLImage HostEglLayer::egl_create_image_khr(EGLDisplay dpy,
     void* phys_img;
 #ifdef __APPLE__
     if (target == kEglGlTexture2DKhr && metal_texture_export_) {
-        if (!phys_ctx || phys_ctx != fns_->getCurrentContext()) {
+        auto* current = tls().bound;
+        if (!current || current->handle != ctx || phys_ctx != fns_->getCurrentContext()) {
             set_error(kEglBadContext);
             return nullptr;
         }
+        // The current thread pins the context. The physical display outlives
+        // eglTerminate, so no registry lock is needed during the GPU copy.
+        lock.unlock();
         EGLint error = kEglBadParameter;
-        phys_img = export_metal_texture(*fns_, phys_display_, buffer, attrib_list, error);
+        phys_img = export_metal_texture(*fns_, phys_display_, buffer, attrib_list,
+                                        current->saved_errors, error);
         if (!phys_img) {
             set_error(error);
+            return nullptr;
+        }
+        lock.lock();
+        if (!validate_display_locked(dpy, true) || current->pending_destroy) {
+            fns_->destroyImageKHR(phys_display_, phys_img);
+            set_error(kEglBadContext);
             return nullptr;
         }
     } else
@@ -2399,6 +2454,18 @@ int32_t HostEglLayer::current_context_client_version() const {
 
 GlesWorkarounds HostEglLayer::current_workarounds() {
     return tls().rules;
+}
+
+uint32_t HostEglLayer::guest_gl_error() {
+#ifdef __APPLE__
+    if (auto* ctx = tls().bound; ctx && !ctx->saved_errors.empty()) {
+        const auto error = ctx->saved_errors.front();
+        ctx->saved_errors.erase(ctx->saved_errors.begin());
+        return error;
+    }
+#endif
+    auto get = HostGlesDispatch::instance().core().getError;
+    return get ? get() : kGlNoError;
 }
 
 void HostEglLayer::prefer_pixel_swaps() {

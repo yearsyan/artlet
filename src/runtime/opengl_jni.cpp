@@ -843,10 +843,7 @@ void glimpl_glViewport(JNIEnv*, jobject, jint x, jint y, jint w, jint h) {
 }
 
 jint glimpl_glGetError(JNIEnv*, jobject) {
-    if (auto fn = HostGlesDispatch::instance().core().getError) {
-        return static_cast<jint>(fn());
-    }
-    return 0;
+    return static_cast<jint>(HostEglLayer::guest_gl_error());
 }
 
 jstring glimpl_glGetString(JNIEnv* env, jobject, jint name) {

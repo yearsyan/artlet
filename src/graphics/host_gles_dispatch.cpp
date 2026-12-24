@@ -373,6 +373,9 @@ void* HostGlesDispatch::resolve_proc(const char* name) {
     }
 #endif
 #if defined(__APPLE__)
+    if (sym && std::string_view(name) == "glGetError") {
+        sym = reinterpret_cast<void*>(&HostEglLayer::guest_gl_error);
+    }
     if (sym) sym = external_texture_proc(name, sym);
 #endif
     proc_cache_.emplace(name, sym);

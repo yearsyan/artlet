@@ -263,6 +263,7 @@ public:
     void* current_logical_context() const;
     void prefer_pixel_swaps();
     static GlesWorkarounds current_workarounds();
+    static uint32_t guest_gl_error();
 
     HostEglStats stats() const;
     void notify_shutdown();
