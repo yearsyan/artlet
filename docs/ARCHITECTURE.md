@@ -96,6 +96,7 @@ Artlet executes unmodified Android `.so` libraries in-process through an Android
 - **Linux x86_64 native (`GuestLoader`)**: Loads x86_64 Android ELFs directly and rebinds imports to Artlet's Bionic/NDK shims.
 - **Linux ARM64 translation (Dynarmic)**: Optional (`-DARTLET_ENABLE_ARM64_TRANSLATION=ON`) ARM64-to-x86_64 JIT built on patched Dynarmic 6.7.0 with direct host memory access.
 - **macOS ARM64 rewriter (Capstone)**: Built-in ARM64 basic-block binary rewriter for Apple Silicon, handling Darwin ABI transitions, TLS/syscall redirection, and PAC pointer authentication (`x16`, zero, and `SP` modifiers, including `RETAA`/`RETAB`).
+  The rewriter reserves one demand-paged 512 MiB JIT mapping. Each 128 MiB segment holds up to 120 MiB of translated code and 8 MiB of local stubs. Resume and return stubs stay within branch range of their owner. Direct branches that cannot reach another segment use the dispatcher.
 
 For a named JNI method, each backend first checks the library loaded by ART.
 If the `Java_*` export is absent, the loader searches that library's
