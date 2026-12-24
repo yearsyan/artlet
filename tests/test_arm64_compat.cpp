@@ -396,6 +396,51 @@ static void jni_symbol_scope() {
     CHECK(state.visible(*dep, true) && !state.visible(*root, true));
 }
 
+static void jni_dependency_exports() {
+    // A single SysV hash bucket with one exported symbol per image.
+    constexpr uint32_t hash[] = {1, 2, 1, 0, 0};
+    constexpr char method[] = "Java_example_Bridge_call";
+    elf::Elf64Sym symbols[2]{};
+    symbols[1].st_shndx = 1;
+    symbols[1].st_info = (elf::kStbGlobal << 4) | elf::kSttFunc;
+    symbols[1].st_value = 8;
+    auto image = [&](uintptr_t base, const char* name) {
+        auto module = std::make_shared<GuestModule>();
+        module->state = ModuleState::Ready;
+        module->load_bias = base;
+        module->strtab = name;
+        module->strsz = std::strlen(name) + 1;
+        module->sysv_hash = hash;
+        module->symtab = symbols;
+        module->sym_count_hint = 2;
+        return module;
+    };
+    auto root = image(0x1000, "wrapper");
+    auto first = image(0x2000, "JNI_OnLoad");
+    auto second = image(0x3000, method);
+    auto leaf = image(0x4000, method);
+    auto unrelated = image(0x5000, "Java_example_Other_call");
+    root->dependencies = {first, second};
+    first->dependencies = {leaf};
+    leaf->dependencies = {first};
+    CHECK(dl::lookup_art_symbol(*root, method).address == 0x3008);
+    CHECK(!dl::lookup_art_symbol(*root, "JNI_OnLoad").found);
+    CHECK(dl::lookup_art_symbol(*first, "JNI_OnLoad").address == 0x2008);
+    CHECK(!dl::lookup_art_symbol(*root, unrelated->strtab).found);
+    CHECK(dl::lookup_art_symbol(*unrelated, unrelated->strtab).found);
+    root->dependencies.pop_back();
+    CHECK(dl::lookup_art_symbol(*root, method).address == 0x4008);
+    CHECK(!dl::lookup_art_symbol(*root, "Java_example_absent").found);
+    root->dependencies.push_back(leaf);
+    first->strtab = method;
+    first->strsz = sizeof(method);
+    CHECK(dl::lookup_art_symbol(*root, method).address == 0x2008);
+    root->strtab = method;
+    root->strsz = sizeof(method);
+    CHECK(dl::lookup_art_symbol(*root, method).address == 0x1008);
+    leaf->dependencies.clear();
+}
+
 static void retire_images() {
     dl::State state;
     auto a = std::make_shared<GuestModule>();
@@ -556,6 +601,7 @@ int main() {
     guest_compression();
     guest_libdl();
     jni_symbol_scope();
+    jni_dependency_exports();
     retire_images();
     CHECK(bionic_ctype[0] == 0 && bionic_ctype[256] == 0);
     CHECK(bionic_ctype['9' + 1] == 4 && bionic_ctype['A' + 1] == 65);

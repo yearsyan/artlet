@@ -501,6 +501,13 @@ uint64_t AArch64ElfLoader::lookup_symbol(const std::shared_ptr<GuestModule>& mod
     return r.address;
 }
 
+uint64_t AArch64ElfLoader::lookup_for_art(const GuestModule& module, const char* name) const {
+    auto sym = dl::lookup_art_symbol(module, name);
+    if (!sym.found) return 0;
+    if (sym.sym_type == elf::kSttGnuIfunc) return invoke_a64_ifunc_resolver(sym.address);
+    return sym.address;
+}
+
 void* AArch64ElfLoader::dlopen_guest(const char* filename, int flags, const dl::ExtInfo* ext, uintptr_t caller) {
     dl::State::Guard use(linker_);
     std::string err;

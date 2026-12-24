@@ -97,6 +97,12 @@ Artlet executes unmodified Android `.so` libraries in-process through an Android
 - **Linux ARM64 translation (Dynarmic)**: Optional (`-DARTLET_ENABLE_ARM64_TRANSLATION=ON`) ARM64-to-x86_64 JIT built on patched Dynarmic 6.7.0 with direct host memory access.
 - **macOS ARM64 rewriter (Capstone)**: Built-in ARM64 basic-block binary rewriter for Apple Silicon, handling Darwin ABI transitions, TLS/syscall redirection, and PAC pointer authentication (`x16`, zero, and `SP` modifiers, including `RETAA`/`RETAB`).
 
+For a named JNI method, each backend first checks the library loaded by ART.
+If the `Java_*` export is absent, the loader searches that library's
+`DT_NEEDED` dependencies in breadth-first order. The search stays within
+the handle's load group. Lifecycle callbacks such as `JNI_OnLoad` are resolved
+only on the library itself.
+
 ### `/proc/self/maps` & ELF Alignment
 
 `src/platform/virtual_files.cpp` and `src/platform/proc_nodes.cpp` provide a unified read-only `/proc` view (`self`, `thread-self`, `task/<tid>`, and `/proc/self/maps`) across Java, NIO, `android.os.Process`, the virtual shell, and all guest native loaders:

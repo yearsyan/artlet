@@ -149,7 +149,7 @@ void* translated_method(uintptr_t pc, const char* shorty, uint32_t len, bool cri
 void* translated_symbol(const std::shared_ptr<artlet::guest::GuestModule>& mod, const char* name,
                         const char* shorty, uint32_t len, bool critical) {
     auto& loader = AArch64ElfLoader::instance();
-    auto pc = loader.lookup_symbol(mod, name);
+    auto pc = loader.lookup_for_art(*mod, name);
     if (!pc) return nullptr;
     if (!std::strcmp(name, "JNI_OnLoad"))
         return HostClosurePool::instance().get_or_create(pc, HostClosureKind::JniOnLoad, "");

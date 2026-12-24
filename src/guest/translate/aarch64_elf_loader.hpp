@@ -37,6 +37,7 @@ public:
     // Looks up an exported symbol in a loaded module (materializing STT_GNU_IFUNC if needed).
     uint64_t lookup_symbol(const std::shared_ptr<GuestModule>& mod, const char* name,
                            const char* version = nullptr) const;
+    uint64_t lookup_for_art(const GuestModule& module, const char* name) const;
 
     // Guest libdl entrypoints called from AArch64 guest code via AArch64AbiRegistry.
     void* dlopen_guest(const char* filename, int flags, const dl::ExtInfo* ext = nullptr,
