@@ -505,6 +505,10 @@ __attribute__((visibility("default"))) void artlet_nb_set_art_sigchain_add(void*
 }
 #endif
 
+__attribute__((visibility("default"))) void artlet_nb_shutdown_presenters() {
+    artlet::guest::vk::shutdown_presenters();
+}
+
 __attribute__((visibility("default"))) bool artlet_nb_is_initialized() {
     return g_nb_initialized.load(std::memory_order_acquire);
 }
