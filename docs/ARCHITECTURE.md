@@ -180,6 +180,16 @@ translator or rewriter. The bridge forwards core commands to the host driver and
 owns Android surface and swapchain handles. CMake uses installed Vulkan headers
 or fetches a pinned header archive at configure time.
 
+The instance records the requested API version and enabled instance extensions.
+The device inherits these and caps the version at the physical device's API.
+The extension table distinguishes Android window-system commands, KHR aliases
+implemented with host 1.1 functions and extensions required from the driver.
+Feature and property queries build a temporary chain of supported structures
+and copy results back without relinking guest memory. Device creation rejects
+unsupported feature requests. Only the compositor enables its private image
+export extensions. If that fails, device creation retries with all the
+guest-requested driver extensions intact.
+
 `Window.takeSurface` uses a separate SurfaceView producer with the window's
 normal lifecycle. The surface registry allows one active EGL or Vulkan producer
 per window. A replacement swapchain can take over from its retired predecessor.
