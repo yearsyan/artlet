@@ -12,31 +12,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#include <mach/mach_vm.h>
-#endif
 
 namespace artlet::resource_limits {
 namespace {
-// getrlimit is also used to check whether a page is writable. Have the kernel
-// perform the copy so inaccessible guest buffers report EFAULT without taking
-// down the hosting process or temporarily changing any page permissions.
-bool copy_limit(void* to, const void* from, bool output) {
-#if defined(__APPLE__)
-    (void)output;
-    mach_vm_size_t copied = 0;
-    return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(from),
-                                  sizeof(Limit), reinterpret_cast<mach_vm_address_t>(to),
-                                  &copied) == KERN_SUCCESS && copied == sizeof(Limit);
-#else
-    iovec src{const_cast<void*>(from), sizeof(Limit)}, dst{to, sizeof(Limit)};
-    const auto copied = output ? ::process_vm_writev(getpid(), &src, 1, &dst, 1, 0)
-                               : ::process_vm_readv(getpid(), &dst, 1, &src, 1, 0);
-    return copied == sizeof(Limit);
-#endif
-}
-
 constexpr auto inf = UINT64_MAX;
 constexpr unsigned nofile = 7;
 constexpr unsigned rlimit_nice = 13;
@@ -98,7 +76,7 @@ long update(int pid, int key, const Limit* next, Limit* prior) {
     const auto old = values[key];
     if (next) {
         Limit request;
-        if (!copy_limit(&request, next, false)) return -EFAULT;
+        if (!session::copy_from_guest(&request, next, sizeof(request))) return -EFAULT;
         if (request.soft > request.hard) return -EINVAL;
         if (request.hard > old.hard) return -EPERM;
         values[key] = request;
@@ -106,7 +84,7 @@ long update(int pid, int key, const Limit* next, Limit* prior) {
         if (key == 1) max_file.store(request.soft);
         if (key == rlimit_nice) nice_limit.store(request.soft);
     }
-    if (prior && !copy_limit(prior, &old, true)) return -EFAULT;
+    if (prior && !session::copy_to_guest(prior, &old, sizeof(old))) return -EFAULT;
     return 0;
 }
 

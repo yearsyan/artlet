@@ -410,28 +410,6 @@ pthread_mutex_t* get_or_init_mutex(uintptr_t guest_addr) {
     return m;
 }
 
-// A thread holding this mutex can be waiting for a guest signal handler
-// on the contender (for example, during a runtime suspend handshake).
-// Host pthreads do not see the translator's pending signal queue.
-int lock_guest_mutex(pthread_mutex_t* mutex) {
-    int rc = ::pthread_mutex_trylock(mutex);
-    if (rc != EBUSY) return rc;
-    for (;;) {
-        timespec tick{};
-        ::clock_gettime(CLOCK_MONOTONIC, &tick);
-        tick.tv_nsec += 20000000;
-        if (tick.tv_nsec >= 1000000000) {
-            ++tick.tv_sec;
-            tick.tv_nsec -= 1000000000;
-        }
-        rc = ::pthread_mutex_clocklock(mutex, CLOCK_MONOTONIC, &tick);
-        if (rc != ETIMEDOUT) return rc;
-        // Dispatch while unlocked, then resume the original untimed lock.
-        if (Arm64Signals::current().poll() && std::getenv("ARTLET_TRACE_SIGNALS"))
-            std::fprintf(stderr, "[signal] resumed guest mutex wait after dispatch\n");
-    }
-}
-
 Arm64Condition* get_or_init_cond(uintptr_t guest_addr) {
     std::lock_guard<std::mutex> lock(g_pt_mu);
     if (auto it = g_conds.find(guest_addr); it != g_conds.end()) return it->second;
@@ -1297,21 +1275,12 @@ void AArch64AbiRegistry::register_all() {
         add_c("strtok", &::strtok);
         add_c("listen", &::listen);
         add_c("memalign", &::memalign);
-        add_c("poll", &session::poll);
+        add_c("poll", &arm64_poll);
         add_c("recv", &::recv);
         add_c("select", &::select);
         auto wrap_pselect = +[](int nfds, fd_set* rfds, fd_set* wfds, fd_set* efds,
                                 const struct timespec* tmo, const uint64_t* bmask) -> int {
-            sigset_t hmask{};
-            sigset_t* pmask = nullptr;
-            if (bmask) {
-                sigemptyset(&hmask);
-                for (int s = 1; s <= 64; ++s) {
-                    if ((*bmask >> (s - 1)) & 1ull) sigaddset(&hmask, s);
-                }
-                pmask = &hmask;
-            }
-            return ::pselect(nfds, rfds, wfds, efds, tmo, pmask);
+            return arm64_pselect(nfds, rfds, wfds, efds, tmo, bmask, false);
         };
         add_c("pselect", wrap_pselect);
         add_c("pselect64", wrap_pselect);
@@ -2230,7 +2199,7 @@ void AArch64AbiRegistry::register_all() {
         });
         add_c("__poll_chk", +[](struct pollfd* fds, nfds_t nfds, int timeout, size_t fds_size) -> int {
             if (nfds > fds_size / sizeof(struct pollfd)) fortify_fail();
-            return session::poll(fds, nfds, timeout);
+            return arm64_poll(fds, nfds, timeout);
         });
         add_c("__recvfrom_chk", +[](int fd, void* buf, size_t len, size_t buflen, int flags,
                                     struct sockaddr* src, socklen_t* addrlen) -> ssize_t {
@@ -2592,7 +2561,7 @@ void AArch64AbiRegistry::register_all() {
             ctx.set_reg(0, static_cast<uint64_t>(static_cast<int64_t>(rc)));
         });
         add_func("pthread_mutex_lock", [](GuestThreadContext& ctx) {
-            int rc = lock_guest_mutex(get_or_init_mutex(strip_a64_tbi(ctx.reg(0))));
+            int rc = Arm64Signals::lock_mutex(get_or_init_mutex(strip_a64_tbi(ctx.reg(0))));
             ctx.set_reg(0, static_cast<uint64_t>(static_cast<int64_t>(rc)));
         });
         add_func("pthread_mutex_trylock", [](GuestThreadContext& ctx) {
@@ -2625,6 +2594,12 @@ void AArch64AbiRegistry::register_all() {
             auto* c = new Arm64Condition;
             auto* attr = reinterpret_cast<const pthread_condattr_t*>(strip_a64_tbi(ctx.reg(1)));
             int rc = ::pthread_cond_init(&c->cv, attr);
+            if (rc != 0) {
+                delete c;
+                ctx.set_reg(0, rc);
+                return;
+            }
+            if (attr) ::pthread_condattr_getclock(attr, &c->clock);
             {
                 std::lock_guard<std::mutex> lock(g_pt_mu);
                 g_conds[c_addr] = c;
@@ -2652,20 +2627,21 @@ void AArch64AbiRegistry::register_all() {
         });
         add_func("pthread_cond_timedwait", [](GuestThreadContext& ctx) {
             const auto* ts = reinterpret_cast<const struct timespec*>(strip_a64_tbi(ctx.reg(2)));
-            int rc = ::pthread_cond_timedwait(&get_or_init_cond(strip_a64_tbi(ctx.reg(0)))->cv,
-                                              get_or_init_mutex(strip_a64_tbi(ctx.reg(1))), ts);
+            auto* cond = get_or_init_cond(strip_a64_tbi(ctx.reg(0)));
+            int rc = Arm64Signals::timed_wait(cond, get_or_init_mutex(strip_a64_tbi(ctx.reg(1))),
+                                              cond->clock, ts);
             ctx.set_reg(0, static_cast<uint64_t>(static_cast<int64_t>(rc)));
         });
         add_func("pthread_cond_clockwait", [](GuestThreadContext& ctx) {
             const auto clk = static_cast<clockid_t>(ctx.reg(2));
             const auto* ts = reinterpret_cast<const struct timespec*>(strip_a64_tbi(ctx.reg(3)));
-            int rc = ::pthread_cond_clockwait(&get_or_init_cond(strip_a64_tbi(ctx.reg(0)))->cv,
+            int rc = Arm64Signals::timed_wait(get_or_init_cond(strip_a64_tbi(ctx.reg(0))),
                                               get_or_init_mutex(strip_a64_tbi(ctx.reg(1))), clk, ts);
             ctx.set_reg(0, static_cast<uint64_t>(static_cast<int64_t>(rc)));
         });
         add_func("pthread_cond_timedwait_monotonic_np", [](GuestThreadContext& ctx) {
             const auto* ts = reinterpret_cast<const struct timespec*>(strip_a64_tbi(ctx.reg(2)));
-            int rc = ::pthread_cond_clockwait(&get_or_init_cond(strip_a64_tbi(ctx.reg(0)))->cv,
+            int rc = Arm64Signals::timed_wait(get_or_init_cond(strip_a64_tbi(ctx.reg(0))),
                                               get_or_init_mutex(strip_a64_tbi(ctx.reg(1))),
                                               CLOCK_MONOTONIC, ts);
             ctx.set_reg(0, static_cast<uint64_t>(static_cast<int64_t>(rc)));

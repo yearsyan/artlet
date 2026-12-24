@@ -7,6 +7,7 @@
 #include "platform/resource_limits.hpp"
 #include "platform/shared_region.hpp"
 #include "guest/abi/bionic_mutex.hpp"
+#include "guest/abi/arm64_signal.hpp"
 #include "guest/abi/guest_process.hpp"
 #include "guest/abi/bionic_system.hpp"
 #include "guest/abi/bionic_files.hpp"
@@ -2634,7 +2635,15 @@ void add_bionic_imports(Rewriter& engine, Imports& imports) {
         regfree(reinterpret_cast<regex_t*>(r.x[0]));
         return true;
     });
-    bind("pthread_mutex_lock", mutex_op<bionic_pthread_mutex_lock>);
+    bind("pthread_mutex_lock", [](Registers& r, std::string&) {
+        if (!r.x[0]) { r.x[0] = EINVAL; return true; }
+        auto mutex = get_or_create_host_mutex(reinterpret_cast<void*>(r.x[0]));
+        // Preserve native self-deadlock detection on ERRORCHECK mutexes.
+        const int rc = mutex->error_check ? pthread_mutex_lock(&mutex->native)
+                                          : Arm64Signals::lock_mutex(&mutex->native);
+        r.x[0] = rc ? darwin_to_linux_errno(rc) : 0;
+        return true;
+    });
     bind("pthread_mutex_trylock", mutex_op<bionic_pthread_mutex_trylock>);
     bind("pthread_mutex_unlock", mutex_op<bionic_pthread_mutex_unlock>);
     bind("pthread_mutex_destroy", mutex_op<bionic_pthread_mutex_destroy>);
@@ -2689,15 +2698,23 @@ void add_bionic_imports(Rewriter& engine, Imports& imports) {
             r.x[0] = 0;
             return true;
         }
-        clockid_t id = CLOCK_REALTIME;
-        switch (int(r.x[0])) {
-            case 0: case 5: break;
-            case 1: case 4: case 6: case 7: id = CLOCK_MONOTONIC; break;
-            case 2: id = CLOCK_PROCESS_CPUTIME_ID; break;
-            case 3: id = CLOCK_THREAD_CPUTIME_ID; break;
-            default: guest_errno = EINVAL; r.x[0] = UINT64_MAX; return true;
+        const auto id = host_clock(int(raw));
+        if (!id || !r.x[1]) {
+            guest_errno = id ? EFAULT : EINVAL;
+            r.x[0] = UINT64_MAX;
+            return true;
         }
-        r.x[0] = clock_gettime(id, reinterpret_cast<timespec*>(r.x[1]));
+        r.x[0] = clock_gettime(*id, reinterpret_cast<timespec*>(r.x[1]));
+        if (r.x[0] != 0) guest_errno = darwin_to_linux_errno(errno);
+        return true;
+    });
+    bind("clock_getres", [](Registers& r, std::string&) {
+        const auto id = host_clock(int(r.x[0]));
+        if (!id) { guest_errno = EINVAL; r.x[0] = UINT64_MAX; return true; }
+        timespec ignored{};
+        auto* out = r.x[1] ? reinterpret_cast<timespec*>(r.x[1]) : &ignored;
+        r.x[0] = clock_getres(*id, out);
+        if (r.x[0] != 0) guest_errno = darwin_to_linux_errno(errno);
         return true;
     });
     bind("atoi", [](Registers& r, std::string&) {

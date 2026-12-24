@@ -37,7 +37,25 @@
 #include <unordered_set>
 
 namespace artlet::guest::a64 {
+// AArch64 unwinders inspect instructions around the outermost LR to
+// recognize signal frames. Give them readable padding on both sides of
+// the return marker. It is never registered as executable guest code.
+alignas(16) static constexpr uint32_t kReturnWords[8]{};
+const uintptr_t Rewriter::kReturn = reinterpret_cast<uintptr_t>(kReturnWords + 4);
+
+extern "C" {
+alignas(64) std::atomic<uint64_t> artlet_a64_signal_hints[1u << ARTLET_A64_HINT_BITS]{};
+}
+static_assert(sizeof(std::atomic<uint64_t>) == 8);
+
 namespace {
+
+std::atomic<uint64_t>* signal_hint() {
+    uintptr_t tp;
+    asm("mrs %0, tpidrro_el0" : "=r"(tp));
+    const auto bucket = (tp >> ARTLET_A64_HINT_SHIFT) & ((1u << ARTLET_A64_HINT_BITS) - 1);
+    return &artlet_a64_signal_hints[bucket];
+}
 
 // Keep one demand-paged MAP_JIT reservation. AArch64 B has a signed imm26
 // scaled by four, so every instruction can reach its own segment's stubs.
@@ -47,7 +65,7 @@ constexpr size_t kCodePerSegment = 120u << 20;
 constexpr size_t kSegmentCount = 4;
 constexpr size_t kCapacity = kSegmentSize * kSegmentCount;
 
-extern "C" Result artlet_a64_enter(const Arguments*, void*, uintptr_t*);
+extern "C" Result artlet_a64_enter(const Arguments*, void*, uintptr_t*, uintptr_t);
 extern "C" void artlet_a64_exit_unaligned();
 extern "C" void artlet_a64_return_unaligned();
 static_assert(sizeof(Arguments) == 144 && offsetof(Arguments, stack) == 128 &&
@@ -647,9 +665,10 @@ private:
 };
 
 // Append-only segmented table of immutable import callables.
-// Fast-path tokens occupy [kReturn - 4 * kMaxFastImports, kReturn - 4]; any
+// Fast-path tokens occupy [kTokenBase - 4 * kMaxFastImports, kTokenBase - 4]; any
 // overflow beyond kMaxFastImports falls back to a synchronized stable map.
 struct ImportTable {
+    static constexpr uintptr_t kTokenBase = uintptr_t(-4);
     static constexpr size_t kPageSize = 256;
     static constexpr size_t kMaxPages = 1024;
     static constexpr size_t kMaxFastImports = kPageSize * kMaxPages;
@@ -670,7 +689,7 @@ struct ImportTable {
     uintptr_t add(Import fn) {
         std::lock_guard lock(write_mu);
         const size_t idx = count.load(std::memory_order_relaxed);
-        const uintptr_t token = Rewriter::kReturn - 4 * (idx + 1);
+        const uintptr_t token = kTokenBase - 4 * (idx + 1);
         if (idx < kMaxFastImports) {
             const size_t page_idx = idx / kPageSize;
             const size_t slot_idx = idx % kPageSize;
@@ -689,8 +708,8 @@ struct ImportTable {
     }
 
     const Import* find(uintptr_t token) const noexcept {
-        if (token >= Rewriter::kReturn || (token & 3u) != 0) return nullptr;
-        const uint64_t diff = static_cast<uint64_t>(Rewriter::kReturn - token);
+        if (token >= kTokenBase || (token & 3u) != 0) return nullptr;
+        const uint64_t diff = static_cast<uint64_t>(kTokenBase - token);
         const uint64_t idx = (diff >> 2) - 1;
         const size_t n = count.load(std::memory_order_acquire);
         if (idx >= n) return nullptr;
@@ -1129,16 +1148,12 @@ struct Rewriter::Impl {
             }
             case 113: case 114: { // __NR_clock_gettime / __NR_clock_getres
                 if (!args) return uint64_t(-EFAULT);
-                clockid_t id = CLOCK_REALTIME;
-                switch (static_cast<int>(args[0])) {
-                    case 0: case 5: break;
-                    case 1: case 4: case 6: case 7: id = CLOCK_MONOTONIC; break;
-                    case 2: id = CLOCK_PROCESS_CPUTIME_ID; break;
-                    case 3: id = CLOCK_THREAD_CPUTIME_ID; break;
-                    default: return uint64_t(-EINVAL);
-                }
+                const auto id = host_clock(static_cast<int>(args[0]));
+                if (!id) return uint64_t(-EINVAL);
                 auto* ts = reinterpret_cast<timespec*>(args[1]);
-                const int rc = nr == 113 ? clock_gettime(id, ts) : clock_getres(id, ts);
+                if (nr == 113 && !ts) return uint64_t(-EFAULT);
+                timespec ignored{};
+                const int rc = nr == 113 ? clock_gettime(*id, ts) : clock_getres(*id, ts ? ts : &ignored);
                 return rc < 0 ? uint64_t(-darwin_to_linux_errno(errno)) : 0;
             }
             case 115: { // __NR_clock_nanosleep
@@ -1358,6 +1373,11 @@ struct Rewriter::Impl {
             inv.interrupted = nullptr;
             if (!ok) return nullptr;
             target = regs.x[30];
+        } else if (kind == Exit::Branch || kind == Exit::Call) {
+            inv.interrupted = &regs;
+            inv.guest_pc = target;
+            Arm64Signals::current().poll();
+            inv.interrupted = nullptr;
         }
         if (target == kReturn) return nullptr;
         ReaderSlot* slot = (tl_active_slot && tl_active_engine_id == engine_id)
@@ -1776,12 +1796,12 @@ bool Rewriter::invoke(uintptr_t pc, const Arguments& args, Result* result, std::
         std::string why;
         if (!static_cast<Rewriter*>(ctx)->invoke(handler,a,nullptr,why))
             std::fprintf(stderr, "[signal] %s\n",why.c_str());
-    });
+    }, signal_hint());
     Invocation inv{*impl_, error, 0, impl_->arena.base()};
     if (!set_signal_invocation(&inv, error)) return false;
     auto* previous = current;
     current = &inv;
-    Result value = artlet_a64_enter(&args, entry + 1, &inv.host_sp);
+    Result value = artlet_a64_enter(&args, entry + 1, &inv.host_sp, kReturn);
     current = previous;
     restore_signal_invocation(previous);
     if (result) *result = value;

@@ -1,4 +1,5 @@
 #include "guest/abi/arm64_libc.hpp"
+#include "guest/abi/arm64_signal.hpp"
 #include "guest/rewriter/platform.hpp"
 #include "platform/resource_limits.hpp"
 
@@ -548,6 +549,10 @@ std::optional<int64_t> net_syscall(uint64_t number, const uint64_t* args) {
         return rc < 0 ? -static_cast<int64_t>(darwin_to_linux_errno(errno)) : rc;
     };
     switch (number) {
+        case 72: // __NR_pselect6
+            return sys_rc(arm64_pselect(static_cast<int>(args[0]), reinterpret_cast<fd_set*>(args[1]),
+                reinterpret_cast<fd_set*>(args[2]), reinterpret_cast<fd_set*>(args[3]),
+                reinterpret_cast<const timespec*>(args[4]), reinterpret_cast<const void*>(args[5]), true));
         case 198: {  // __NR_socket
             const int h_af = guest_to_host_af(static_cast<int>(args[0]));
             if (h_af < 0) return -static_cast<int64_t>(darwin_to_linux_errno(EAFNOSUPPORT));
@@ -858,17 +863,9 @@ void install_net(Rewriter& engine, Imports& imports) {
         return net_result(r, rc);
     });
     auto pselect_fn = [](Registers& r, std::string&) {
-        timeval htv{};
-        const auto* gts = reinterpret_cast<const timespec*>(r.x[4]);
-        if (gts) {
-            htv.tv_sec = gts->tv_sec;
-            htv.tv_usec = static_cast<suseconds_t>((gts->tv_nsec + 999) / 1000);
-        }
-        const int rc = select(static_cast<int>(r.x[0]),
-                              reinterpret_cast<fd_set*>(r.x[1]),
-                              reinterpret_cast<fd_set*>(r.x[2]),
-                              reinterpret_cast<fd_set*>(r.x[3]),
-                              gts ? &htv : nullptr);
+        const int rc = arm64_pselect(static_cast<int>(r.x[0]), reinterpret_cast<fd_set*>(r.x[1]),
+            reinterpret_cast<fd_set*>(r.x[2]), reinterpret_cast<fd_set*>(r.x[3]),
+            reinterpret_cast<const timespec*>(r.x[4]), reinterpret_cast<const void*>(r.x[5]), false);
         return net_result(r, rc);
     };
     bind_fn("pselect", pselect_fn);

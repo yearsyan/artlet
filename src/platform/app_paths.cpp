@@ -501,7 +501,11 @@ std::string resolve(int base, const char* name, Intent intent, bool preserve_inp
         return selected;
     }
     for (auto& m : view.mounts) {
-        if (m.tree ? !under(path, m.name) : path != m.name) continue;
+        if (!under(path, m.name)) continue;
+        // A file mount (e.g. base.apk) cannot have children. Report the
+        // traversal error without probing the host or falling through to
+        // a broader mount.
+        if (!m.tree && path.size() != m.name.size()) return denied(ENOTDIR);
         if (intent != Intent::Read && !m.writable) return denied();
         auto host = m.root + path.substr(m.name.size());
         const bool app = m.root == view.data && m.writable && m.tree;

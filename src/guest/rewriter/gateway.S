@@ -7,7 +7,7 @@
 .globl _artlet_a64_enter
 .private_extern _artlet_a64_enter
 _artlet_a64_enter:
-    // x0 = Arguments*, x1 = translated body, x2 = saved SP slot.
+    // x0 = Arguments*, x1 = translated body, x2 = saved SP slot, x3 = guest return marker.
     sub sp, sp, #176
     stp x29, x30, [sp]
     stp x19, x20, [sp, #16]
@@ -40,6 +40,7 @@ Lcopy_args:
     sub x10, x10, #1
     cbnz x10, Lcopy_args
 Lregisters:
+    mov x30, x3
     ldp d0, d1, [x0, #64]
     ldp d2, d3, [x0, #80]
     ldp d4, d5, [x0, #96]
@@ -49,13 +50,20 @@ Lregisters:
     ldp x2, x3, [x0, #16]
     ldp x0, x1, [x0]
     mov x29, #0
-    mov x30, #-4 // kReturn: never an executable address
     br x16
 
 // x16 = Edge. The invocation pins every block reachable from this index.
 // Check the full guest PC before loading the host entry. Do not change NZCV
 // or touch the exclusive monitor between an outlined load and store.
 .macro probe_target pc, node, tmp, miss
+    // A hot translated loop can stay in the dispatch cache indefinitely.
+    // Only the C++ resolver runs guest handlers, with all registers saved.
+    mrs \tmp, tpidrro_el0
+    ubfx \tmp, \tmp, #ARTLET_A64_HINT_SHIFT, #ARTLET_A64_HINT_BITS
+    adrp \node, _artlet_a64_signal_hints@PAGE
+    add \node, \node, _artlet_a64_signal_hints@PAGEOFF
+    ldr \tmp, [\node, \tmp, lsl #3]
+    cbnz \tmp, \miss
     eor \tmp, \pc, \pc, lsr #ARTLET_A64_INDEX_BITS
     ubfx \tmp, \tmp, #2, #ARTLET_A64_INDEX_BITS
     ldr \node, [x16, #24]
