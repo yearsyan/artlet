@@ -13,8 +13,23 @@ namespace paths = vfs::paths;
 using OpenDatabase =
     jlong (*)(JNIEnv*, jclass, jstring, jint, jstring, jboolean, jboolean, jint, jint);
 using LoadAssets = jlong (*)(JNIEnv*, jclass, jint, jstring, jint, jobject);
+using AssetName = jstring (*)(JNIEnv*, jclass, jlong);
 OpenDatabase open_database;
 LoadAssets load_assets;
+AssetName asset_path, asset_debug_name;
+
+// ApkAssets stores the path used by the native loader. PackageParser and
+// AssetManager.findCookieForPath must see the same name used to request it.
+template <AssetName& getter>
+jstring guest_asset_name(JNIEnv* env, jclass type, jlong handle) {
+    auto value = getter(env, type, handle);
+    if (!value || !paths::installed()) return value;
+    const char* name = env->GetStringUTFChars(value, nullptr);
+    if (!name) return nullptr;
+    const auto guest = paths::webview_guest_path(name);
+    env->ReleaseStringUTFChars(value, name);
+    return guest.empty() ? value : env->NewStringUTF(guest.data());
+}
 
 jstring
 allowed(JNIEnv* env, jstring value, paths::Intent intent, const char* exception, bool database) {
@@ -149,6 +164,12 @@ jint JNICALL register_paths(JNIEnv* env, jclass type, const JNINativeMethod* met
                    sig == "(ILjava/lang/String;ILandroid/content/res/loader/AssetsProvider;)J") {
             load_assets = reinterpret_cast<LoadAssets>(methods[i].fnPtr);
             replacement = reinterpret_cast<void*>(&checked_assets);
+        } else if (key == "nativeGetAssetPath" && sig == "(J)Ljava/lang/String;") {
+            asset_path = reinterpret_cast<AssetName>(methods[i].fnPtr);
+            replacement = reinterpret_cast<void*>(&guest_asset_name<asset_path>);
+        } else if (key == "nativeGetDebugName" && sig == "(J)Ljava/lang/String;") {
+            asset_debug_name = reinterpret_cast<AssetName>(methods[i].fnPtr);
+            replacement = reinterpret_cast<void*>(&guest_asset_name<asset_debug_name>);
         }
         if (replacement) {
             if (copy.empty()) copy.assign(methods, methods + count);

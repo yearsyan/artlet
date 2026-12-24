@@ -300,23 +300,32 @@ bool install(std::string pkg, std::string apk, std::string data, std::string pac
         }
     }
     input(apk, app, false, false);
-    // Chromium reopens its APK for resources after plugin discovery has ended.
-    // Keep the provider read-only without exposing the rest of the plugin tree.
+    // Chromium reopens its APK after discovery. Publish only verified files under
+    // Android names. The plugin root itself is never an application mount.
     if (!next.plugins.empty()) {
         const auto provider = next.plugins + "/webview-system";
         const auto archive = provider + "/webview.apk";
-        std::error_code ec;
-        if (fs::is_directory(fs::symlink_status(provider, ec)) &&
-            fs::is_regular_file(fs::symlink_status(archive, ec))) {
-            mount(archive, archive, false, false);
-            mount("/system/app/WebView/WebView.apk", archive, false, false);
+        const auto regular = [](const std::string& file) {
+            struct stat st{};
+            return physical(file) == file && !::lstat(file.c_str(), &st) &&
+                   S_ISREG(st.st_mode) && st.st_nlink == 1;
+        };
+        if (regular(archive)) {
+            const std::string base = "/system/app/WebView";
+            next.dirs["/system"].push_back({"app", S_IFDIR | 0555});
+            dir("/system/app", {"WebView"});
+            dir(base, {"lib"});
+            next.dirs[base].push_back({"WebView.apk", S_IFREG | 0444});
+            dir(base + "/lib", {});
+            mount(base + "/WebView.apk", archive, false, false);
             for (auto abi : {"x86_64", "arm64-v8a"}) {
-                auto dir = provider + "/lib/" + abi;
-                auto glue = dir + "/libwebviewchromium_plat_support.so";
-                if (physical(glue) == glue && fs::is_regular_file(glue, ec)) {
-                    mount(glue, glue, false, false);
-                    next.dirs[dir].push_back({"libwebviewchromium_plat_support.so", S_IFREG | 0444});
-                }
+                const std::string lib = "libwebviewchromium_plat_support.so";
+                auto glue = provider + "/lib/" + abi + "/" + lib;
+                if (!regular(glue)) continue;
+                auto guest = base + "/lib/" + abi;
+                next.dirs[base + "/lib"].push_back({abi, S_IFDIR | 0555});
+                next.dirs[guest].push_back({lib, S_IFREG | 0444});
+                mount(guest + "/" + lib, glue, false, false);
             }
         }
     }
@@ -423,6 +432,15 @@ bool discover_webview_plugins(const std::function<void(const std::string&)>& dis
     } scope;
     discover(view.plugins);
     return true;
+}
+
+std::string_view webview_guest_path(std::string_view path) {
+    if (!installed() || view.plugins.empty() || !under(path, view.plugins)) return {};
+    for (const auto& m : view.mounts) {
+        if (!m.tree && m.name.starts_with("/system/app/WebView/") && m.root == path)
+            return m.name;
+    }
+    return {};
 }
 
 bool data_ancestor(std::string_view path) {
@@ -553,6 +571,7 @@ std::string readable_file_path(int fd, bool writable) {
     if (fstat(fd, &file) || !S_ISREG(file.st_mode)) return denied();
     auto path = descriptor_path(fd);
     if (path.empty()) return {};
+    if (auto guest = webview_guest_path(path); !guest.empty()) path = guest;
     auto checked = resolve(AT_FDCWD, path.c_str(), writable ? Intent::Write : Intent::Read);
     if (checked.empty() || stat(checked.c_str(), &mounted) ||
         mounted.st_dev != file.st_dev || mounted.st_ino != file.st_ino) return denied();

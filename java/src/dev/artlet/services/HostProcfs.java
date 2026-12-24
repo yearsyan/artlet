@@ -37,7 +37,6 @@ public final class HostProcfs extends ForwardingOs {
                 + "\nro.product.device=" + Build.DEVICE + "\nro.product.cpu.abi=" + abi + "\n";
         configure(state.packageName, state.apkPath, state.containerDir.getAbsolutePath(),
                 System.getProperty("artlet.runtime_pack", ""), System.getProperty("artlet.packages_dir", ""),
-                "none".equals(System.getProperty("artlet.webview")) ? "" : System.getProperty("artlet.webview.plugins", ""),
                 state.logicalUid, abi, props,
                 !"off".equals(System.getProperty("artlet.compat")));
         Libcore.os = new HostProcfs(Libcore.os, state);
@@ -181,7 +180,7 @@ public final class HostProcfs extends ForwardingOs {
     private static native String resolvePath(String path, boolean write, boolean noFollow) throws ErrnoException;
     private static native void createSymlink(String target, String link) throws ErrnoException;
     private static native void configure(String pkg, String apk, String data, String pack, String catalog,
-            String plugins, int uid, String abi, String properties, boolean report);
+            int uid, String abi, String properties, boolean report);
     public static native void setProcessName(String process);
     private static native boolean isVirtual(String path);
     private static native boolean accessVirtual(String path, int mode) throws ErrnoException;

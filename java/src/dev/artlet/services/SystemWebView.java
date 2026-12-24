@@ -8,22 +8,25 @@ import android.content.res.AssetManager;
 import android.os.Build;
 import android.view.View;
 import android.webkit.WebView;
-import dalvik.system.PathClassLoader;
+import dalvik.system.InMemoryDexClassLoader;
 import dev.artlet.bootstrap.NativeBridge;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /** Loads the standalone Android WebView provider on the first WebView API call. */
 final class SystemWebView implements InvocationHandler {
-    static final File ARCHIVE = new File(
-            System.getProperty("artlet.webview.plugins", ""), "webview-system/webview.apk");
+    static final File ARCHIVE = new File("/system/app/WebView/WebView.apk");
     private final Class<?> factory;
     private Object provider;
     private boolean loading;
@@ -35,7 +38,7 @@ final class SystemWebView implements InvocationHandler {
         if (!"system".equals(System.getProperty("artlet.webview"))) return false;
         // The system alias exists only if the VFS accepted the launcher's plugin
         // root. Never load a provider from a writable application directory.
-        if (!new File("/system/app/WebView/WebView.apk").isFile() || !ARCHIVE.isFile()) {
+        if (!ARCHIVE.isFile()) {
             return unavailable("missing WebView APK in the trusted plugin directory");
         }
         if (Build.SUPPORTED_64_BIT_ABIS.length == 0) return unavailable("64-bit ABI required");
@@ -139,7 +142,7 @@ final class SystemWebView implements InvocationHandler {
         ai.nativeLibraryDir = apk + "!/lib/" + abi;
         String libs = ai.nativeLibraryDir + File.pathSeparator
                 + new File(ARCHIVE.getParentFile(), "lib/" + abi);
-        ClassLoader loader = new PathClassLoader(apk, libs, SystemWebView.class.getClassLoader());
+        ClassLoader loader = providerLoader(libs);
         Field pkg = factory.getDeclaredField("sPackageInfo");
         pkg.setAccessible(true);
         pkg.set(null, info);
@@ -154,5 +157,23 @@ final class SystemWebView implements InvocationHandler {
         System.err.println("[Artlet][WebView] Loading " + info.packageName + " " + info.versionName
                 + " for " + abi + " (single process)");
         return create.invoke(null, delegate);
+    }
+
+    // Host ART opens a PathClassLoader's dex path outside the guest VFS.
+    // Read only the provider's dex entries through the virtual APK instead.
+    private static ClassLoader providerLoader(String libs) throws IOException {
+        ArrayList<ByteBuffer> dex = new ArrayList<>();
+        try (ZipFile zip = new ZipFile(ARCHIVE)) {
+            for (int index = 1; ; index++) {
+                ZipEntry entry = zip.getEntry(index == 1 ? "classes.dex" : "classes" + index + ".dex");
+                if (entry == null) break;
+                try (InputStream in = zip.getInputStream(entry)) {
+                    dex.add(ByteBuffer.wrap(in.readAllBytes()));
+                }
+            }
+        }
+        if (dex.isEmpty()) throw new IOException("WebView provider has no classes.dex");
+        return new InMemoryDexClassLoader(dex.toArray(new ByteBuffer[0]), libs,
+                SystemWebView.class.getClassLoader());
     }
 }

@@ -6,6 +6,7 @@
 #include "runtime/art_jni.hpp"
 #include "runtime/camera/camera_frame_source.hpp"
 #include "runtime/virtual_files_jni.hpp"
+#include "cli/cli_config.hpp"
 #include "runtime/opengl_jni.hpp"
 #include "shell/shell_host.hpp"
 
@@ -319,6 +320,12 @@ bool seed_android_system_properties(JNIEnv* env,
 }  // namespace
 
 void ArtRuntimeBackend::configure_vm_environment() {
+    // Resolve launcher configuration before starting ART. Java and guest
+    // native code can both read the process environment after startup.
+    webview_plugins_ = webview_engine_ == "none" ? std::filesystem::path{}
+            : cli::resolve_webview_plugins(webview_plugins_.string(), pal::executable_dir()).path;
+    ::unsetenv("ARTLET_WEBVIEW_PLUGINS");
+
     // Configure environment pointers expected by ART / ICU / tzdata before dlopen.
     if (!manifest_.root_dir.empty()) {
         ::setenv("ANDROID_ROOT", manifest_.root_dir.c_str(), 1);
@@ -554,12 +561,10 @@ bool ArtRuntimeBackend::init_vm_and_host_runtime(const std::filesystem::path& fr
     opt_strings.push_back("-Dartlet.host_abi=" + manifest_.host_abi);
     opt_strings.push_back("-Dartlet.android_api=" + std::to_string(manifest_.android_api_level));
     std::string webview = webview_engine_;
-    if (!webview_plugins_.empty() || !exe_dir.empty()) {
-        const auto plugins = webview_plugins_.empty() ? exe_dir.parent_path() / "plugins" : webview_plugins_;
-        opt_strings.push_back("-Dartlet.webview.plugins=" + plugins.string());
+    if (webview == "auto" && !webview_plugins_.empty()) {
         std::error_code ec;
-        if (webview == "auto" && std::filesystem::is_regular_file(
-                plugins / "webview-system" / "webview.apk", ec)) webview = "system";
+        if (std::filesystem::is_regular_file(
+                webview_plugins_ / "webview-system" / "webview.apk", ec)) webview = "system";
     }
     opt_strings.push_back("-Dartlet.webview=" + webview);
     if (!packages_dir_.empty()) {
@@ -825,7 +830,7 @@ bool ArtRuntimeBackend::init_vm_and_host_runtime(const std::filesystem::path& fr
         const bool register_hro_fallback =
             !manifest_.has_graphics_class("android.graphics.HardwareRendererObserver");
         if (!art::register_host_natives(env, &hwui_bridge_, register_hro_fallback, error) ||
-            !art::register_virtual_files(env, error)) {
+            !art::register_virtual_files(env, webview_plugins_.string(), error)) {
             return false;
         }
 

@@ -24,6 +24,7 @@ namespace artlet::runtime::art {
 namespace {
 using vfs::Source;
 namespace policy = vfs::policy;
+std::string plugin_root;
 
 std::string string(JNIEnv* env, jstring value) {
     if (!value) return {};
@@ -305,7 +306,6 @@ void configure(JNIEnv* env,
                jstring data,
                jstring pack,
                jstring catalog,
-               jstring plugins,
                jint uid,
                jstring abi,
                jstring properties,
@@ -313,7 +313,7 @@ void configure(JNIEnv* env,
     auto root = string(env, pack);
     auto process = string(env, pkg);
     if (!vfs::paths::install(process, string(env, apk), string(env, data), root,
-                             string(env, catalog), string(env, plugins), static_cast<unsigned>(uid))) {
+                             string(env, catalog), plugin_root, static_cast<unsigned>(uid))) {
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),
                       "Invalid or duplicate filesystem mounts");
         return;
@@ -831,7 +831,7 @@ bool install(JNIEnv* env) {
         NATIVE("createSymlink", "(Ljava/lang/String;Ljava/lang/String;)V", create_symlink),
         NATIVE("configure",
                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/"
-               "lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Z)V",
+               "lang/String;ILjava/lang/String;Ljava/lang/String;Z)V",
                configure),
         NATIVE("setProcessName", "(Ljava/lang/String;)V", process_name),
         NATIVE("isVirtual", "(Ljava/lang/String;)Z", managed),
@@ -857,7 +857,8 @@ void throw_os_error(JNIEnv* env, const char* op, int code) {
     if (exc) env->Throw(static_cast<jthrowable>(exc));
 }
 
-bool register_virtual_files(JNIEnv* env, std::string* message) {
+bool register_virtual_files(JNIEnv* env, const std::string& plugins, std::string* message) {
+    plugin_root = plugins;
     if (install(env)) return true;
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
