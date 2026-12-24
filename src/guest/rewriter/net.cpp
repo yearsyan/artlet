@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -346,6 +347,51 @@ int do_getsockopt(int fd, int g_level, int g_opt, void* val, socklen_t* g_len) {
     return rc;
 }
 
+// Darwin rejects an explicit destination on a connected UDP socket, even
+// when it names the current peer. Only drop a redundant destination. Never
+// redirect a packet meant for a different endpoint to the connected peer.
+bool same_datagram_peer(int fd, const sockaddr_storage& dest) {
+    if (dest.ss_family != AF_INET && dest.ss_family != AF_INET6) return false;
+    int type = 0;
+    socklen_t size = sizeof(type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_DGRAM) return false;
+    sockaddr_storage peer{};
+    size = sizeof(peer);
+    if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size) ||
+        peer.ss_family != dest.ss_family) return false;
+    if (dest.ss_family == AF_INET) {
+        const auto& a = reinterpret_cast<const sockaddr_in&>(peer);
+        const auto& b = reinterpret_cast<const sockaddr_in&>(dest);
+        return size >= sizeof(a) && a.sin_port == b.sin_port &&
+               a.sin_addr.s_addr == b.sin_addr.s_addr;
+    }
+    const auto& a = reinterpret_cast<const sockaddr_in6&>(peer);
+    const auto& b = reinterpret_cast<const sockaddr_in6&>(dest);
+    return size >= sizeof(a) && a.sin6_port == b.sin6_port &&
+           a.sin6_scope_id == b.sin6_scope_id && IN6_ARE_ADDR_EQUAL(&a.sin6_addr, &b.sin6_addr);
+}
+
+bool retry_datagram(int fd, const sockaddr_storage& dest) {
+    if (errno != EISCONN) return false;
+    const bool retry = same_datagram_peer(fd, dest);
+    if (std::getenv("ARTLET_TRACE_SYSCALLS"))
+        std::fprintf(stderr, "[syscall] datagram EISCONN fd=%d same_peer=%d\n", fd, retry);
+    errno = EISCONN;
+    return retry;
+}
+
+ssize_t do_sendto(int fd, const void* data, size_t size, uint64_t gflags,
+                  const void* address, socklen_t length) {
+    const int flags = translate_msg_flags(gflags);
+    if (!address || !length) return ::send(fd, data, size, flags);
+    sockaddr_storage dest{};
+    socklen_t slen = 0;
+    if (!guest_to_host_sockaddr(address, length, &dest, &slen)) return -1;
+    const auto rc = ::sendto(fd, data, size, flags, reinterpret_cast<const sockaddr*>(&dest), slen);
+    if (rc < 0 && retry_datagram(fd, dest)) return ::send(fd, data, size, flags);
+    return rc;
+}
+
 ssize_t do_sendmsg(int fd, const BionicMsghdr* g_msg, uint64_t gflags) {
     if (!g_msg) { errno = EFAULT; return -1; }
     msghdr h_msg{};
@@ -385,7 +431,14 @@ ssize_t do_sendmsg(int fd, const BionicMsghdr* g_msg, uint64_t gflags) {
             h_msg.msg_controllen = static_cast<socklen_t>(h_ctrl.size());
         }
     }
-    return ::sendmsg(fd, &h_msg, translate_msg_flags(gflags));
+    const int flags = translate_msg_flags(gflags);
+    const auto rc = ::sendmsg(fd, &h_msg, flags);
+    if (rc < 0 && h_msg.msg_name && retry_datagram(fd, ss)) {
+        h_msg.msg_name = nullptr;
+        h_msg.msg_namelen = 0;
+        return ::sendmsg(fd, &h_msg, flags);
+    }
+    return rc;
 }
 
 ssize_t do_recvmsg(int fd, BionicMsghdr* g_msg, uint64_t gflags) {
@@ -570,18 +623,10 @@ std::optional<int64_t> net_syscall(uint64_t number, const uint64_t* args) {
             }
             return sys_rc(rc);
         }
-        case 206: {  // __NR_sendto
-            sockaddr_storage ss{};
-            socklen_t slen = 0;
-            const bool has_dest = args[4] != 0 && args[5] != 0;
-            if (has_dest && !guest_to_host_sockaddr(reinterpret_cast<const void*>(args[4]),
-                                                    static_cast<socklen_t>(args[5]), &ss, &slen)) {
-                return sys_rc(-1);
-            }
-            return sys_rc(sendto(static_cast<int>(args[0]), reinterpret_cast<const void*>(args[1]),
-                                 args[2], translate_msg_flags(args[3]),
-                                 has_dest ? reinterpret_cast<const sockaddr*>(&ss) : nullptr, slen));
-        }
+        case 206:  // __NR_sendto
+            return sys_rc(do_sendto(static_cast<int>(args[0]), reinterpret_cast<const void*>(args[1]),
+                                    args[2], args[3], reinterpret_cast<const void*>(args[4]),
+                                    static_cast<socklen_t>(args[5])));
         case 207: {  // __NR_recvfrom
             sockaddr_storage ss{};
             socklen_t slen = sizeof(ss);
@@ -715,31 +760,15 @@ void install_net(Rewriter& engine, Imports& imports) {
     });
 
     bind_fn("sendto", [](Registers& r, std::string&) {
-        sockaddr_storage ss{};
-        socklen_t slen = 0;
-        const bool has_dest = r.x[4] != 0 && r.x[5] != 0;
-        if (has_dest && !guest_to_host_sockaddr(reinterpret_cast<const void*>(r.x[4]),
-                                                static_cast<socklen_t>(r.x[5]), &ss, &slen)) {
-            return net_result(r, -1);
-        }
-        return net_result(r, sendto(static_cast<int>(r.x[0]), reinterpret_cast<const void*>(r.x[1]),
-                                    r.x[2], translate_msg_flags(r.x[3]),
-                                    has_dest ? reinterpret_cast<const sockaddr*>(&ss) : nullptr,
-                                    slen));
+        return net_result(r, do_sendto(static_cast<int>(r.x[0]), reinterpret_cast<const void*>(r.x[1]),
+                                       r.x[2], r.x[3], reinterpret_cast<const void*>(r.x[4]),
+                                       static_cast<socklen_t>(r.x[5])));
     });
     bind_fn("__sendto_chk", [](Registers& r, std::string& error) {
         if (r.x[2] > r.x[3]) { error = "sendto exceeds buffer"; return false; }
-        sockaddr_storage ss{};
-        socklen_t slen = 0;
-        const bool has_dest = r.x[5] != 0 && r.x[6] != 0;
-        if (has_dest && !guest_to_host_sockaddr(reinterpret_cast<const void*>(r.x[5]),
-                                                static_cast<socklen_t>(r.x[6]), &ss, &slen)) {
-            return net_result(r, -1);
-        }
-        return net_result(r, sendto(static_cast<int>(r.x[0]), reinterpret_cast<const void*>(r.x[1]),
-                                    r.x[2], translate_msg_flags(r.x[4]),
-                                    has_dest ? reinterpret_cast<const sockaddr*>(&ss) : nullptr,
-                                    slen));
+        return net_result(r, do_sendto(static_cast<int>(r.x[0]), reinterpret_cast<const void*>(r.x[1]),
+                                       r.x[2], r.x[4], reinterpret_cast<const void*>(r.x[5]),
+                                       static_cast<socklen_t>(r.x[6])));
     });
     bind_fn("__recvfrom_chk", [](Registers& r, std::string& error) {
         if (r.x[2] > r.x[3]) { error = "recvfrom exceeds buffer"; return false; }
