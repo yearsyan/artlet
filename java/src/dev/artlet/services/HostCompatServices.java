@@ -75,6 +75,7 @@ public final class HostCompatServices {
         map.put("android.os.health.SystemHealthManager", Context.SYSTEM_HEALTH_SERVICE);
         map.put("android.app.StatusBarManager", "statusbar");
         map.put("android.hardware.devicestate.DeviceStateManager", "device_state");
+        map.put("android.webkit.WebViewUpdateManager", "webviewupdate");
         return Collections.unmodifiableMap(map);
     }
 
@@ -91,6 +92,34 @@ public final class HostCompatServices {
     }
 
     static void install() {
+        registerOptional("webviewupdate",
+                "android.webkit.IWebViewUpdateService",
+                (p, m, a) -> {
+                    switch (m.getName()) {
+                        case "getCurrentWebViewPackage":
+                            return SystemWebView.currentPackageInfo();
+                        case "getCurrentWebViewPackageName": {
+                            android.content.pm.PackageInfo info = SystemWebView.currentPackageInfo();
+                            return info != null ? info.packageName : null;
+                        }
+                        case "waitForAndGetProvider":
+                            return createWebViewProviderResponse(SystemWebView.currentPackageInfo());
+                        case "getValidWebViewPackages":
+                        case "getAllWebViewPackages":
+                            return emptyArray(m.getReturnType());
+                        case "getDefaultWebViewPackage":
+                            return null;
+                        case "changeProviderAndSetting": {
+                            android.content.pm.PackageInfo info = SystemWebView.currentPackageInfo();
+                            return info != null ? info.packageName : null;
+                        }
+                        case "notifyRelroCreationCompleted":
+                            return HostServiceRegistry.NO_OP;
+                        default:
+                            return HostServiceRegistry.UNHANDLED;
+                    }
+                });
+
         registerOptional(Context.TEXT_SERVICES_MANAGER_SERVICE,
                 "com.android.internal.textservice.ITextServicesManager",
                 (p, m, a) -> {
@@ -790,6 +819,12 @@ public final class HostCompatServices {
                 case "device_state":
                     return construct("android.hardware.devicestate.DeviceStateManager",
                             new Class<?>[0]);
+                case "webviewupdate": {
+                    Class<?> iface = Class.forName("android.webkit.IWebViewUpdateService");
+                    return construct("android.webkit.WebViewUpdateManager",
+                            new Class<?>[]{iface},
+                            localInterface("webviewupdate", "android.webkit.IWebViewUpdateService"));
+                }
                 default:
                     return null;
             }
@@ -912,6 +947,16 @@ public final class HostCompatServices {
                     java.util.ArrayList.class, stateCls, stateCls);
             infoCtor.setAccessible(true);
             return infoCtor.newInstance(supported, state, state);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object createWebViewProviderResponse(android.content.pm.PackageInfo info) {
+        try {
+            int status = info != null ? 0 /* STATUS_SUCCESS */ : 4 /* STATUS_FAILED_LISTING_WEBVIEW_PACKAGES */;
+            return construct("android.webkit.WebViewProviderResponse",
+                    new Class<?>[]{android.content.pm.PackageInfo.class, int.class}, info, status);
         } catch (Throwable ignored) {
             return null;
         }

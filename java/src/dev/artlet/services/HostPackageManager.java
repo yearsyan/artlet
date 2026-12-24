@@ -82,7 +82,7 @@ public final class HostPackageManager extends PackageManager {
 
     @Override
     public boolean hasSystemFeature(String name, int version) {
-        if (FEATURE_WEBVIEW.equals(name) && SystemWebView.configured()) return version <= 0;
+        if (FEATURE_WEBVIEW.equals(name) && SystemWebView.hasFeature()) return version <= 0;
         if (FEATURE_VULKAN_HARDWARE_VERSION.equals(name))
             return Vulkan.LEVEL >= 0 && version <= Vulkan.VERSION;
         if (FEATURE_VULKAN_HARDWARE_LEVEL.equals(name))
@@ -424,7 +424,7 @@ public final class HostPackageManager extends PackageManager {
         List<FeatureInfo> features = new ArrayList<>();
         addFeature(features, FEATURE_TOUCHSCREEN);
         addFeature(features, FEATURE_FAKETOUCH);
-        if (SystemWebView.configured()) addFeature(features, FEATURE_WEBVIEW);
+        if (SystemWebView.hasFeature()) addFeature(features, FEATURE_WEBVIEW);
         if (Vulkan.LEVEL >= 0) {
             addFeature(features, FEATURE_VULKAN_HARDWARE_VERSION, Vulkan.VERSION);
             addFeature(features, FEATURE_VULKAN_HARDWARE_LEVEL, Vulkan.LEVEL);

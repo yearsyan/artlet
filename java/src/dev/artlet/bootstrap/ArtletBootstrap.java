@@ -309,6 +309,7 @@ public final class ArtletBootstrap {
                     appContext.getApplicationInfo().targetSdkVersion);
             installNetworkSecurityConfig(appContext);
             HostPackageManager sharedPm = appContext.getHostPackageManager();
+            dev.artlet.services.HostWebViewSupport.seedPackageInfo(sharedPm);
 
             // Seed process identity BEFORE loading Application or invoking attachBaseContext(),
             // matching ActivityThread.handleBindApplication() so SDKs inspecting processName early

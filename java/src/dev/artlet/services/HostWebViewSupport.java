@@ -1,5 +1,6 @@
 package dev.artlet.services;
 
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
@@ -33,6 +34,10 @@ public final class HostWebViewSupport {
     public static void shutdown() {
         WebEngineLoader loader = installed;
         if (loader != null) loader.shutdown();
+    }
+
+    public static void seedPackageInfo(PackageManager pm) {
+        SystemWebView.seedPackageInfo(pm);
     }
 
     public static void install(DeviceState state) {
