@@ -109,13 +109,25 @@ FrameTelemetry::FrameTelemetry() {
 }
 
 FrameTelemetry::~FrameTelemetry() {
-    if (!visual_worker_.joinable()) return;
+    shutdown();
+}
+
+void FrameTelemetry::shutdown() {
+    std::lock_guard lifecycle(lifecycle_mu_);
+    std::deque<VisualJob> retired;
+    std::thread worker;
     {
         std::lock_guard lock(mu_);
-        stopping_ = true;
+        enabled_.store(false, std::memory_order_release);
+        if (stopping_.exchange(true)) return;
+        ++reset_generation_;
+        visual_skipped_ += visual_pending_;
+        visual_pending_ = 0;
+        retired.swap(visual_jobs_);
+        worker = std::move(visual_worker_);
     }
     visual_ready_.notify_one();
-    visual_worker_.join();
+    if (worker.joinable()) worker.join();
 }
 
 void FrameTelemetry::set_fingerprint_locked(FrameSample& sample, uint64_t fingerprint) {
@@ -141,7 +153,7 @@ void FrameTelemetry::process_visual_jobs() {
         const int64_t start = pal::host_monotonic_ns();
         std::optional<uint64_t> fingerprint;
         try {
-            fingerprint = job.read();
+            fingerprint = job.read(stopping_);
         } catch (const std::exception&) {
             // A failed diagnostic read must not stop rendering.
         }
@@ -166,13 +178,12 @@ void FrameTelemetry::process_visual_jobs() {
 }
 
 void FrameTelemetry::set_enabled(bool enabled) {
-    enabled_.store(enabled, std::memory_order_release);
-    if (enabled) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (window_start_ns_ == 0) {
-            window_start_ns_ = pal::host_monotonic_ns();
-        }
-    }
+    if (!enabled) return shutdown();
+    std::lock_guard lifecycle(lifecycle_mu_);
+    std::lock_guard lock(mu_);
+    if (window_start_ns_ == 0) window_start_ns_ = pal::host_monotonic_ns();
+    stopping_ = false;
+    enabled_.store(true, std::memory_order_release);
 }
 
 uint64_t FrameTelemetry::reset() {
@@ -278,6 +289,7 @@ void FrameTelemetry::record_frame_commit(uint64_t frame_id,
                                          ReadFingerprint deferred) {
     if (!enabled()) return;
     std::lock_guard<std::mutex> lock(mu_);
+    if (stopping_) return;
 
     FrameSample rec;
     rec.frame_id = frame_id;
@@ -318,7 +330,7 @@ void FrameTelemetry::record_frame_commit(uint64_t frame_id,
             }
         }
         if (visual_worker_.joinable() && visual_pending_ < kMaxPendingVisuals) {
-            if (!deferred) deferred = [fingerprint] { return fingerprint; };
+            if (!deferred) deferred = [fingerprint](const auto&) { return fingerprint; };
             visual_jobs_.push_back({reset_generation_, frame_ring_.total, std::move(deferred)});
             ++visual_pending_;
             visual_ready_.notify_one();

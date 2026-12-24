@@ -230,7 +230,12 @@ bool ArtRuntimeBackend::on_java_commit_rgba_frame(gfx::SharedFrame frame,
     // use the event directly while diagnostics wait on a separate thread.
     gfx::FrameTelemetry::ReadFingerprint deferred;
     if (defer_visual) {
-        deferred = [frame, width, height, stride_bytes]() -> std::optional<uint64_t> {
+        deferred = [frame, width, height, stride_bytes](
+                const std::atomic_bool& cancel) -> std::optional<uint64_t> {
+#ifdef __APPLE__
+            if (!frame.metal->wait_until_ready(&cancel)) return std::nullopt;
+#endif
+            if (cancel.load()) return std::nullopt;
             const auto* pixels = frame.pixels();
             if (!pixels) return std::nullopt;
             return compute_rgba_fingerprint(pixels, width, height, stride_bytes);

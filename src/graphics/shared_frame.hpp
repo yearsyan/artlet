@@ -71,7 +71,7 @@ public:
     uint32_t height() const;
     void* texture() const { return texture_; }
     void* ready() const { return ready_; }
-    bool wait_until_ready() const;
+    bool wait_until_ready(const std::atomic_bool* cancel = nullptr) const;
     const uint8_t* pixels() const;
 
 private:

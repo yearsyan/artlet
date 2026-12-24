@@ -159,6 +159,7 @@ public:
     static FrameTelemetry& instance();
 
     void set_enabled(bool enabled);
+    void shutdown();
     bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
 
     // Clears all sample rings and starts a fresh measurement window. Returns new generation.
@@ -184,7 +185,7 @@ public:
 
     // Records a committed frame, automatically merging PendingFrameTiming, updating matching
     // VsyncSample.frame_start_ns, and completing open InputSamples.
-    using ReadFingerprint = std::function<std::optional<uint64_t>()>;
+    using ReadFingerprint = std::function<std::optional<uint64_t>(const std::atomic_bool&)>;
     void record_frame_commit(uint64_t frame_id,
                              uint64_t root_generation,
                              uint64_t committed_input_seq,
@@ -288,7 +289,8 @@ private:
     std::deque<VisualJob> visual_jobs_;
     std::condition_variable visual_ready_;
     std::thread visual_worker_;
-    bool stopping_ = false;
+    std::mutex lifecycle_mu_;
+    std::atomic_bool stopping_{false};
     bool has_fingerprint_ = false;
     uint64_t last_frame_fingerprint_ = 0;
     uint64_t last_tree_hash_ = 0;
