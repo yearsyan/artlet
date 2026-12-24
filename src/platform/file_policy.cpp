@@ -56,7 +56,7 @@ std::string_view label(std::string_view path) {
         return "u:object_r:proc:s0";
     }
     if (path == "/" || under(path, "/apex") || under(path, "/odm") || under(path, "/product") ||
-        under(path, "/vendor") || under(path, "/etc"))
+        under(path, "/system_ext") || under(path, "/vendor") || under(path, "/etc"))
         return "u:object_r:system_file:s0";
     if (under(path, "/system")) return "u:object_r:system_file:s0";
     if (under(path, "/data/app")) return "u:object_r:apk_data_file:s0";

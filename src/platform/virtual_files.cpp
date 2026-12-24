@@ -266,8 +266,9 @@ bool managed(std::string_view path) {
     if (!path.starts_with('/')) return false;
     auto synthetic = [](std::string_view name) {
         return rooted(name, "/proc") || rooted(name, "/sys") || rooted(name, "/system/bin") ||
-               rooted(name, "/vendor") || rooted(name, "/product") || rooted(name, "/odm") ||
-               name == "/system/build.prop" || session::managed(name) || paths::directory(name);
+               rooted(name, "/system_ext") || rooted(name, "/vendor") || rooted(name, "/product") ||
+               rooted(name, "/odm") || name == "/system/build.prop" || session::managed(name) ||
+               paths::directory(name);
     };
     return synthetic(path) || ((path.find("/.") != path.npos || path.find("//") != path.npos) &&
                                synthetic(normalize(path)));

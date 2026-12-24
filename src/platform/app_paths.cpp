@@ -268,7 +268,7 @@ bool install(std::string pkg, std::string apk, std::string data, std::string pac
             children.push_back({item, S_IFDIR | 0555});
     };
     dir("/", {"apex", "data", "dev", "etc", "mnt", "odm", "proc", "product", "sdcard", "storage",
-              "sys", "system", "vendor"});
+              "sys", "system", "system_ext", "vendor"});
     dir("/data", {"app", "data", "local", "user", "user_de"});
     dir("/data/app", {pkg});
     std::string app_dir = "/data/app/" + pkg;
@@ -286,7 +286,7 @@ bool install(std::string pkg, std::string apk, std::string data, std::string pac
     dir("/mnt", {"sdcard", "obb"});
     dir("/mnt/obb", {});
     obb::configure(pkg);
-    for (std::string root : {"/odm", "/product"}) {
+    for (std::string root : {"/odm", "/product", "/system_ext"}) {
         dir(root, {"etc", "lib64"});
         dir(root + "/etc", {});
         dir(root + "/lib64", {});
@@ -497,6 +497,10 @@ std::string resolve(int base, const char* name, Intent intent, bool preserve_inp
         (path == "/dev/null" || path == "/dev/zero" ||
          (intent == Intent::Read && (path == "/dev/random" || path == "/dev/urandom"))))
         return path;
+    if (intent == Intent::Read &&
+        (under(path, "/dev/null") || under(path, "/dev/zero") ||
+         under(path, "/dev/random") || under(path, "/dev/urandom")))
+        return denied(ENOTDIR);
     if (discovering_plugins && intent == Intent::Read && under(path, view.plugins)) {
         auto suffix = std::string_view(path).substr(view.plugins.size());
         // Trusted host plugin trees are read-only and outside the container.
@@ -544,6 +548,14 @@ std::string resolve(int base, const char* name, Intent intent, bool preserve_inp
         // APK, including launcher aliases such as /tmp on Darwin.
         if (preserve_input && m.input_alias && physical(path) == host) return path;
         return host;
+    }
+    if (intent == Intent::Read &&
+        (under(path, "/system") || under(path, "/system_ext") ||
+         under(path, "/apex") || under(path, "/dev"))) {
+        // Virtual Android system trees are world-traversable; unmounted
+        // entries below them do not exist, whereas writes and non-Android
+        // host paths remain denied with EACCES.
+        return denied(ENOENT);
     }
     return denied();
 }

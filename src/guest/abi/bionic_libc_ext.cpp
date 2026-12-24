@@ -227,7 +227,7 @@ extern "C" long bionic_syscall(long number, ...) {
         case SYS_setpriority: result = system_call(bionic_system::SetPriority, 3); break;
         case SYS_getpriority: result = system_call(bionic_system::GetPriority, 2); break;
         case SYS_uname: result = system_call(bionic_system::Uname, 1); break;
-        case SYS_prctl: result = system_call(bionic_system::Prctl, 2); break;
+        case SYS_prctl: result = system_call(bionic_system::Prctl, 5); break;
         case SYS_getcpu: result = system_call(bionic_system::GetCpu, 2); break;
         case SYS_sysinfo: result = system_call(bionic_system::Sysinfo, 1); break;
         case SYS_getuid:

@@ -96,7 +96,13 @@ int32_t Stream::initialize() {
     size_ = std::min(MaxFrames, 2 * std::max(burst, callback));
     capacity = std::max(c.capacity ? c.capacity : 4 * burst, size_);
     if (c.data_callback) {
-        callback_buffer_.resize(size_t(callback) * frame_bytes_);
+        // Real Android AAudio backs callbacks with a larger FIFO; reserve
+        // capacity headroom beyond a single burst so a transient ring-buffer
+        // overrun in guest audio callbacks (e.g. Wwise CAkRingBuffer::Read
+        // under cold-block translation) cannot corrupt adjacent host heap.
+        const int32_t headroom = std::min<int32_t>(
+            MaxFrames, std::max<int32_t>(callback, std::min<int32_t>(capacity, 16384) + 4096));
+        callback_buffer_.resize(size_t(headroom) * frame_bytes_);
         data_lease_ = dl::retain(c.data_callback);
     }
     if (c.error_callback) error_lease_ = dl::retain(c.error_callback);
@@ -271,7 +277,7 @@ void Stream::run() {
                 continue;
             }
         } else {
-            std::memset(data, 0, callback_buffer_.size());
+            std::memset(data, 0, size_t(frames) * frame_bytes_);
         }
         if (!input_ && !output_) next_callback_ = std::max(next_callback_ + period, now);
         const auto generation = generation_;
