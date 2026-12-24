@@ -349,6 +349,7 @@ All tracing hooks are zero-overhead when unset and write diagnostic output to `s
 | `ARTLET_INSTALL_DIR` | `scripts/install.sh` | Target installation directory (default: `~/.local/share/artlet`; overridden by `--dir`). |
 | `ARTLET_BIN_DIR` | `scripts/install.sh` | Directory for the `artlet` symlink (default: `~/.local/bin`; overridden by `--bin-dir`). |
 | `ARTLET_VERSION` | `scripts/install.sh` | Exact version (`x.y.z`) or series (`x.y`) to install (default: latest release; overridden by `--version`). |
+| `ARTLET_NO_WEBVIEW` | `scripts/install.sh` | Set to `1` to skip installing/updating the prebuilt `webview-system` provider (overridden by `--no-webview` or `*-only` flags). |
 | `ARTLET_MANIFEST_URL` | `scripts/install.sh` | Explicit `release-manifest.json` URL or local file path (overridden by `--manifest`). |
 | `GITHUB_TOKEN` / `GH_TOKEN` | `scripts/install.sh` | Optional bearer token for fallback GitHub Releases API requests (only used for older releases without `release-manifest.json`). |
 | `ARTLET_PREPARE_MACOS` | `scripts/stage-macos-sdl.sh` | Set to `0` to skip running `./artlet prepare` at the end of macOS staging (default: `1`). |

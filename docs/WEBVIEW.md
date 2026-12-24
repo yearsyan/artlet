@@ -1,8 +1,25 @@
 # Android System WebView
 
-Artlet can load an unmodified standalone Android WebView APK in the app process. The provider supplies its own Chromium implementation of Android WebView, including navigation and JavaScript. The provider APK is separate from the application APK. The installer does not download a browser.
+Artlet can load an unmodified standalone Android WebView APK in the app process. The provider supplies its own Chromium implementation of Android WebView, including navigation and JavaScript. The provider APK is separate from the application APK.
 
 ## Setup
+
+### Prebuilt provider (recommended)
+
+`scripts/install.sh` installs a matching prebuilt `webview-system` package (`webview.apk` from AOSP `external/chromium-webview/140.0.7339.4` plus precompiled `libwebviewchromium_plat_support.so` and upstream notices) alongside the CLI and Runtime Pack into `~/.local/share/artlet/plugins/webview-system/`:
+
+```bash
+# Installs CLI, Runtime Pack, and webview-system together
+curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash
+
+# Install or update only webview-system, or skip it during installation
+curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash -s -- --webview-only
+curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash -s -- --no-webview
+```
+
+Because `webview-system` is versioned and SHA-256 checked independently in `release-manifest.json`, subsequent CLI patch updates skip re-downloading it when unchanged. The prebuilt Linux package ships the `x86_64` APK (plus both `x86_64` and `arm64-v8a` drawing libraries); for running `arm64-v8a`-only APKs under Dynarmic on Linux, replace `webview.apk` with the `arm64` standalone APK below.
+
+### Manual setup / custom provider
 
 Use a [Runtime Pack](../runtime/README.md) built with the [single-process WebView change](../runtime/patches/frameworks-base/0013-host-webview-single-process.patch). On [macOS](../runtime/build/darwin/README.md), export fresh Java framework inputs from that build. An older pack that always requests a renderer service still runs applications, with the no-op provider.
 

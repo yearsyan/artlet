@@ -29,10 +29,12 @@ Run `artlet doctor` to check the guest Vulkan version, device type and Android h
 
 ## Quick Start
 
-Install the latest prebuilt CLI and matching Runtime Pack from GitHub Releases (CLI and Runtime Pack versions sharing the same `major.minor` `x.y.*` series are mutually compatible):
+Install the latest prebuilt CLI, matching Runtime Pack, and Android System WebView provider from GitHub Releases (CLI and Runtime Pack versions sharing the same `major.minor` `x.y.*` series are mutually compatible):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash
+# Optional: skip the prebuilt WebView provider (pass --webview-only to install or update it later)
+curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash -s -- --no-webview
 
 # Launch an APK in a desktop window (add --headless for CI or headless hosts)
 artlet --apk app.apk --data-dir ./run1
@@ -49,9 +51,7 @@ artlet ctl --data-dir ./run1 key back
 artlet ctl --data-dir ./run1 stop
 ```
 
-For page rendering, [set up Android System WebView](docs/WEBVIEW.md) separately with a trusted standalone APK, the drawing library and a single-process capable Runtime Pack. WebGL support depends on the provider and the host graphics driver.
-
-The installer reads the release's static `release-manifest.json` (no GitHub API rate limit) and places `runtime/` next to `artlet` under `~/.local/share/artlet`, which `artlet` discovers automatically. Re-running the installer incrementally updates only components whose version or SHA-256 changed. To use a custom Runtime Pack directory instead, pass `--runtime-pack <dir>` or set `ARTLET_RUNTIME_PACK`.
+The installer reads the release's static `release-manifest.json` (no GitHub API rate limit) and places `runtime/` and `plugins/webview-system/` next to `artlet` under `~/.local/share/artlet`, which `artlet` discovers automatically. Re-running the installer incrementally updates only components whose version or SHA-256 changed, so CLI patch upgrades do not re-download the Runtime Pack or WebView archive. To use a custom Runtime Pack or WebView plugin directory instead, pass `--runtime-pack <dir>` / `--webview-plugins <dir>` or set `ARTLET_RUNTIME_PACK` / `ARTLET_WEBVIEW_PLUGINS`. See [docs/WEBVIEW.md](docs/WEBVIEW.md) for manual WebView setup, Dynarmic `arm64-v8a` usage on Linux, and WebGL requirements.
 
 ## Building from Source
 

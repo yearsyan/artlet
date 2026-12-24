@@ -29,10 +29,12 @@ Artlet 不启动虚拟机或容器，也不依赖内核 `/dev/binder` 驱动与�
 
 ## 基本用法
 
-通过安装脚本从 GitHub Releases 自动下载最新的 CLI 与兼容的 Runtime Pack（版本号 `x.y.z` 前两位 `x.y` 相同的 CLI 与 Runtime Pack 互相兼容）：
+通过安装脚本从 GitHub Releases 自动下载最新的 CLI、兼容的 Runtime Pack 以及预编译的 Android System WebView 组件（版本号 `x.y.z` 前两位 `x.y` 相同的 CLI 与 Runtime Pack 互相兼容）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash
+# 可选：跳过 WebView 组件下载（后续可随时通过 --webview-only 补装或更新）
+curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/install.sh | bash -s -- --no-webview
 
 # 启动桌面窗口运行 APK（CI 或无界面环境可加 --headless）
 artlet --apk app.apk --data-dir ./run1
@@ -49,9 +51,7 @@ artlet ctl --data-dir ./run1 key back
 artlet ctl --data-dir ./run1 stop
 ```
 
-如需网页渲染，请按 [WebView 配置说明](docs/WEBVIEW.md) 单独准备可信的独立版 APK、绘制库和支持单进程的 Runtime Pack。WebGL 支持取决于 WebView 版本和宿主机的图形驱动。
-
-安装脚本直接读取发布包附带的静态 `release-manifest.json`（不消耗 GitHub API 配额），将 `runtime/`解压到 `artlet` 同级目录（默认 `~/.local/share/artlet`），`artlet` 启动时会自动发现；重复执行仅增量更新版本或 SHA-256 发生变化的组件。如需指向自定义运行包目录，可传 `--runtime-pack <dir>` 或设置 `ARTLET_RUNTIME_PACK`。
+安装脚本直接读取发布包附带的静态 `release-manifest.json`（不消耗 GitHub API 配额），将 `runtime/` 和 `plugins/webview-system/` 解压到 `artlet` 同级目录（默认 `~/.local/share/artlet`），`artlet` 启动时会自动发现；重复执行仅增量更新版本或 SHA-256 发生变化的组件，CLI 补丁更新不会重复下载 Runtime Pack 或 WebView。如需指向自定义运行包或 WebView 插件目录，可传 `--runtime-pack <dir>` / `--webview-plugins <dir>` 或设置 `ARTLET_RUNTIME_PACK` / `ARTLET_WEBVIEW_PLUGINS`。手动替换 APK、Linux Dynarmic `arm64-v8a` 配置及 WebGL 说明见 [docs/WEBVIEW.md](docs/WEBVIEW.md)。
 
 ## 从源码构建
 
