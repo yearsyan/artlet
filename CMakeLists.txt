@@ -73,6 +73,7 @@ add_library(artlet_gfx SHARED
     src/graphics/surface_transaction.cpp
     src/graphics/host_gles_dispatch.cpp
     src/graphics/host_egl.cpp
+    src/graphics/webview_functor.cpp
     src/graphics/gles_frame.cpp
     src/graphics/host_surface_texture.cpp
     src/graphics/hardware_buffer.cpp

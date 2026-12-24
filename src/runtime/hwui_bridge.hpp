@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string>
 
+#include "graphics/webview_functor.hpp"
 #include "platform/pal.hpp"
 
 namespace artlet::runtime {
@@ -130,6 +131,8 @@ public:
         }
         configure_renderer_ = reinterpret_cast<FnConfigureRenderer>(
             libhwui.symbol("artlet_hwui_configure_renderer", nullptr));
+        webview_ = reinterpret_cast<gfx::webview::Factory>(
+            libhwui.symbol("artlet_hwui_webview_functor_v1", nullptr));
         create_host_surface_ = reinterpret_cast<FnCreateHostSurface>(
             libhwui.symbol("artlet_hwui_create_host_surface", nullptr));
         set_metal_ = reinterpret_cast<SetMetalCallback>(
@@ -204,6 +207,8 @@ public:
     }
 
     void reset() {
+        gfx::webview::configure(nullptr);
+        webview_ = nullptr;
         bound_ = false;
         bridge_version_ = 0;
         probe_gl_ = nullptr;
@@ -294,7 +299,9 @@ public:
     }
 
     bool configure_renderer(int32_t mode) const {
-        return bound_ && configure_renderer_ && configure_renderer_(mode) != 0;
+        bool ok = bound_ && configure_renderer_ && configure_renderer_(mode) != 0;
+        gfx::webview::configure(ok && mode == kHwuiRendererGl ? webview_ : nullptr);
+        return ok;
     }
 
     bool create_host_surface(void* jni_env,
@@ -435,6 +442,7 @@ public:
     FnIsHostSurfaceValid raw_is_host_surface_valid() const { return is_host_surface_valid_; }
 
 private:
+    gfx::webview::Factory webview_ = nullptr;
     PrepareWindowGl prepare_window_gl_ = nullptr;
     SetEglCallback set_egl_ = nullptr;
     SetMetalCallback set_metal_ = nullptr;

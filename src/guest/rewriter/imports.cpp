@@ -679,7 +679,8 @@ VmResult map_data_impl(Rewriter& engine, uint64_t raw_addr, uint64_t raw_len,
     const unsigned prot = static_cast<unsigned>(raw_prot);
     const unsigned flags = static_cast<unsigned>(raw_flags) & ~(kPopulate | kNoReserve | kFixed);
     const bool fixed = (raw_flags & kFixed) != 0;
-    const bool anonymous = flags == (kPrivate | kAnon);
+    const bool shared_anon = flags == (kShared | kAnon);
+    const bool anonymous = flags == (kPrivate | kAnon) || shared_anon;
     const bool exec = (prot & PROT_EXEC) != 0;
     const int caller_fd = anonymous ? -1 : static_cast<int>(raw_fd);
     auto fail = [&](int darwin_err) -> VmResult {
@@ -732,8 +733,8 @@ VmResult map_data_impl(Rewriter& engine, uint64_t raw_addr, uint64_t raw_len,
     }
     const int use_fd = anonymous ? -1 : pinned_fd.fd;
 
-    const int mode = anonymous ? (MAP_ANON | MAP_PRIVATE)
-                               : (flags == kShared ? MAP_SHARED : MAP_PRIVATE);
+    const int mode = (anonymous ? MAP_ANON : 0)
+                   | (shared_anon || flags == kShared ? MAP_SHARED : MAP_PRIVATE);
     // Never put PROT_EXEC on a guest mapping. Keep executable guest pages readable
     // (and writable when requested) on the host, and translate them via the rewriter.
     const int host_prot = guest_to_host_prot(static_cast<int>(prot));
@@ -858,8 +859,8 @@ VmResult map_data_impl(Rewriter& engine, uint64_t raw_addr, uint64_t raw_len,
     }
 
     // Partial host-page replacement or non-host-aligned MAP_PRIVATE | MAP_FIXED file copy.
-    if (!anonymous && flags == kShared) {
-        // Shared file mappings cannot safely share a physical host page with unrelated siblings
+    if (shared_anon || flags == kShared) {
+        // Shared mappings cannot safely share a physical host page with unrelated siblings
         // or maintain coherency when va % H != offset % H.
         return fail(EINVAL);
     }
@@ -1496,8 +1497,23 @@ VmResult protect_image_data(Rewriter& engine, ImageMapping& img, uintptr_t req_s
         return {0, 0};
     }
 
+    // ELF protection metadata may use 4 KiB units even for a 16 KiB-aligned
+    // DSO (e.g. an unaligned RELRO boundary). mprotect on an aligned PT_LOAD
+    // still rounds a byte length up to the page size seen by the caller.
+    size_t granule = lp;
+    if (lp < host_page && !compat_4k && req_start % host_page == 0) {
+        for (const auto& ph : img.owner->phdrs) {
+            if (ph.p_type != elf::kPtLoad || ph.p_align < host_page) continue;
+            const auto start = img.owner->load_bias + ph.p_vaddr;
+            if (req_start >= start && req_start - start < ph.p_memsz &&
+                req_len <= ph.p_memsz - (req_start - start)) {
+                granule = host_page;
+                break;
+            }
+        }
+    }
     const size_t logical_size =
-        req_len > SIZE_MAX - (lp - 1) ? 0 : ((req_len + (lp - 1)) & ~(lp - 1));
+        req_len > SIZE_MAX - (granule - 1) ? 0 : ((req_len + (granule - 1)) & ~(granule - 1));
     if (!logical_size || req_start > UINTPTR_MAX - logical_size || req_start + logical_size > img.end) {
         return fail(EINVAL);
     }
@@ -2538,6 +2554,16 @@ int64_t vm_syscall(Rewriter& engine, uint64_t number, const uint64_t* args) {
                               : static_cast<int64_t>(res.value);
 }
 
+uint64_t guest_hwcap() {
+    static const uint64_t capabilities = [] {
+        int lse = 0;
+        size_t size = sizeof(lse);
+        sysctlbyname("hw.optional.arm.FEAT_LSE", &lse, &size, nullptr, 0);
+        return 3 | (lse ? 1 << 8 : 0);
+    }();
+    return capabilities;
+}
+
 void add_bionic_imports(Rewriter& engine, Imports& imports) {
     auto bind = [&](const char* name, Import fn) { imports.emplace(name, engine.add_import(fn)); };
     auto add = [&](const char* name, auto fn) {
@@ -2749,13 +2775,7 @@ void add_bionic_imports(Rewriter& engine, Imports& imports) {
     bind("getauxval", [](Registers& r, std::string&) {
         switch (r.x[0]) {
             case 6: r.x[0] = guest_page_size(); break; // AT_PAGESZ
-            case 16: { // AT_HWCAP: FP, ASIMD and (if present) LSE atomics
-                int lse = 0;
-                size_t size = sizeof(lse);
-                sysctlbyname("hw.optional.arm.FEAT_LSE", &lse, &size, nullptr, 0);
-                r.x[0] = 3 | (lse ? 1 << 8 : 0);
-                break;
-            }
+            case 16: r.x[0] = guest_hwcap(); break; // AT_HWCAP
             case 26: r.x[0] = 0; break; // AT_HWCAP2
             default: r.x[0] = 0; guest_errno = ENOENT;
         }

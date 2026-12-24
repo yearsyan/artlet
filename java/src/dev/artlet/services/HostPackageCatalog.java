@@ -176,6 +176,11 @@ final class HostPackageCatalog {
         this.primary = primary;
         File primaryFile = new File(state.apkPath).getAbsoluteFile();
         add(primaryFile, state.logicalUid, true);
+        int uid = 10000;
+        if (SystemWebView.configured()) {
+            if (uid == state.logicalUid) uid++;
+            if (add(SystemWebView.ARCHIVE, uid, false)) uid++;
+        }
 
         String directory = System.getProperty("artlet.packages_dir", "");
         if (directory.isEmpty()) return;
@@ -184,7 +189,6 @@ final class HostPackageCatalog {
                 && Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS));
         if (files == null) throw new IllegalArgumentException("Cannot read APK directory " + directory);
         Arrays.sort(files, Comparator.comparing(File::getName));
-        int uid = 10000;
         for (File file : files) {
             // The primary APK may also be in the supplied catalog directory.
             if (file.getAbsoluteFile().equals(primaryFile)) continue;
@@ -230,7 +234,7 @@ final class HostPackageCatalog {
 
     PackageInfo get(String name, long flags) throws NameNotFoundException {
         Entry entry = packages.get(name);
-        if (entry == null || (flags & PackageManager.MATCH_SYSTEM_ONLY) != 0) {
+        if (entry == null || !entry.matches(flags)) {
             throw new NameNotFoundException(name);
         }
         return entry.read(flags);
@@ -257,7 +261,7 @@ final class HostPackageCatalog {
                                                      Parcelable.Creator<T> creator,
                                                      int flags) throws NameNotFoundException {
         Entry entry = packages.get(component.getPackageName());
-        if (entry == null || (flags & PackageManager.MATCH_SYSTEM_ONLY) != 0) {
+        if (entry == null || !entry.matches(flags)) {
             throw new NameNotFoundException(component.toString());
         }
         return entry.readComponent(component, kindFlag, creator, flags);
@@ -265,8 +269,8 @@ final class HostPackageCatalog {
 
     List<PackageInfo> all(long flags) {
         List<PackageInfo> result = new ArrayList<>(packages.size());
-        if ((flags & PackageManager.MATCH_SYSTEM_ONLY) != 0) return result;
         for (Entry entry : packages.values()) {
+            if (!entry.matches(flags)) continue;
             try {
                 result.add(entry.read(flags));
             } catch (NameNotFoundException e) {
@@ -399,6 +403,14 @@ final class HostPackageCatalog {
             return project(flags);
         }
 
+        private boolean systemProvider() {
+            return SystemWebView.configured() && path.equals(SystemWebView.ARCHIVE.getAbsolutePath());
+        }
+
+        boolean matches(long flags) {
+            return (flags & PackageManager.MATCH_SYSTEM_ONLY) == 0 || systemProvider();
+        }
+
         private void configureAppInfo(ApplicationInfo app, long flags) {
             app.sourceDir = app.publicSourceDir = path;
             app.uid = uid;
@@ -408,6 +420,7 @@ final class HostPackageCatalog {
             }
             if ((flags & PackageManager.GET_META_DATA) == 0) app.metaData = null;
             app.flags |= ApplicationInfo.FLAG_INSTALLED;
+            if (systemProvider()) app.flags |= ApplicationInfo.FLAG_SYSTEM;
             app.dataDir = name.equals(state.packageName) ? state.dataDir.getAbsolutePath() : null;
             app.deviceProtectedDataDir = name.equals(state.packageName)
                     ? state.deviceProtectedDataDir().getAbsolutePath() : null;

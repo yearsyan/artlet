@@ -842,7 +842,7 @@ void print_usage(std::ostream& out) {
         << "\n"
         << "Rendering, Media & Capabilities:\n"
         << "  --renderer <auto|gpu|cpu>    Graphics pipeline (default: auto, env ARTLET_RENDERER)\n"
-        << "  --webview <auto|none|id>     Lazy WebView plugin selection (default: auto, env ARTLET_WEBVIEW)\n"
+        << "  --webview <auto|none|system|id>  Android WebView or explicit plugin (env ARTLET_WEBVIEW)\n"
         << "  --webview-plugins <dir>      Trusted webview-<id> plugin directory (env ARTLET_WEBVIEW_PLUGINS)\n"
         << "  --audio <auto|off|...>       Host audio output mode (env ARTLET_AUDIO)\n"
         << "  --hw-video <1|0|auto|off>    Hardware video codec toggle (env ARTLET_HW_VIDEO)\n"

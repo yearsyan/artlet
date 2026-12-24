@@ -19,9 +19,12 @@ struct PhysEglFns {
     void* (*getPlatformDisplayEXT)(EGLenum, void*, const EGLint*) = nullptr;
     EGLBoolean (*initialize)(void*, EGLint*, EGLint*) = nullptr;
     EGLBoolean (*bindAPI)(EGLenum) = nullptr;
+    EGLenum (*queryAPI)() = nullptr;
     EGLBoolean (*getConfigs)(void*, void**, EGLint, EGLint*) = nullptr;
     EGLBoolean (*getConfigAttrib)(void*, void*, EGLint, EGLint*) = nullptr;
     void* (*createPbufferSurface)(void*, void*, const EGLint*) = nullptr;
+    EGLBoolean (*bindTexImage)(void*, void*, EGLint) = nullptr;
+    EGLBoolean (*releaseTexImage)(void*, void*, EGLint) = nullptr;
     EGLBoolean (*destroySurface)(void*, void*) = nullptr;
     void* (*createContext)(void*, void*, void*, const EGLint*) = nullptr;
     EGLBoolean (*destroyContext)(void*, void*) = nullptr;
@@ -41,6 +44,12 @@ struct PhysEglFns {
     EGLint (*waitSyncKHR)(void*, void*, EGLint) = nullptr;
     EGLint (*dupNativeFenceFDANDROID)(void*, void*) = nullptr;
 };
+
+#ifdef __APPLE__
+// Give a level-zero GL texture and its EGLImage the same Metal storage.
+EGLImage export_metal_texture(const PhysEglFns& egl, EGLDisplay display, EGLClientBuffer texture,
+                              const EGLint* attributes, std::vector<uint32_t>& saved, EGLint& error);
+#endif
 
 // Attach a physical EGL fence to an immutable buffer. RenderThread and SDL
 // can enqueue a display-local wait. CPU access uses a client wait.

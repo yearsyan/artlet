@@ -193,7 +193,7 @@ public final class HostCookieManager extends CookieManager implements WebEngine.
                     v = v.toLowerCase(Locale.ROOT);
                     if (v.startsWith(".")) v = v.substring(1);
                     // Without Chromium's public-suffix list, never widen an app write
-                    // to a parent. Domain cookies received from CEF are already vetted.
+                    // to a parent. Domain cookies from the browser are already vetted.
                     if (!host.equals(v)) return false;
                     if (host.contains(".") && !host.matches("[0-9.]+")) domain = "." + host;
                     break;

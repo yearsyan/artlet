@@ -10,6 +10,7 @@
 #include "guest/abi/bionic_ctype.hpp"
 #include "guest/abi/arm64_signal.hpp"
 #include "guest/ndk/ndk_apis.hpp"
+#include "graphics/webview_functor.hpp"
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <fnmatch.h>
@@ -706,6 +707,11 @@ void register_ndk() {
     register_ndk_media_codec_symbols(add);
     register_ndk_bitmap_symbols(add);
     register_ndk_egl_symbols(add);
+    gfx::webview::register_guest(add, [](uintptr_t pc, uintptr_t state, int id, int event,
+                                       const void* args) {
+        GuestThreadContext::current().invoke_u64(pc, state, uint32_t(id), uint32_t(event),
+                                                  reinterpret_cast<uintptr_t>(args));
+    });
     register_ndk_vulkan_symbols([](const VulkanSymbol& symbol) {
         add_func(symbol.name, [symbol](GuestThreadContext& ctx) {
             VulkanArgs args{};

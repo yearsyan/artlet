@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <thread>
 
 #include "graphics/host_gles_dispatch.hpp"
@@ -38,6 +39,56 @@ constexpr uintptr_t kSyncHandleMask = 0x50000000u;
 
 constexpr int32_t kWindowFormatRgba8888 = 1;
 constexpr int32_t kWindowFormatRgbx8888 = 2;
+constexpr EGLint kRobustAccessExt = 0x30bf;
+constexpr EGLint kRobustAccessCore = 0x31b2;
+constexpr EGLint kResetStrategyExt = 0x3138;
+constexpr EGLint kResetStrategyCore = 0x31bd;
+constexpr EGLint kNoResetNotification = 0x31be;
+constexpr EGLint kLoseContextOnReset = 0x31bf;
+
+// Some EGL 1.5 drivers accept the core robustness tokens only for desktop GL.
+// A dispatch stub for glGetGraphicsResetStatus says nothing about GLES support.
+bool supports_core_robustness(const PhysEglFns& egl, EGLDisplay display, EGLConfig config) {
+    const auto& gl = HostGlesDispatch::instance().core();
+    if (!gl.getIntegerv || !gl.getError || !egl.queryAPI) return false;
+    const auto api = egl.queryAPI();
+    if (api != kEglOpenglEsApi && !egl.bindAPI(kEglOpenglEsApi)) return false;
+    const auto previous = egl.getCurrentContext();
+    const auto previous_display = egl.getCurrentDisplay();
+    const auto draw = egl.getCurrentSurface(kEglDraw);
+    const auto read = egl.getCurrentSurface(kEglRead);
+    constexpr EGLint attrs[] = {kEglContextClientVersion, 2, kRobustAccessCore, kEglTrue,
+                                kResetStrategyCore, kLoseContextOnReset, kEglNone};
+    constexpr EGLint size[] = {kEglWidth, 1, kEglHeight, 1, kEglNone};
+    auto ctx = egl.createContext(display, config, nullptr, attrs);
+    auto pb = ctx ? egl.createPbufferSurface(display, config, size) : nullptr;
+    bool supported = false;
+    if (pb && egl.makeCurrent(display, pb, pb, ctx)) {
+        GLint strategy = 0;
+        gl.getIntegerv(0x8256 /* GL_RESET_NOTIFICATION_STRATEGY */, &strategy);
+        supported = gl.getError() == kGlNoError && strategy == 0x8252 /* GL_LOSE_CONTEXT_ON_RESET */;
+        if (!egl.makeCurrent(previous ? previous_display : display, draw, read, previous)) {
+            egl.makeCurrent(display, nullptr, nullptr, nullptr);
+            supported = false;
+        }
+    }
+    if (pb) egl.destroySurface(display, pb);
+    if (ctx) egl.destroyContext(display, ctx);
+    if (api != kEglOpenglEsApi && !egl.bindAPI(api)) supported = false;
+    egl.getError();
+    return supported;
+}
+
+bool has_extension(const char* list, std::string_view name) {
+    std::string_view rest = list ? list : "";
+    while (!rest.empty()) {
+        const auto end = rest.find(' ');
+        if (rest.substr(0, end) == name) return true;
+        if (end == rest.npos) break;
+        rest.remove_prefix(end + 1);
+    }
+    return false;
+}
 
 #if defined(__APPLE__)
 template <class Copy>
@@ -224,6 +275,10 @@ struct HostEglLayer::DisplayRecord {
 };
 
 struct HostEglLayer::ContextRecord {
+#ifdef __APPLE__
+    std::vector<GLenum> saved_errors;
+#endif
+    EGLint reset_strategy = kNoResetNotification;
     EGLContext handle = nullptr;
     void* phys_ctx = nullptr;
     EGLConfig config = nullptr;
@@ -264,6 +319,9 @@ struct HostEglLayer::SurfaceRecord {
 };
 
 struct HostEglLayer::ThreadEglState {
+#ifdef __APPLE__
+    ContextRecord* bound = nullptr;  // Kept alive by bound_threads.
+#endif
     GlesWorkarounds rules;
     EGLint last_error = kEglSuccess;
     EGLenum bound_api = kEglOpenglEsApi;
@@ -336,7 +394,10 @@ bool HostEglLayer::ensure_physical_display_locked() {
         return false;
     }
 
+    load_egl("eglQueryAPI", &fns_->queryAPI);
     load_egl("eglGetPlatformDisplayEXT", &fns_->getPlatformDisplayEXT);
+    load_egl("eglBindTexImage", &fns_->bindTexImage);
+    load_egl("eglReleaseTexImage", &fns_->releaseTexImage);
     load_egl("eglCreateImageKHR", &fns_->createImageKHR);
     load_egl("eglDestroyImageKHR", &fns_->destroyImageKHR);
     load_egl("eglCreateSyncKHR", &fns_->createSyncKHR);
@@ -390,14 +451,35 @@ bool HostEglLayer::ensure_physical_display_locked() {
         "EGL_KHR_no_config_context EGL_ANDROID_presentation_time EGL_ANDROID_recordable "
         "EGL_ANDROID_framebuffer_target EGL_KHR_swap_buffers_with_damage "
         "EGL_EXT_swap_buffers_with_damage EGL_KHR_partial_update";
+    // Android clients use EXT tokens. EGL 1.5 promoted both attributes
+    // with different token values, including on ANGLE's Metal backend.
+    load_virtual_configs_locked();
+    const auto* physical = fns_->queryString(phys_display_, kEglExtensions);
+    if (has_extension(physical, "EGL_EXT_create_context_robustness")) {
+        robustness_ = Robustness::Ext;
+    } else if ((maj > 1 || (maj == 1 && min >= 5)) && !configs_.empty() &&
+               supports_core_robustness(*fns_, phys_display_, configs_.front().phys_config)) {
+        robustness_ = Robustness::Core;
+    }
+    if (robustness_ != Robustness::None) exts += " EGL_EXT_create_context_robustness";
     if (fns_->createImageKHR && fns_->destroyImageKHR) {
-        exts += " EGL_KHR_image_base EGL_KHR_image EGL_KHR_gl_texture_2D_image"
+        exts += " EGL_KHR_image_base"
                 " EGL_ANDROID_get_native_client_buffer EGL_ANDROID_image_native_buffer";
+        bool texture2d = physical && std::strstr(physical, "EGL_KHR_gl_texture_2D_image");
+#ifdef __APPLE__
+        // ANGLE Metal imports native textures but lacks direct GL texture
+        // export. Other displays (including ANGLE Vulkan) use the driver.
+        metal_texture_export_ = !texture2d && physical &&
+                std::strstr(physical, "EGL_ANGLE_metal_texture_client_buffer") &&
+                fns_->getProcAddress("glGetTexLevelParameterivANGLE") &&
+                fns_->getProcAddress("glEGLImageTargetTexture2DOES");
+        texture2d |= metal_texture_export_;
+#endif
+        if (texture2d) exts += " EGL_KHR_image EGL_KHR_gl_texture_2D_image";
     }
     if (fns_->createSyncKHR && fns_->destroySyncKHR && fns_->clientWaitSyncKHR) {
         exts += " EGL_KHR_fence_sync";
         if (fns_->waitSyncKHR) exts += " EGL_KHR_wait_sync";
-        const auto* physical = fns_->queryString(phys_display_, kEglExtensions);
         if (physical && std::strstr(physical, "EGL_ANDROID_native_fence_sync") &&
             load_egl("eglDupNativeFenceFDANDROID", &fns_->dupNativeFenceFDANDROID)) {
             exts += " EGL_ANDROID_native_fence_sync";
@@ -405,7 +487,6 @@ bool HostEglLayer::ensure_physical_display_locked() {
     }
     advertised_extensions_ = std::move(exts);
 
-    load_virtual_configs_locked();
     default_display_ = std::make_unique<DisplayRecord>();
     phys_ready_ = !configs_.empty();
     return phys_ready_;
@@ -481,8 +562,10 @@ void HostEglLayer::load_virtual_configs_locked() {
         vc.native_visual_type = 0;
         vc.native_renderable = kEglTrue;
         vc.transparent_type = kEglNone;
-        vc.bind_rgb = q(pc, kEglBindToTextureRgb, kEglTrue);
-        vc.bind_rgba = q(pc, kEglBindToTextureRgba, kEglTrue);
+        if (fns_->bindTexImage && fns_->releaseTexImage) {
+            vc.bind_rgb = q(pc, kEglBindToTextureRgb, kEglFalse);
+            vc.bind_rgba = q(pc, kEglBindToTextureRgba, kEglFalse);
+        }
         vc.luminance_size = q(pc, kEglLuminanceSize, 0);
         vc.alpha_mask_size = q(pc, kEglAlphaMaskSize, 0);
         configs_.push_back(vc);
@@ -727,6 +810,7 @@ EGLBoolean HostEglLayer::egl_choose_config(EGLDisplay dpy,
     EGLint req_color_buf = kEglRgbBuffer;
     EGLint req_level = 0;
     EGLint req_transparent = kEglDontCare;
+    EGLint req_bind_rgb = kEglDontCare, req_bind_rgba = kEglDontCare;
     bool has_r = false, has_g = false, has_b = false, has_a = false;
 
     if (attrib_list) {
@@ -791,11 +875,11 @@ EGLBoolean HostEglLayer::egl_choose_config(EGLDisplay dpy,
                 case kEglTransparentType:
                     req_transparent = val;
                     break;
+                case kEglBindToTextureRgb: req_bind_rgb = val; break;
+                case kEglBindToTextureRgba: req_bind_rgba = val; break;
                 case kEglRecordableAndroid:
                 case kEglFramebufferTargetAndroid:
                 case kEglNativeRenderable:
-                case kEglBindToTextureRgb:
-                case kEglBindToTextureRgba:
                 case kEglMinSwapInterval:
                 case kEglMaxSwapInterval:
                 case kEglLuminanceSize:
@@ -831,6 +915,8 @@ EGLBoolean HostEglLayer::egl_choose_config(EGLDisplay dpy,
         if (req_caveat != kEglDontCare && vc.caveat != req_caveat) continue;
         if (vc.color_buffer_type != req_color_buf) continue;
         if (vc.level != req_level) continue;
+        if (req_bind_rgb != kEglDontCare && req_bind_rgb != vc.bind_rgb) continue;
+        if (req_bind_rgba != kEglDontCare && req_bind_rgba != vc.bind_rgba) continue;
         if (req_transparent != kEglDontCare && vc.transparent_type != req_transparent) continue;
         matched.push_back(&vc);
     }
@@ -1031,6 +1117,7 @@ EGLSurface HostEglLayer::egl_create_pbuffer_surface(EGLDisplay dpy,
     int32_t w = 1;
     int32_t h = 1;
     EGLint largest = kEglFalse;
+    std::vector<EGLint> pb_attribs;
     if (attrib_list) {
         for (int i = 0; attrib_list[i] != kEglNone; i += 2) {
             const EGLint attr = attrib_list[i];
@@ -1043,6 +1130,8 @@ EGLSurface HostEglLayer::egl_create_pbuffer_surface(EGLDisplay dpy,
                 h = val;
             } else if (attr == kEglLargestPbuffer) {
                 largest = val;
+            } else if (attr == kEglTextureFormat || attr == kEglTextureTarget || attr == kEglMipmapTexture) {
+                pb_attribs.insert(pb_attribs.end(), {attr, val});
             }
         }
     }
@@ -1059,13 +1148,9 @@ EGLSurface HostEglLayer::egl_create_pbuffer_surface(EGLDisplay dpy,
         set_error(kEglBadConfig);
         return nullptr;
     }
-    const EGLint pb_attribs[] = {
-        kEglWidth, pb_w,
-        kEglHeight, pb_h,
-        kEglLargestPbuffer, largest,
-        kEglNone,
-    };
-    void* pb = fns_->createPbufferSurface(phys_display_, vc->phys_config, pb_attribs);
+    pb_attribs.insert(pb_attribs.end(), {kEglWidth, pb_w, kEglHeight, pb_h,
+                                        kEglLargestPbuffer, largest, kEglNone});
+    void* pb = fns_->createPbufferSurface(phys_display_, vc->phys_config, pb_attribs.data());
     if (!pb) {
         set_error(kEglBadAlloc);
         return nullptr;
@@ -1198,6 +1283,19 @@ EGLBoolean HostEglLayer::egl_surface_attrib(EGLDisplay dpy,
     return set_error(kEglSuccess, kEglTrue);
 }
 
+EGLBoolean HostEglLayer::egl_tex_image(EGLDisplay dpy, EGLSurface surface, EGLint buffer, bool bind) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!validate_display_locked(dpy, true)) return set_error(kEglNotInitialized);
+    auto it = surfaces_.find(surface);
+    if (it == surfaces_.end() || !it->second || it->second->pending_destroy)
+        return set_error(kEglBadSurface);
+    if (buffer != kEglBackBuffer) return set_error(kEglBadParameter);
+    auto fn = bind ? fns_->bindTexImage : fns_->releaseTexImage;
+    if (!fn || it->second->is_window) return set_error(kEglBadMatch);
+    if (!fn(phys_display_, it->second->phys_pbuffer, buffer)) return set_error(fns_->getError());
+    return set_error(kEglSuccess, kEglTrue);
+}
+
 EGLBoolean HostEglLayer::egl_bind_api(EGLenum api) {
     if (api != kEglOpenglEsApi) {
         return set_error(kEglBadParameter);
@@ -1248,6 +1346,9 @@ EGLBoolean HostEglLayer::egl_release_thread() {
             const EGLSurface old_read = st.current_read;
             st.current_display = nullptr;
             st.current_context = nullptr;
+#ifdef __APPLE__
+            st.bound = nullptr;
+#endif
             st.rules = {};
             st.current_draw = nullptr;
             st.current_read = nullptr;
@@ -1303,6 +1404,9 @@ EGLContext HostEglLayer::egl_create_context(EGLDisplay dpy,
                                             const EGLint* attrib_list) {
     EGLint req_major = 1;
     EGLint req_minor = 0;
+    EGLint robust = kEglFalse;
+    EGLint strategy = kNoResetNotification;
+    bool has_robust = false, has_strategy = false;
     if (attrib_list) {
         for (int i = 0; attrib_list[i] != kEglNone; i += 2) {
             const EGLint attr = attrib_list[i];
@@ -1311,6 +1415,12 @@ EGLContext HostEglLayer::egl_create_context(EGLDisplay dpy,
                 req_major = val;
             } else if (attr == 0x30FB /* EGL_CONTEXT_MINOR_VERSION */) {
                 req_minor = val;
+            } else if (attr == kRobustAccessExt || attr == kRobustAccessCore) {
+                has_robust = true;
+                robust = val;
+            } else if (attr == kResetStrategyExt || attr == kResetStrategyCore) {
+                has_strategy = true;
+                strategy = val;
             }
         }
     }
@@ -1339,11 +1449,21 @@ EGLContext HostEglLayer::egl_create_context(EGLDisplay dpy,
         cfg_id = configs_.front().config_id;
     }
 
+    if (((has_robust || has_strategy) && robustness_ == Robustness::None) ||
+        (robust != kEglTrue && robust != kEglFalse) ||
+        (strategy != kNoResetNotification && strategy != kLoseContextOnReset)) {
+        set_error(kEglBadAttribute);
+        return nullptr;
+    }
     void* phys_share = nullptr;
     if (share_context != nullptr) {
         auto sit = contexts_.find(share_context);
         if (sit == contexts_.end() || !sit->second || sit->second->pending_destroy) {
             set_error(kEglBadContext);
+            return nullptr;
+        }
+        if (sit->second->reset_strategy != strategy) {
+            set_error(kEglBadMatch);
             return nullptr;
         }
         phys_share = sit->second->phys_ctx;
@@ -1353,6 +1473,16 @@ EGLContext HostEglLayer::egl_create_context(EGLDisplay dpy,
     std::vector<EGLint> ctx_attribs;
     ctx_attribs.push_back(kEglContextClientVersion);
     ctx_attribs.push_back(phys_major);
+    const bool core = robustness_ == Robustness::Core;
+    if (has_robust) {
+        ctx_attribs.push_back(core ? kRobustAccessCore : kRobustAccessExt);
+        ctx_attribs.push_back(robust);
+    }
+    if (has_strategy) {
+        ctx_attribs.push_back(core ? kResetStrategyCore : kResetStrategyExt);
+        ctx_attribs.push_back(strategy);
+    }
+    const auto minor_index = ctx_attribs.size();
     if (phys_major == 3 && req_minor > 0) {
         ctx_attribs.push_back(0x30FB);
         ctx_attribs.push_back(req_minor);
@@ -1360,17 +1490,20 @@ EGLContext HostEglLayer::egl_create_context(EGLDisplay dpy,
     ctx_attribs.push_back(kEglNone);
 
     void* phys_ctx = fns_->createContext(phys_display_, phys_cfg, phys_share, ctx_attribs.data());
-    if (!phys_ctx && phys_major == 3) {
-        // Fall back to ES 3.0 without minor version if driver rejected e.g. 3.2.
-        const EGLint fallback_attribs[] = {kEglContextClientVersion, 3, kEglNone};
-        phys_ctx = fns_->createContext(phys_display_, phys_cfg, phys_share, fallback_attribs);
+    if (!phys_ctx && phys_major == 3 && req_minor > 0) {
+        // Relax the minor version only. Never downgrade reset behavior.
+        fns_->getError();
+        ctx_attribs[minor_index] = kEglNone;
+        phys_ctx = fns_->createContext(phys_display_, phys_cfg, phys_share, ctx_attribs.data());
     }
     if (!phys_ctx) {
-        set_error(kEglBadMatch);
+        const EGLint error = fns_->getError();
+        set_error(error == kEglSuccess ? kEglBadMatch : error);
         return nullptr;
     }
 
     auto rec = std::make_unique<ContextRecord>();
+    rec->reset_strategy = strategy;
     rec->phys_ctx = phys_ctx;
     rec->config = config;
     rec->config_id = cfg_id;
@@ -1502,6 +1635,9 @@ EGLBoolean HostEglLayer::egl_make_current(EGLDisplay dpy,
 
     st.current_display = ctx ? dpy : nullptr;
     st.current_context = ctx;
+#ifdef __APPLE__
+    st.bound = new_ctx;
+#endif
     st.current_draw = draw;
     st.current_read = read;
 
@@ -1514,6 +1650,18 @@ EGLBoolean HostEglLayer::egl_make_current(EGLDisplay dpy,
         renderer_ = query(0x1f01);  // GL_RENDERER
         version_ = query(0x1f02);   // GL_VERSION
         const auto* extensions = renderer_.starts_with("ANGLE") ? query(0x1f03) : "";
+        if (const char* trace = std::getenv("ARTLET_TRACE_WEBVIEW");
+            trace && !std::strcmp(trace, "1") && new_ctx->reset_strategy == kLoseContextOnReset) {
+            const auto get_int = HostGlesDispatch::instance().core().getIntegerv;
+            const auto* available = query(0x1f03);
+            if (get_int && (has_extension(available, "GL_EXT_robustness") ||
+                            has_extension(available, "GL_KHR_robustness"))) {
+                GLint actual = 0;
+                get_int(0x8256 /* GL_RESET_NOTIFICATION_STRATEGY */, &actual);
+                std::fprintf(stderr, "[EGL] robustness=%s GL_RESET_NOTIFICATION_STRATEGY=%x\n",
+                             robustness_ == Robustness::Ext ? "EXT" : "core", actual);
+            }
+        }
         rules_ = GraphicsPolicy::instance().workarounds(renderer_, version_, extensions);
         new_ctx->rules = rules_;
         new_ctx->driver_checked = true;
@@ -1765,7 +1913,7 @@ EGLImage HostEglLayer::egl_create_image_khr(EGLDisplay dpy,
                                             EGLenum target,
                                             EGLClientBuffer buffer,
                                             const EGLint* attrib_list) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock lock(mu_);
     if (!validate_display_locked(dpy, true)) {
         set_error(kEglNotInitialized);
         return nullptr;
@@ -1796,10 +1944,38 @@ EGLImage HostEglLayer::egl_create_image_khr(EGLDisplay dpy,
         }
         phys_ctx = cit->second->phys_ctx;
     }
-    void* phys_img = fns_->createImageKHR(phys_display_, phys_ctx, target, buffer, attrib_list);
-    if (!phys_img) {
-        set_error(fns_->getError ? fns_->getError() : kEglBadAlloc);
-        return nullptr;
+    void* phys_img;
+#ifdef __APPLE__
+    if (target == kEglGlTexture2DKhr && metal_texture_export_) {
+        auto* current = tls().bound;
+        if (!current || current->handle != ctx || phys_ctx != fns_->getCurrentContext()) {
+            set_error(kEglBadContext);
+            return nullptr;
+        }
+        // The current thread pins the context. The physical display outlives
+        // eglTerminate, so no registry lock is needed during the GPU copy.
+        lock.unlock();
+        EGLint error = kEglBadParameter;
+        phys_img = export_metal_texture(*fns_, phys_display_, buffer, attrib_list,
+                                        current->saved_errors, error);
+        if (!phys_img) {
+            set_error(error);
+            return nullptr;
+        }
+        lock.lock();
+        if (!validate_display_locked(dpy, true) || current->pending_destroy) {
+            fns_->destroyImageKHR(phys_display_, phys_img);
+            set_error(kEglBadContext);
+            return nullptr;
+        }
+    } else
+#endif
+    {
+        phys_img = fns_->createImageKHR(phys_display_, phys_ctx, target, buffer, attrib_list);
+        if (!phys_img) {
+            set_error(fns_->getError ? fns_->getError() : kEglBadAlloc);
+            return nullptr;
+        }
     }
     const EGLImage handle = reinterpret_cast<EGLImage>(kImageHandleMask | (next_handle_id_++));
     images_.emplace(handle, phys_img);
@@ -2011,6 +2187,12 @@ EGLProc HostEglLayer::egl_get_proc_address(const char* procname) {
         if (std::strcmp(procname, "eglCreatePbufferSurface") == 0) return reinterpret_cast<EGLProc>(&artlet_eglCreatePbufferSurface);
         if (std::strcmp(procname, "eglDestroySurface") == 0) return reinterpret_cast<EGLProc>(&artlet_eglDestroySurface);
         if (std::strcmp(procname, "eglQuerySurface") == 0) return reinterpret_cast<EGLProc>(&artlet_eglQuerySurface);
+        if (std::strcmp(procname, "eglBindTexImage") == 0) return reinterpret_cast<EGLProc>(&artlet_eglBindTexImage);
+        if (std::strcmp(procname, "eglReleaseTexImage") == 0) return reinterpret_cast<EGLProc>(&artlet_eglReleaseTexImage);
+        if (std::strcmp(procname, "eglCopyBuffers") == 0) return reinterpret_cast<EGLProc>(&artlet_eglCopyBuffers);
+        if (std::strcmp(procname, "eglCreatePixmapSurface") == 0) return reinterpret_cast<EGLProc>(&artlet_eglCreatePixmapSurface);
+        if (std::strcmp(procname, "eglCreatePlatformPixmapSurface") == 0) return reinterpret_cast<EGLProc>(&artlet_eglCreatePlatformPixmapSurface);
+        if (std::strcmp(procname, "eglCreatePbufferFromClientBuffer") == 0) return reinterpret_cast<EGLProc>(&artlet_eglCreatePbufferFromClientBuffer);
         if (std::strcmp(procname, "eglSurfaceAttrib") == 0) return reinterpret_cast<EGLProc>(&artlet_eglSurfaceAttrib);
         if (std::strcmp(procname, "eglBindAPI") == 0) return reinterpret_cast<EGLProc>(&artlet_eglBindAPI);
         if (std::strcmp(procname, "eglQueryAPI") == 0) return reinterpret_cast<EGLProc>(&artlet_eglQueryAPI);
@@ -2274,6 +2456,18 @@ GlesWorkarounds HostEglLayer::current_workarounds() {
     return tls().rules;
 }
 
+uint32_t HostEglLayer::guest_gl_error() {
+#ifdef __APPLE__
+    if (auto* ctx = tls().bound; ctx && !ctx->saved_errors.empty()) {
+        const auto error = ctx->saved_errors.front();
+        ctx->saved_errors.erase(ctx->saved_errors.begin());
+        return error;
+    }
+#endif
+    auto get = HostGlesDispatch::instance().core().getError;
+    return get ? get() : kGlNoError;
+}
+
 void HostEglLayer::prefer_pixel_swaps() {
     std::lock_guard lock(mu_);
     const auto it = contexts_.find(tls().current_context);
@@ -2460,6 +2654,28 @@ EGLBoolean artlet_eglQuerySurface(EGLDisplay dpy,
                                   EGLint attribute,
                                   EGLint* value) {
     return HostEglLayer::instance().egl_query_surface(dpy, surface, attribute, value);
+}
+EGLBoolean artlet_eglBindTexImage(EGLDisplay dpy, EGLSurface surface, EGLint buffer) {
+    return HostEglLayer::instance().egl_tex_image(dpy, surface, buffer, true);
+}
+EGLBoolean artlet_eglReleaseTexImage(EGLDisplay dpy, EGLSurface surface, EGLint buffer) {
+    return HostEglLayer::instance().egl_tex_image(dpy, surface, buffer, false);
+}
+// EGL core entry points remain discoverable without native pixmaps or OpenVG.
+EGLBoolean artlet_eglCopyBuffers(EGLDisplay, EGLSurface, EGLNativePixmapType) {
+    return HostEglLayer::set_error(kEglBadNativePixmap);
+}
+EGLSurface artlet_eglCreatePixmapSurface(EGLDisplay, EGLConfig, EGLNativePixmapType, const EGLint*) {
+    HostEglLayer::set_error(kEglBadNativePixmap);
+    return nullptr;
+}
+EGLSurface artlet_eglCreatePlatformPixmapSurface(EGLDisplay, EGLConfig, void*, const EGLAttrib*) {
+    HostEglLayer::set_error(kEglBadNativePixmap);
+    return nullptr;
+}
+EGLSurface artlet_eglCreatePbufferFromClientBuffer(EGLDisplay, EGLenum, EGLClientBuffer, EGLConfig, const EGLint*) {
+    HostEglLayer::set_error(kEglBadParameter);
+    return nullptr;
 }
 EGLBoolean artlet_eglSurfaceAttrib(EGLDisplay dpy,
                                    EGLSurface surface,

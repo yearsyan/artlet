@@ -19,6 +19,8 @@ bool install(std::string package, std::string apk, std::string data, std::string
              std::string catalog, std::string plugins = {}, unsigned uid = 10000);
 // Only the synchronous, host-owned plugin discovery call may read this input.
 bool discover_webview_plugins(const std::function<void(const std::string&)>& discover);
+// Reverse only files published by the system provider. Never returns a host path.
+std::string_view webview_guest_path(std::string_view path);
 bool installed();
 // Immutable host-only container paths (never exposed as guest mounts).
 std::string container_root();

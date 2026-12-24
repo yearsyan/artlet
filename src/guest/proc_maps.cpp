@@ -1,5 +1,6 @@
 #include "guest/proc_maps.hpp"
 #include "guest/guest_module.hpp"
+#include "platform/app_paths.hpp"
 #include "platform/process_metrics.hpp"
 #include "platform/virtual_files.hpp"
 
@@ -124,6 +125,8 @@ std::string canonical(const std::string& path) {
 std::string android_path(const Paths& p, std::string_view file) {
     if (file.empty()) return {};
     if (file == p.apk) return p.app + "/base.apk";
+    if (auto provider = vfs::paths::webview_guest_path(file); !provider.empty())
+        return std::string(provider);
     if (!p.pack.empty() && file.starts_with(p.pack)) {
         auto rel = file.substr(p.pack.size());
         if (rel.starts_with("bootclasspath/") || rel.starts_with("framework/"))

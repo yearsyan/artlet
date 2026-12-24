@@ -60,6 +60,7 @@
 #include "guest/abi/guest_tls.hpp"
 #include "guest/guest_loader.hpp"
 #include "guest/ndk/ndk_apis.hpp"
+#include "graphics/webview_functor.hpp"
 #include "platform/pal.hpp"
 #include "platform/system_properties.hpp"
 
@@ -835,7 +836,8 @@ void* GuestAbi::resolve_symbol_in_virtual_library(void* virtual_handle, const ch
     }
     if (h == 11u) {
         const std::string_view symbol(name);
-        if (!symbol.starts_with("AMedia") && !symbol.starts_with("AMEDIAFORMAT_KEY_")) return nullptr;
+        if (!symbol.starts_with("AMedia") && !symbol.starts_with("AMEDIAFORMAT_KEY_") &&
+            !symbol.starts_with("AImageReader_") && !symbol.starts_with("AImage_")) return nullptr;
         auto it = g_exports.find(name);
         return it != g_exports.end() ? it->second : nullptr;
     }
@@ -1263,6 +1265,10 @@ void GuestAbi::register_all_symbols() {
 
         // NDK graphics (libEGL.so, ANativeWindow_*).
         register_ndk_egl_symbols(add_raw);
+        gfx::webview::register_guest(add_raw, [](uintptr_t pc, uintptr_t state, int id, int event,
+                                               const void* args) {
+            reinterpret_cast<void (*)(uintptr_t, int, int, const void*)>(pc)(state, id, event, args);
+        });
         register_ndk_vulkan_symbols([&](const VulkanSymbol& symbol) {
             add_raw(symbol.name, symbol.native);
         });

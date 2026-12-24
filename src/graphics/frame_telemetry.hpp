@@ -2,9 +2,14 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 
 #include "agent/json.hpp"
 
@@ -154,6 +159,7 @@ public:
     static FrameTelemetry& instance();
 
     void set_enabled(bool enabled);
+    void shutdown();
     bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
 
     // Clears all sample rings and starts a fresh measurement window. Returns new generation.
@@ -179,6 +185,7 @@ public:
 
     // Records a committed frame, automatically merging PendingFrameTiming, updating matching
     // VsyncSample.frame_start_ns, and completing open InputSamples.
+    using ReadFingerprint = std::function<std::optional<uint64_t>(const std::atomic_bool&)>;
     void record_frame_commit(uint64_t frame_id,
                              uint64_t root_generation,
                              uint64_t committed_input_seq,
@@ -190,7 +197,8 @@ public:
                              int64_t pixel_copy_ns,
                              int64_t fingerprint_ns,
                              int64_t lock_wait_ns,
-                             int64_t commit_done_ns);
+                             int64_t commit_done_ns,
+                             ReadFingerprint deferred = {});
 
     void record_sdl_wakeup(SdlWakeReason reason);
     void record_sdl_present(const SdlPresentSample& sample);
@@ -205,6 +213,16 @@ public:
 
 private:
     FrameTelemetry();
+    ~FrameTelemetry();
+
+    struct VisualJob {
+        uint64_t generation;
+        uint64_t index;
+        ReadFingerprint read;
+    };
+    void process_visual_jobs();
+    void set_fingerprint_locked(FrameSample& sample, uint64_t fingerprint);
+    void stamp_inputs_locked(const FrameSample& frame);
 
     template <typename T, size_t N>
     struct Ring {
@@ -266,9 +284,16 @@ private:
     uint64_t vsync_late_latches_total_ = 0;
     uint64_t vsync_anomalies_total_ = 0;
     uint64_t frames_visual_changed_ = 0;
+    uint64_t visual_pending_ = 0;
+    uint64_t visual_skipped_ = 0;
+    std::deque<VisualJob> visual_jobs_;
+    std::condition_variable visual_ready_;
+    std::thread visual_worker_;
+    std::mutex lifecycle_mu_;
+    std::atomic_bool stopping_{false};
+    bool has_fingerprint_ = false;
     uint64_t last_frame_fingerprint_ = 0;
     uint64_t last_tree_hash_ = 0;
-    bool has_prev_frame_ = false;
 
     std::array<uint64_t, 10> frames_by_cause_{};
 

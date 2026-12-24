@@ -25,6 +25,12 @@ void register_ndk_egl_symbols(const std::function<void(const char*, void*)>& add
     reg("eglCreatePbufferSurface", &artlet::gfx::artlet_eglCreatePbufferSurface);
     reg("eglDestroySurface", &artlet::gfx::artlet_eglDestroySurface);
     reg("eglQuerySurface", &artlet::gfx::artlet_eglQuerySurface);
+    reg("eglBindTexImage", &artlet::gfx::artlet_eglBindTexImage);
+    reg("eglReleaseTexImage", &artlet::gfx::artlet_eglReleaseTexImage);
+    reg("eglCopyBuffers", &artlet::gfx::artlet_eglCopyBuffers);
+    reg("eglCreatePixmapSurface", &artlet::gfx::artlet_eglCreatePixmapSurface);
+    reg("eglCreatePlatformPixmapSurface", &artlet::gfx::artlet_eglCreatePlatformPixmapSurface);
+    reg("eglCreatePbufferFromClientBuffer", &artlet::gfx::artlet_eglCreatePbufferFromClientBuffer);
     reg("eglSurfaceAttrib", &artlet::gfx::artlet_eglSurfaceAttrib);
     reg("eglBindAPI", &artlet::gfx::artlet_eglBindAPI);
     reg("eglQueryAPI", &artlet::gfx::artlet_eglQueryAPI);

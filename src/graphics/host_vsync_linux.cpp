@@ -25,7 +25,6 @@ namespace {
 
 constexpr int64_t kNsPerSec = 1'000'000'000LL;
 constexpr int64_t kNsPerUsec = 1'000LL;
-constexpr int64_t kMinPresentPhaseIntervalNs = 250'000'000LL;  // 250ms phase-lock cadence
 
 void query_window_refresh_rate(SDL_Window* window,
                                uint32_t* out_num,
@@ -118,9 +117,6 @@ public:
                 name_ = "linux-drm-vblank(" + card + ")";
             }
             worker_ = std::thread([this]() { drm_loop(); });
-        } else {
-            std::lock_guard<std::mutex> lock(meta_mu_);
-            name_ = "linux-present-phaselock";
         }
         return true;
     }
@@ -149,38 +145,6 @@ public:
         generation_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    void on_present_completed(int64_t present_done_ns,
-                              uint32_t refresh_num,
-                              uint32_t refresh_den) override {
-        if (!running_.load(std::memory_order_acquire) ||
-            drm_fd_.load(std::memory_order_acquire) >= 0 || present_done_ns <= 0) {
-            return;
-        }
-        const uint32_t prev_num = refresh_num_.load(std::memory_order_relaxed);
-        const uint32_t prev_den = refresh_den_.load(std::memory_order_relaxed);
-        const bool rate_changed =
-            (refresh_num > 0 && refresh_den > 0) && (refresh_num != prev_num || refresh_den != prev_den);
-        if (rate_changed) {
-            refresh_num_.store(refresh_num, std::memory_order_relaxed);
-            refresh_den_.store(refresh_den, std::memory_order_relaxed);
-            generation_.fetch_add(1, std::memory_order_relaxed);
-        }
-        const int64_t last_ns = last_present_phase_ns_.load(std::memory_order_relaxed);
-        if (!rate_changed && last_ns > 0 && (present_done_ns - last_ns) < kMinPresentPhaseIntervalNs) {
-            return;
-        }
-        last_present_phase_ns_.store(present_done_ns, std::memory_order_relaxed);
-
-        DisplayTimingSample sample;
-        sample.kind = TimingSampleKind::Presented;
-        sample.timestamp_ns = present_done_ns;
-        sample.refresh_num = refresh_num > 0 ? refresh_num : prev_num;
-        sample.refresh_den = refresh_den > 0 ? refresh_den : prev_den;
-        sample.display_id = display_id_.load(std::memory_order_relaxed);
-        sample.generation = generation_.load(std::memory_order_relaxed);
-        HostVsyncEngine::instance().signal_external_display_pulse(sample);
-    }
-
 private:
     void drm_loop() {
         int64_t last_pulse_ns = 0;
@@ -196,11 +160,11 @@ private:
             if (rc != 0) {
                 if (errno == EINTR) continue;
                 if (++consecutive_errors >= 5) {
-                    // Display went to DPMS off or KMS dropped; fall back cleanly to present phase-lock.
+                    // Continue on the existing display-rate timer if KMS stops.
                     const int old_fd = drm_fd_.exchange(-1, std::memory_order_acq_rel);
                     if (old_fd >= 0) ::close(old_fd);
                     std::lock_guard<std::mutex> lock(meta_mu_);
-                    name_ = "linux-present-phaselock";
+                    name_ = "linux-display-timer";
                     break;
                 }
                 continue;
@@ -237,9 +201,8 @@ private:
     std::atomic<uint32_t> refresh_den_{1};
     std::atomic<uint64_t> display_id_{0};
     std::atomic<uint64_t> generation_{1};
-    std::atomic<int64_t> last_present_phase_ns_{0};
     mutable std::mutex meta_mu_;
-    std::string name_ = "linux-present-phaselock";
+    std::string name_ = "linux-display-timer";
     std::thread worker_;
 };
 

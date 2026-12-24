@@ -448,6 +448,7 @@ void ArtRuntimeBackend::run_apk_on_vm_thread(const std::filesystem::path& framew
         if (shutdown) shutdown(env);
     }
     // Release Ganesh/EGL resources on RenderThread before tearing down the ART VM.
+    gfx::FrameTelemetry::instance().shutdown();
     hwui_bridge_.shutdown_gl();
     {
         std::lock_guard lock(mu_);

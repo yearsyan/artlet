@@ -15,6 +15,7 @@ class State;
 
 namespace artlet::guest::a64 {
 extern thread_local int guest_errno;
+uint64_t guest_hwcap();
 inline translate::Aapcs64ArgCursor variadic(const Registers& r, int first) {
     std::array<uint64_t, 8> gr;
     std::array<translate::A64Vector, 8> vr;

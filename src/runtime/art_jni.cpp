@@ -16,6 +16,7 @@
 #include "graphics/host_surface_registry.hpp"
 #include "graphics/host_vsync.hpp"
 #include "graphics/vulkan_capabilities.hpp"
+#include "graphics/webview_functor.hpp"
 #include "runtime/opengl_jni.hpp"
 #include "runtime/surface_control_jni.hpp"
 #include "shell/shell_host.hpp"
@@ -1090,6 +1091,10 @@ void set_required_gles(JNIEnv*, jclass, jint version) {
 
 void set_application_target_sdk(JNIEnv*, jclass, jint version) {
     artlet::platform::set_application_target_sdk(version);
+}
+
+jboolean native_bridge_webview_draw_available(JNIEnv*, jclass) {
+    return gfx::webview::supported() ? JNI_TRUE : JNI_FALSE;
 }
 
 jboolean native_bridge_is_gpu_renderer_selected(JNIEnv*, jclass) {
@@ -2375,6 +2380,8 @@ bool register_native_bridge(JNIEnv* env, ArtRuntimeBackend* backend, std::string
                         reinterpret_cast<void*>(&set_application_target_sdk)),
         make_jni_method("nativeIsGpuRendererSelected", "()Z",
                         reinterpret_cast<void*>(&native_bridge_is_gpu_renderer_selected)),
+        make_jni_method("nativeWebViewDrawAvailable", "()Z",
+                        reinterpret_cast<void*>(&native_bridge_webview_draw_available)),
         make_jni_method("nativeSetActiveWindowRenderer", "(Ljava/lang/String;JJ)V",
                         reinterpret_cast<void*>(&native_bridge_set_active_window_renderer)),
         make_jni_method("nativeCreateGpuSurface", "(II[J)Landroid/view/Surface;",

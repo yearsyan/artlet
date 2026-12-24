@@ -71,8 +71,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
     private static boolean tracedFirstLayout;
     private static boolean tracedFirstDraw;
 
-    // Lightweight timing for renderer comparisons. The full VSync diagnostic
-    // mode also serializes the tree and hashes every frame.
+    // Log traversal timing independently of frame statistics and pixel sampling.
     private static final boolean TRACE_FRAME_WORK =
             "1".equals(System.getenv("ARTLET_TRACE_FRAME_WORK"));
 
@@ -992,18 +991,22 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
                     targetInputSeq,
                     forceRender,
                     () -> {
-                        long t0 = diag ? System.nanoTime() : 0L;
-                        // A null supplier result skips inspection. "[]" is a real empty tree.
-                        if (!diag && treeMode == TreeMode.NONE) return null;
-                        List<ViewTreeInspector.WindowLayer> layers = new ArrayList<>(appLayerCount);
-                        for (int i = 0; i < appLayerCount; i++) {
-                            HostWindowScene.Layer layer = scene.layers.get(i);
-                            layers.add(new ViewTreeInspector.WindowLayer(
-                                    layer.view, layer.left, layer.top, i, layer.touchable, layer.modal));
+                        // Frame timing must not trigger accessibility traversal, JSON encoding
+                        // and native tree parsing. Only an inspection needs a same-frame tree.
+                        String json = null;
+                        long treeDumpNs = 0L;
+                        if (treeMode != TreeMode.NONE) {
+                            long t0 = diag ? System.nanoTime() : 0L;
+                            List<ViewTreeInspector.WindowLayer> layers = new ArrayList<>(appLayerCount);
+                            for (int i = 0; i < appLayerCount; i++) {
+                                HostWindowScene.Layer layer = scene.layers.get(i);
+                                layers.add(new ViewTreeInspector.WindowLayer(
+                                        layer.view, layer.left, layer.top, i, layer.touchable, layer.modal));
+                            }
+                            json = ViewTreeInspector.dumpTreeJson(layers, treeMode == TreeMode.UNMERGED);
+                            if (diag) treeDumpNs = System.nanoTime() - t0;
                         }
-                        String json = ViewTreeInspector.dumpTreeJson(layers, treeMode == TreeMode.UNMERGED);
                         if (diag) {
-                            long treeDumpNs = System.nanoTime() - t0;
                             try {
                                 NativeBridge.nativePrepareFrameCommit(
                                         effectiveCause,
@@ -2803,6 +2806,7 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         setFieldIfPresent(viewRootCls, vri, "mDisplay", mContext.getDisplay());
         setFieldIfPresent(viewRootCls, vri, "mBasePackageName", mContext.getPackageName());
         setFieldIfPresent(viewRootCls, vri, "mWindowSession", session);
+        setFieldIfPresent(viewRootCls, vri, "mTransformHintListeners", new ArrayList<>());
         WindowManager.LayoutParams winAttrs = frame != null ? frame.params : null;
         setFieldIfPresent(viewRootCls, vri, "mWindowAttributes",
                 winAttrs != null ? winAttrs : new WindowManager.LayoutParams());

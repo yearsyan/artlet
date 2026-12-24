@@ -3,6 +3,7 @@
 #include "graphics/hardware_buffer.hpp"
 #include "graphics/host_gles_dispatch.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #ifdef __APPLE__
@@ -230,6 +231,114 @@ std::shared_ptr<ahb::Buffer> copy_gles_frame(const PhysEglFns& egl, EGLDisplay d
 }
 
 }  // namespace
+
+#ifdef __APPLE__
+EGLImage export_metal_texture(const PhysEglFns& egl, EGLDisplay display, EGLClientBuffer buffer,
+                              const EGLint* attributes, std::vector<uint32_t>& saved, EGLint& error) {
+    constexpr EGLint kTextureLevel = 0x30bc;
+    constexpr GLenum kWidth = 0x1000, kHeight = 0x1001, kInternalFormat = 0x1003;
+    bool preserve = false;
+    for (auto* a = attributes; a && *a != kEglNone; a += 2) {
+        if (*a == kTextureLevel) {
+            if (a[1] != 0) return nullptr;
+        } else if (*a == kEglImagePreservedKhr && (a[1] == kEglTrue || a[1] == kEglFalse)) {
+            preserve = a[1] == kEglTrue;
+        } else {
+            error = kEglBadAttribute;
+            return nullptr;
+        }
+    }
+
+    auto& driver = HostGlesDispatch::instance();
+    const auto& gl = driver.core();
+    static const BlitFunctions fb(driver);
+    using Level = void (*)(GLenum, GLint, GLenum, GLint*);
+    using Copy = void (*)(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei);
+    using IsTexture = GLboolean (*)(GLuint);
+    static auto level = reinterpret_cast<Level>(egl.getProcAddress("glGetTexLevelParameterivANGLE"));
+    static auto copy = reinterpret_cast<Copy>(egl.getProcAddress("glCopyTexSubImage2D"));
+    static auto valid = reinterpret_cast<IsTexture>(egl.getProcAddress("glIsTexture"));
+    const auto name = reinterpret_cast<uintptr_t>(buffer);
+    if (!level || !valid || !gl.eglImageTargetTexture2DOES || !gl.getIntegerv || !gl.bindTexture ||
+        !gl.getError || !name || name > UINT32_MAX) return nullptr;
+    if (preserve && (!copy || !fb.gen || !fb.attach || !fb.check || !fb.remove ||
+                     !gl.genTextures || !gl.deleteTextures || !gl.bindFramebuffer)) return nullptr;
+
+    // Save the application's error flags on this context before issuing GL
+    // commands on its behalf. Bound the drain in case the context is lost.
+    auto drain = [&](bool save = false) {
+        for (int i = 0; i < 16; ++i) {
+            const auto code = gl.getError();
+            if (code == kGlNoError) return save || i == 0;
+            if (save && std::find(saved.begin(), saved.end(), code) == saved.end()) {
+                saved.push_back(code);
+            }
+        }
+        return false;
+    };
+    if (!drain(true)) return nullptr;
+    const bool texture = valid(name);
+    if (!drain() || !texture) return nullptr;
+    GLint old = 0, bound = 0, width = 0, height = 0, format = 0;
+    gl.getIntegerv(kGlTextureBinding2D, &old);
+    if (!drain()) return nullptr;
+    gl.bindTexture(kGlTexture2D, name);
+    gl.getIntegerv(kGlTextureBinding2D, &bound);
+    if (!drain() || static_cast<GLuint>(bound) != name) {
+        gl.bindTexture(kGlTexture2D, old);
+        drain();
+        return nullptr;
+    }
+    level(kGlTexture2D, 0, kWidth, &width);
+    level(kGlTexture2D, 0, kHeight, &height);
+    level(kGlTexture2D, 0, kInternalFormat, &format);
+    const bool compatible = drain() && width > 0 && height > 0 &&
+                            (format == kRgba8 || format == kGlRgba);
+    auto image = compatible
+            ? ahb::create_metal_image(display, egl.createImageKHR, width, height, nullptr)
+            : nullptr;
+    bool ok = image != nullptr;
+    error = compatible ? kEglBadAlloc : kEglBadMatch;
+
+    // Preserve initial pixels via a temporary name. Do not re-target the
+    // source until the temporary import and the copy have both succeeded.
+    if (ok && preserve) {
+        GLint read = 0;
+        GLuint fbo = 0, temp = 0;
+        gl.getIntegerv(kGlReadFramebufferBinding, &read);
+        fb.gen(1, &fbo);
+        gl.genTextures(1, &temp);
+        auto preserve_pixels = [&] {
+            gl.bindFramebuffer(kGlReadFramebuffer, fbo);
+            if (!drain()) return false;
+            fb.attach(kGlReadFramebuffer, kColorAttachment, kGlTexture2D, name, 0);
+            if (!drain() || fb.check(kGlReadFramebuffer) != kComplete) return false;
+            gl.bindTexture(kGlTexture2D, temp);
+            if (!drain()) return false;
+            gl.eglImageTargetTexture2DOES(kGlTexture2D, image);
+            if (!drain()) return false;
+            copy(kGlTexture2D, 0, 0, 0, 0, 0, width, height);
+            return drain();
+        };
+        ok = drain() && fbo && temp;
+        if (ok) {
+            ok = preserve_pixels();
+            gl.bindTexture(kGlTexture2D, name);
+            gl.bindFramebuffer(kGlReadFramebuffer, read);
+        }
+        if (fbo) fb.remove(1, &fbo);
+        if (temp) gl.deleteTextures(1, &temp);
+        ok = drain() && ok;
+    }
+    if (ok) gl.eglImageTargetTexture2DOES(kGlTexture2D, image);
+    gl.bindTexture(kGlTexture2D, old);
+    if (!drain() || !ok) {
+        if (image) egl.destroyImageKHR(display, image);
+        return nullptr;
+    }
+    return image;
+}
+#endif
 
 void attach_image_fence(ahb::Buffer* buffer, const PhysEglFns& egl, EGLDisplay display,
                         const std::shared_ptr<void>& fence, std::shared_ptr<void> event) {

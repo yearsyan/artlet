@@ -285,6 +285,9 @@ public final class ArtletBootstrap {
 
             // Lock down the guest VFS & install AppSecrets before creating the app ClassLoader.
             HostProcfs.install(deviceState);
+            // Select providers only after the VFS has accepted read-only plugin
+            // mounts and before any application class can affect discovery.
+            dev.artlet.services.HostWebViewSupport.install(deviceState);
 
             ClassLoader appClassLoader = createAppLoader(apkPath, nativeLibPath, dex);
             bindResourceClassLoader(appResources, appClassLoader);
@@ -535,11 +538,64 @@ public final class ArtletBootstrap {
         });
     }
 
-    /**
-     * Drives a multi-step continuous touch swipe (ACTION_DOWN -> N * ACTION_MOVE -> ACTION_UP)
-     * on the Android main Looper with realistic ~16ms frame pacing so VelocityTracker,
-     * ScrollView, and Jetpack Compose LazyColumn scroll & fling naturally.
-     */
+    // Run MOVE before traversal at the display rate. Chaining Handler delays
+    // drifts by the cost of input dispatch and occasionally skips a whole frame.
+    private static final class SwipeTimeline implements Choreographer.FrameCallback, Runnable {
+        private final Handler handler;
+        private final int durationMs;
+        private final int steps;
+        private long startNs;
+        private long tickNs;
+        private float position;
+        private Runnable step;
+
+        SwipeTimeline(Handler handler, int durationMs) {
+            this.handler = handler;
+            this.durationMs = durationMs;
+            steps = Math.max(4, Math.min(60, durationMs / 16));
+        }
+
+        void start(Runnable step) {
+            this.step = step;
+            startNs = System.nanoTime();
+            next();
+        }
+
+        void next() {
+            if (HostVsyncScheduler.isControlledClock()) {
+                // The controlled path advances by an explicit number of pumps.
+                handler.postDelayed(step, Math.max(8L, durationMs / steps));
+            } else if (HostVsyncScheduler.isPaused()) {
+                handler.postDelayed(this, Math.max(8L, durationMs / steps));
+            } else {
+                Choreographer.getInstance().postFrameCallback(this);
+                // The window can be minimized while waiting for a display pulse.
+                handler.postDelayed(this, 100);
+            }
+        }
+
+        @Override public void doFrame(long frameTimeNanos) {
+            handler.removeCallbacks(this);
+            tickNs = frameTimeNanos;
+            step.run();
+        }
+
+        @Override public void run() {
+            Choreographer.getInstance().removeFrameCallback(this);
+            tickNs = System.nanoTime();
+            step.run();
+        }
+
+        boolean hasMove() { return position < 1f; }
+
+        float position(int index) {
+            float t = HostVsyncScheduler.isControlledClock() ? (float) index / steps
+                    : (float) (tickNs - startNs) / TimeUnit.MILLISECONDS.toNanos(durationMs);
+            position = Math.max(position, Math.min(1f, t));
+            return position;
+        }
+    }
+
     public static boolean dispatchSwipe(final int x1,
                                         final int y1,
                                         final int x2,
@@ -551,8 +607,7 @@ public final class ArtletBootstrap {
             return false;
         }
         final int clampedDur = Math.max(32, Math.min(5000, durationMs > 0 ? durationMs : 300));
-        final int steps = Math.max(4, Math.min(60, clampedDur / 16));
-        final long stepDelayMs = Math.max(8L, clampedDur / steps);
+        final SwipeTimeline timeline = new SwipeTimeline(handler, clampedDur);
 
         final GestureLatch latch = new GestureLatch(inputSeq);
         final boolean[] ok = new boolean[]{false};
@@ -588,7 +643,7 @@ public final class ArtletBootstrap {
                         root.scheduleTraversals();
                     }
                     idx[0] = 1;
-                    handler.postDelayed(stepRunner[0], stepDelayMs);
+                    timeline.start(stepRunner[0]);
                     return;
                 }
                 if (sActiveGestureToken.get() != gestureToken[0]) {
@@ -602,8 +657,8 @@ public final class ArtletBootstrap {
                     finishGestureAndCommit(handler, inputSeq, errSeqBefore, ok, latch, 2);
                     return;
                 }
-                if (cur <= steps) {
-                    float t = (float) cur / (float) steps;
+                if (timeline.hasMove()) {
+                    float t = timeline.position(cur);
                     int xi = Math.round(x1 + (x2 - x1) * t);
                     int yi = Math.round(y1 + (y2 - y1) * t);
                     root.dispatchTouchMove(xi, yi, root.getLastCommittedInputSeq());
@@ -613,11 +668,11 @@ public final class ArtletBootstrap {
                         root.scheduleTraversals();
                     }
                     idx[0] = cur + 1;
-                    handler.postDelayed(stepRunner[0], stepDelayMs);
+                    timeline.next();
                 } else {
                     root.dispatchTouchUp(x2, y2, inputSeq);
                     latch.delivered();
-                    finishGestureAndCommit(handler, inputSeq, errSeqBefore, ok, latch, 3);
+                    finishSwipe(handler, root, inputSeq, errSeqBefore, ok, latch);
                 }
             } catch (Throwable t) {
                 reportUncaughtError("dispatchSwipe", t);
@@ -728,6 +783,28 @@ public final class ArtletBootstrap {
                 return false;
             }
         }
+    }
+
+    private static void finishSwipe(Handler handler, HostViewRoot root, long inputSeq,
+                                    long errSeqBefore, boolean[] ok, GestureLatch latch) {
+        if (HostVsyncScheduler.isControlledClock() || HostVsyncScheduler.isPaused()) {
+            finishGestureAndCommit(handler, inputSeq, errSeqBefore, ok, latch, 3);
+            return;
+        }
+        // ACTION_UP runs before traversal. Check that frame after Choreographer
+        // returns. Pumping additional frames here queues the fling all at once.
+        root.scheduleTraversals();
+        handler.post(() -> {
+            if (root == getActiveViewRoot() && root.isActive()
+                    && root.getLastCommittedRootGeneration() == root.getRootGeneration()
+                    && root.getLastCommittedInputSeq() >= inputSeq
+                    && !isAwaitingCommitSeq(inputSeq)) {
+                ok[0] = sRuntimeErrorSeq.get() == errSeqBefore;
+                latch.countDown();
+            } else {
+                finishGestureAndCommit(handler, inputSeq, errSeqBefore, ok, latch, 0);
+            }
+        });
     }
 
     private static void finishGestureAndCommit(final Handler handler,
@@ -964,8 +1041,7 @@ public final class ArtletBootstrap {
             return false;
         }
         final int clampedDur = Math.max(32, Math.min(5000, durationMs > 0 ? durationMs : 160));
-        final int steps = Math.max(4, Math.min(60, clampedDur / 16));
-        final long stepDelayMs = Math.max(8L, clampedDur / steps);
+        final SwipeTimeline timeline = new SwipeTimeline(handler, clampedDur);
 
         final CountDownLatch latch = new CountDownLatch(1);
         final boolean[] ok = new boolean[]{false};
@@ -998,7 +1074,7 @@ public final class ArtletBootstrap {
                     root.dispatchTouchDown(x1, y1, root.getLastCommittedInputSeq());
                     root.scheduleTraversals();
                     idx[0] = 1;
-                    handler.postDelayed(stepRunner[0], stepDelayMs);
+                    timeline.start(stepRunner[0]);
                     return;
                 }
                 if (sActiveGestureToken.get() != gestureToken[0]) {
@@ -1015,14 +1091,14 @@ public final class ArtletBootstrap {
                     latch.countDown();
                     return;
                 }
-                if (cur <= steps) {
-                    float t = (float) cur / (float) steps;
+                if (timeline.hasMove()) {
+                    float t = timeline.position(cur);
                     int xi = Math.round(x1 + (x2 - x1) * t);
                     int yi = Math.round(y1 + (y2 - y1) * t);
                     root.dispatchTouchMove(xi, yi, root.getLastCommittedInputSeq());
                     root.scheduleTraversals();
                     idx[0] = cur + 1;
-                    handler.postDelayed(stepRunner[0], stepDelayMs);
+                    timeline.next();
                 } else {
                     root.dispatchTouchUp(x2, y2, inputSeq);
                     recordCompletedInputSeq(inputSeq);

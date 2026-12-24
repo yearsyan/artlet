@@ -1526,6 +1526,7 @@ int main(int argc, char** argv) {
                       << "\nHint: pass --headless when running without a desktop display.\n";
             exit_code = 1;
         }
+        artlet::gfx::FrameTelemetry::instance().shutdown();
 #if defined(__linux__)
         // A display-local EGLImage is only valid until SDL terminates its
         // EGLDisplay. Keep that window alive through HWUI and guest teardown.

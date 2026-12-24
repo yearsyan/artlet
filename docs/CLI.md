@@ -91,7 +91,7 @@ Explicit CLI or environment paths are **fail-fast**: Artlet does not silently fa
 | Flag | Value | Default | Env Var | Description |
 | --- | --- | --- | --- | --- |
 | `--renderer` | `auto \| gpu \| cpu` | `auto` | `ARTLET_RENDERER` | Android UI rendering. `auto` prefers the host GPU (EGL/GLES on Linux, ANGLE Metal on macOS) and falls back to Skia CPU. APKs select [guest Vulkan](COMPATIBILITY.md#guest-vulkan) independently. |
-| `--webview` | `auto \| none \| <id>` | `auto` | `ARTLET_WEBVIEW` | Lazy WebView plugin mode (`auto` picks first compatible `webview-*` plugin; `none` forces `NullEngine`; `<id>` selects `webview-<id>`). See [WEBVIEW.md](WEBVIEW.md). |
+| `--webview` | `auto \| none \| system \| <id>` | `auto` | `ARTLET_WEBVIEW` | `auto` selects an installed [Android WebView](WEBVIEW.md). `system` requests it explicitly. `none` uses the no-op provider. Other IDs select custom Java plugins. |
 | `--webview-plugins` | `<dir>` | `<exe_dir>/plugins` | `ARTLET_WEBVIEW_PLUGINS` | Directory containing trusted `webview-<id>` plugins. Must exist if specified explicitly. |
 | `--audio` | `auto \| sdl \| off` | `auto` | `ARTLET_AUDIO` | Host audio backend. `auto` enables SDL3 audio for windowed runs and disables it in `--headless`; `sdl` enables SDL3 audio even in `--headless`; `off` (or any other value) uses a nominal-rate silent clock. |
 | `--hw-video` | `1 \| 0` | `1` (probed) | `ARTLET_HW_VIDEO` | Set to `0` to disable hardware AVC/HEVC codecs (VideoToolbox / NVENC+NVDEC / oneVPL) in `MediaCodec` and `scrcpy`. Any other value leaves hardware probing enabled. See [MEDIA.md](MEDIA.md). |
@@ -132,7 +132,7 @@ Explicit CLI or environment paths are **fail-fast**: Artlet does not silently fa
 | `tree` | `tree [--unmerged] [--compact] [--interactive] [--annotate]` | Dump the current Android View + Compose + Accessibility UI hierarchy as JSON. `--unmerged` includes unmerged Compose semantics nodes; `--compact` trims boilerplate fields; `--interactive` filters to interactive elements; `--annotate` assigns 1-based Set-of-Mark `ref` IDs (`annotations[]`). |
 | `tap` | `tap <x> <y> [--wait-idle ...]`<br>`tap <selector> [--wait-idle ...]` | Tap screen coordinates `(x, y)` or the clipped on-screen center of a matched UI node. |
 | `touch` | `touch <down\|move\|up> <x> <y>`<br>`touch cancel` | Inject raw single-pointer `MotionEvent` actions for custom multi-step gestures. |
-| `swipe` | `swipe <x1> <y1> <x2> <y2> [duration_ms] [--wait-idle ...]` | Continuous drag gesture from `(x1, y1)` to `(x2, y2)` (default duration `300` ms). |
+| `swipe` | `swipe <x1> <y1> <x2> <y2> [duration_ms] [--wait-idle ...]` | Continuous drag from `(x1, y1)` to `(x2, y2)` (default duration `300` ms). Real-time swipes interpolate position at display refreshes. The controlled clock uses a fixed number of steps. |
 | `long-press` | `long-press <x> <y> [duration_ms] [--wait-idle ...]`<br>`long-press <selector> [--duration <ms> \| duration_ms] [--wait-idle ...]` | Press and hold at coordinates or on a matched node (default duration `650` ms; `--duration` / `--duration-ms`). |
 | `scroll` | `scroll [<selector>] <--down\|--up\|--left\|--right> [--distance <px>] [--duration <ms>] [--wait-idle ...]` | Scroll the viewport or a matched scrollable container (`down`/`up`/`left`/`right` also accepted without `--`). Direction describes **content movement direction** (`--down` swipes finger upward to reveal content lower on the page). Default distance is 85% of the target axis; default duration is `320` ms. |
 | `key` | `key <keycode\|name> [--wait-idle ...]` | Dispatch an Android `KeyEvent` by numeric keycode (`0..1000`) or alias (see [§4.4](#44-key-names--ime-actions)). |
@@ -149,6 +149,10 @@ Explicit CLI or environment paths are **fail-fast**: Artlet does not silently fa
 | `snapshot` | `snapshot <out.png> [--unmerged] [--compact] [--interactive] [--annotate] [--max-dim <128..4096>] [--scale <0.1..1.0>]` | Atomically capture the current UI tree and RGBA framebuffer, write `<out.png>`, and print snapshot metadata + tree JSON to stdout. See [§4.5](#45-snapshots--set-of-mark). |
 | `frame-stats` | `frame-stats [--reset] [--samples]` | Query VSync scheduling telemetry. `vsync.requestToDispatchMs` measures the time from the first request to dispatch. `vsync.lateLatchesTotal` counts real-time requests served on a pulse whose boundary had just passed. |
 | `stop` | `stop` | Request graceful Activity teardown and process exit. |
+
+With `--vsync-diag`, frame timing runs independently of view-tree inspection. Tree timings are zero on frames without an inspection. Metal pixel sampling runs asynchronously. The `frames.visualPending` counter includes queued and active samples. `frames.visualSkippedTotal` counts failed or skipped samples since reset. A frame with `visualSampled=false` and `fingerprintNs=-1` has no pixel result yet or was skipped. Its `visualChanged=false` does not establish that the image was unchanged. On Metal, `fingerprintMs` includes waiting for the texture on the worker and can overlap the next frame.
+
+`sdl.presentIntervalMs` measures the time between returns from presentation calls for new frames. It does not measure physical display scanout.
 
 ### 4.2 Unified Node Selector Flags
 
@@ -267,7 +271,7 @@ Every variable below is inspected by `artlet doctor` and overridden by its corre
 | `ARTLET_PACKAGES_DIR` | `--packages-dir` | Existing directory path | *(none)* |
 | `ARTLET_DEVICE_CONFIG` | `--device-config` | Path to virtual device JSON | `<data-dir>/device-env.json` |
 | `ARTLET_RENDERER` | `--renderer` | `auto \| gpu \| cpu` | `auto` |
-| `ARTLET_WEBVIEW` | `--webview` | `auto \| none \| <plugin-id>` | `auto` |
+| `ARTLET_WEBVIEW` | `--webview` | `auto \| none \| system \| <plugin-id>` | `auto` |
 | `ARTLET_WEBVIEW_PLUGINS` | `--webview-plugins` | Existing directory path | `<exe_dir>/plugins` |
 | `ARTLET_AUDIO` | `--audio` | `auto \| sdl \| off` | `auto` |
 | `ARTLET_HW_VIDEO` | `--hw-video` | `0` disables hardware codecs; any other value enables probing | enabled |
@@ -298,8 +302,9 @@ These variables tune host rendering, framework loading, storage, and guest execu
 | `ARTLET_ANIMATOR_DURATION_SCALE` | All | Non-negative float (e.g. `1.0`) | `0.0` | Set Android `Settings.Global.ANIMATOR_DURATION_SCALE`. Defaults to `0.0` for deterministic UI/CI runs; set `1.0` to observe real `ValueAnimator` / ripple animations. |
 | `ARTLET_APK_PREPARE` | All | `0` disables | enabled | Disable background DEX/native-library extraction during early VM startup. |
 | `ARTLET_PARALLEL_DEX` | All | `0` disables | enabled | Disable parallel multi-DEX class loader initialization and fall back to serial libcore loading. |
-| `ARTLET_DISABLE_DRM_VBLANK` | Linux | `1` disables | enabled | Skip `/dev/dri/card*` DRM vblank pacing and fall back to software timer VSync. |
+| `ARTLET_DISABLE_DRM_VBLANK` | Linux | `1` disables | enabled | Skip `/dev/dri/card*` DRM vblank pacing. Without vblank timestamps, the timer uses the display refresh rate reported by SDL. A software timer can drive a GPU renderer. |
 | `ARTLET_DISABLE_IOSURFACE` | macOS | `1` disables | enabled | Disable zero-copy `IOSurface` Metal frame sharing and fall back to CPU readback. |
+| `ARTLET_WEBVIEW_DRAW` | All | `software` | unset | Force the [system WebView](WEBVIEW.md) to draw into a bitmap. The window renderer is unchanged. |
 | `ARTLET_DISABLE_DMABUF` | Linux | `1` disables | enabled | Disable both Linux GPU presentation paths and use the RGBA callback. |
 | `ARTLET_EGL_PRESENT` | Linux | `0 \| 1` | `1` | Allow [display-local EGLImage presentation](COMPATIBILITY.md#shared-graphics-buffers) when DMA-BUF export is unavailable. Set to `0` to disable this fallback. |
 | `ARTLET_D3D12_SHADOW_FILTER` | Linux | `0 \| 1` | `1` | Use implicit sampling for [level-zero shadow comparisons](COMPATIBILITY.md#guest-gles) on Mesa D3D12. |
@@ -318,10 +323,10 @@ All tracing hooks are zero-overhead when unset and write diagnostic output to `s
 | --- | --- | --- | --- |
 | `ARTLET_TRACE_STARTUP` | All | `=1` | Log monotonic timestamps (`[Artlet][STARTUP]`) for major startup phases, DEX loading, first traversal/draw, and ARM64 block translation timings. |
 | `ARTLET_TRACE_ART_STARTUP` | All | `=1` (requires `ARTLET_TRACE_STARTUP=1`) | Pass `-verbose:startup` to Host ART during VM creation. |
-| `ARTLET_TRACE_FRAME_WORK` | All | `=1` | Lightweight per-frame traversal timing in `HostViewRoot` (without the full tree serialization/hashing of `--vsync-diag`). |
+| `ARTLET_TRACE_FRAME_WORK` | All | `=1` | Log per-frame traversal timing in `HostViewRoot` independently of `--vsync-diag`. |
+| `ARTLET_TRACE_WEBVIEW` | All | `=1` | Log the WebView drawing path, GLES reset strategy where available, first completed GPU draw and functor draw and sync counts at teardown. |
 | `ARTLET_TRACE_AUDIO` | All | Set (any value) | Log audio device period, requested/allocated buffer sizes, effective gain, queued bytes, non-silent counts, and underruns. |
 | `ARTLET_TRACE_MEDIA` | All | Non-empty and `!=0` | Log hardware video backend probing, codec dimensions, timestamps, and `Surface` frame publication. |
-| `ARTLET_WEBVIEW_DIAGNOSTICS` | All | `=1` | Trace CEF helper process startup and WebView callback categories/status codes without logging raw URLs or payloads. |
 | `ARTLET_SHUTDOWN_DIAG` | All | `=1` | Log live GPU surface count and `DestroyJavaVM` return code during shutdown. |
 | `ARTLET_METAL_CACHE_DIAG` | macOS | `=1` | Log Skia Metal shader pre-link queue statistics (`queued`, `resolved`, `rejected`) on program cache teardown. |
 | `ARTLET_DUMP_JNI` | All | `<file-path>` | Record every JNI method registered via `RegisterNatives` during VM/runtime initialization to `<file-path>` (used by `scripts/audit_framework_jni.py`). |
@@ -344,7 +349,6 @@ All tracing hooks are zero-overhead when unset and write diagnostic output to `s
 | `ARTLET_INSTALL_DIR` | `scripts/install.sh` | Target installation directory (default: `~/.local/share/artlet`; overridden by `--dir`). |
 | `ARTLET_BIN_DIR` | `scripts/install.sh` | Directory for the `artlet` symlink (default: `~/.local/bin`; overridden by `--bin-dir`). |
 | `ARTLET_VERSION` | `scripts/install.sh` | Exact version (`x.y.z`) or series (`x.y`) to install (default: latest release; overridden by `--version`). |
-| `ARTLET_WITH_WEBVIEW` | `scripts/install.sh` | Set to `1` to also install/update the optional `webview-cef` plugin (overridden by `--with-webview` or `*-only` flags). |
 | `ARTLET_MANIFEST_URL` | `scripts/install.sh` | Explicit `release-manifest.json` URL or local file path (overridden by `--manifest`). |
 | `GITHUB_TOKEN` / `GH_TOKEN` | `scripts/install.sh` | Optional bearer token for fallback GitHub Releases API requests (only used for older releases without `release-manifest.json`). |
 | `ARTLET_PREPARE_MACOS` | `scripts/stage-macos-sdl.sh` | Set to `0` to skip running `./artlet prepare` at the end of macOS staging (default: `1`). |

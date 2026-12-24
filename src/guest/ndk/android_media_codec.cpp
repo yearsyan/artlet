@@ -3,6 +3,8 @@
 
 #include <jni.h>
 #include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <sys/types.h>
 
@@ -255,6 +257,54 @@ void register_ndk_media_codec_symbols(const std::function<void(const char*, void
     reg("AMediaCodec_releaseOutputBufferAtTime", release_at);
     reg("AMediaCodec_getInputFormat", get_format<true>);
     reg("AMediaCodec_getOutputFormat", get_format<false>);
+    reg("AMediaCodec_getName", +[](Codec codec, char** out) {
+        if (!out) return invalid_parameter;
+        *out = nullptr;
+        Call call;
+        if (!codec || !call) return invalid_object;
+        auto method = call.method(codec, "getName", "()Ljava/lang/String;");
+        if (!method) return invalid_operation;
+        auto name = static_cast<jstring>(call.env->CallObjectMethod(codec, method));
+        if (!call || !name) return invalid_operation;
+        const char* bytes = call.env->GetStringUTFChars(name, nullptr);
+        if (!bytes) return unknown;
+        *out = ::strdup(bytes);
+        call.env->ReleaseStringUTFChars(name, bytes);
+        return *out ? ok : unknown;
+    });
+    reg("AMediaCodec_releaseName", +[](Codec, char* name) { std::free(name); });
+    // Only synchronous queues are supported. Never retain a guest callback.
+    reg("AMediaCodec_setAsyncNotifyCallback", +[](Codec codec) {
+        return codec ? unsupported : invalid_object;
+    });
+    reg("AMediaCodec_setParameters", +[](Codec codec, Format* params) {
+        return codec && params ? unsupported : invalid_parameter;
+    });
+
+    // The NDK image queue is optional. Reject creation explicitly so a client
+    // can choose its bitmap path without a dangling window or acquire fence.
+    reg("AImageReader_newWithUsage", +[](int32_t, int32_t, int32_t, uint64_t, int32_t, void** out) {
+        if (!out) return invalid_parameter;
+        *out = nullptr;
+        return unsupported;
+    });
+    auto invalid_image = +[](void*, void*) { return invalid_object; };
+    auto acquire = +[](void*, void** image, int* fence) {
+        if (image) *image = nullptr;
+        if (fence) *fence = -1;
+        return invalid_object;
+    };
+    reg("AImageReader_acquireLatestImageAsync", acquire);
+    reg("AImageReader_acquireNextImageAsync", acquire);
+    reg("AImageReader_setImageListener", invalid_image);
+    reg("AImageReader_getWindow", invalid_image);
+    reg("AImage_getCropRect", invalid_image);
+    reg("AImage_getHardwareBuffer", invalid_image);
+    reg("AImage_getWidth", invalid_image);
+    reg("AImage_getHeight", invalid_image);
+    reg("AImageReader_delete", +[](void*) {});
+    reg("AImage_delete", +[](void*) {});
+    reg("AImage_deleteAsync", +[](void*, int) {});
 }
 
 } // namespace artlet::guest

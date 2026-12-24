@@ -21,9 +21,17 @@ MetalFrame::~MetalFrame() {
 uint32_t MetalFrame::width() const { return [(__bridge id<MTLTexture>)texture_ width]; }
 uint32_t MetalFrame::height() const { return [(__bridge id<MTLTexture>)texture_ height]; }
 
-bool MetalFrame::wait_until_ready() const {
+bool MetalFrame::wait_until_ready(const std::atomic_bool* cancel) const {
     if (!ready_) return true;
     id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)ready_;
+    if (cancel) {
+        // Only the diagnostic worker needs cancellable waits. Keep snapshots
+        // independent of a cancelled sample and its shutdown deadline.
+        for (int remaining = 5000; remaining > 0 && !cancel->load(); remaining -= 10) {
+            if ([event waitUntilSignaledValue:1 timeoutMS:10]) return true;
+        }
+        return false;
+    }
     return [event waitUntilSignaledValue:1 timeoutMS:5000];
 }
 

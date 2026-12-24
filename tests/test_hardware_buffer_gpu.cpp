@@ -63,6 +63,65 @@ void check_pixel(uint32_t expected) {
     CHECK(pixel == expected);
 }
 
+void check_robustness(EGLDisplay dpy, EGLConfig cfg, EGLSurface pb, EGLContext original) {
+    const auto* ext = artlet_eglQueryString(dpy, kEglExtensions);
+    const bool advertised = ext && std::strstr(ext, "EGL_EXT_create_context_robustness");
+    constexpr EGLint access = 0x30bf, strategy = 0x3138, lose = 0x31bf;
+    const EGLint invalid[] = {strategy, kEglTrue, kEglNone};
+    CHECK(!artlet_eglCreateContext(dpy, cfg, nullptr, invalid));
+    CHECK(artlet_eglGetError() == kEglBadAttribute);
+    const EGLint attrs[] = {kEglContextClientVersion, 2, access, kEglTrue, strategy, lose, kEglNone};
+    auto ctx = artlet_eglCreateContext(dpy, cfg, nullptr, attrs);
+    if (!advertised) {
+        CHECK(!ctx && artlet_eglGetError() == kEglBadAttribute);
+        return;
+    }
+    CHECK(ctx && artlet_eglMakeCurrent(dpy, pb, pb, ctx));
+    const auto& gl = HostGlesDispatch::instance().core();
+    GLint actual = 0;
+    gl.getIntegerv(0x8256 /* GL_RESET_NOTIFICATION_STRATEGY */, &actual);
+    CHECK(gl.getError() == kGlNoError && actual == 0x8252);
+    CHECK(!artlet_eglCreateContext(dpy, cfg, original, attrs));
+    CHECK(artlet_eglGetError() == kEglBadMatch);
+    CHECK(artlet_eglMakeCurrent(dpy, pb, pb, original));
+    CHECK(artlet_eglDestroyContext(dpy, ctx));
+}
+
+#ifdef __APPLE__
+void check_metal_export(EGLDisplay dpy, EGLSurface pb, EGLContext a, EGLContext b) {
+    const auto& gl = HostGlesDispatch::instance().core();
+    auto error = proc<GLenum (*)()>("glGetError");
+    constexpr EGLint attrs[] = {kEglImagePreservedKhr, kEglTrue, kEglNone};
+    auto export_image = [&](GLuint name) {
+        return artlet_eglCreateImageKHR(dpy, a, kEglGlTexture2DKhr,
+                reinterpret_cast<void*>(static_cast<uintptr_t>(name)), attrs);
+    };
+    GLuint textures[2]{};
+    gl.genTextures(2, textures);
+    gl.bindTexture(0x8513 /* GL_TEXTURE_CUBE_MAP */, textures[0]);
+    gl.bindTexture(kGlTexture2D, textures[1]);
+    uint32_t pixel = 0xff884422;
+    gl.texImage2D(kGlTexture2D, 0, kGlRgba, 1, 1, 0, kGlRgba, kGlUnsignedByte, &pixel);
+    CHECK(error() == kGlNoError);
+    gl.bindTexture(0, 0);  // Guest GL_INVALID_ENUM.
+    CHECK(!export_image(textures[0]) && artlet_eglGetError() == kEglBadParameter);
+    CHECK(artlet_eglMakeCurrent(dpy, pb, pb, b) && error() == kGlNoError);
+    CHECK(artlet_eglMakeCurrent(dpy, pb, pb, a));
+    CHECK(error() == 0x0500 && error() == kGlNoError);
+    CHECK(!export_image(textures[0]) && error() == kGlNoError);
+    auto img = export_image(textures[1]);
+    CHECK(img && error() == kGlNoError);
+    GLint bound = 0;
+    gl.getIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &bound);
+    CHECK(static_cast<GLuint>(bound) == textures[1]);
+    bind_texture(img);
+    check_pixel(pixel);
+    CHECK(artlet_eglDestroyImageKHR(dpy, img));
+    gl.deleteTextures(2, textures);
+    gl.bindFramebuffer(kGlFramebuffer, 0);
+}
+#endif
+
 void benchmark(EGLDisplay dpy) {
     const auto& gl = HostGlesDispatch::instance().core();
     hb::Desc d{1280, 720, 1, 1, kSampled | kWrite, 0, 0, 0};
@@ -188,7 +247,13 @@ int main(int argc, char** argv) {
     auto b = artlet_eglCreateContext(dpy, cfg, nullptr, version);
     CHECK(pb && a && b && artlet_eglMakeCurrent(dpy, pb, pb, a));
     if (argc == 2 && std::strcmp(argv[1], "--benchmark") == 0) benchmark(dpy);
-    else share(dpy, pb, a, b);
+    else {
+        check_robustness(dpy, cfg, pb, a);
+#ifdef __APPLE__
+        check_metal_export(dpy, pb, a, b);
+#endif
+        share(dpy, pb, a, b);
+    }
     CHECK(artlet_eglMakeCurrent(dpy, nullptr, nullptr, nullptr));
     CHECK(artlet_eglDestroyContext(dpy, a));
     CHECK(artlet_eglDestroyContext(dpy, b));

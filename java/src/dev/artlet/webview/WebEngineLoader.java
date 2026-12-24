@@ -34,9 +34,11 @@ public final class WebEngineLoader {
     private void initialize() {
         if (!searched && !closed) {
             searched = true;
-            if (!"none".equals(selection)) {
+            // The system provider is installed directly in WebViewFactory.
+            // Load third-party Java engine plugins only by explicit ID.
+            if (!"none".equals(selection) && !"auto".equals(selection) && !"system".equals(selection)) {
                 try {
-                    if (!discoverTrusted() && !"auto".equals(selection))
+                    if (!discoverTrusted())
                         System.err.println("[Artlet][WebView] Trusted plugin directory unavailable");
                 } catch (SecurityException failure) {
                     report("discover", failure);
@@ -86,11 +88,10 @@ public final class WebEngineLoader {
 
     // Called synchronously by discoverTrusted, with a read-only scope on this thread.
     private void discover(String root) {
-        boolean automatic = "auto".equals(selection);
         File parent = new File(root);
         File[] dirs = parent.listFiles(f -> f.getName().matches("webview-[a-z0-9][a-z0-9_-]{0,63}")
-                && (automatic || f.getName().equals("webview-" + selection)) && f.isDirectory());
-        if (dirs == null && !automatic)
+                && f.getName().equals("webview-" + selection) && f.isDirectory());
+        if (dirs == null)
             System.err.println("[Artlet][WebView] Cannot enumerate trusted plugin directory");
         if (dirs != null) {
             Arrays.sort(dirs, Comparator.comparing(File::getName));
@@ -125,7 +126,7 @@ public final class WebEngineLoader {
                 }
             }
         }
-        if (!automatic) System.err.println("[Artlet][WebView] Requested plugin unavailable");
+        System.err.println("[Artlet][WebView] Requested plugin unavailable");
     }
 
     static void report(String operation, Throwable failure) {
