@@ -115,6 +115,35 @@ size_t compute_sym_count(const GuestModule& mod) {
     return count;
 }
 
+// Post-link ELF tools can append undefined import entries to .dynsym without
+// growing DT_HASH/DT_GNU_HASH. Extend sym_count_hint to cover relocation symbol
+// indices that still lie within the mapped symtab (and versym, if present).
+void extend_sym_count_from_relas(GuestModule* mod, const Elf64Rela* table, size_t count) {
+    if (!mod || !table || count == 0 || !mod->symtab) return;
+    const auto symtab_addr = reinterpret_cast<uintptr_t>(mod->symtab);
+    if (symtab_addr % alignof(Elf64Sym) != 0) return;
+    size_t cap = available(*mod, symtab_addr) / sizeof(Elf64Sym);
+    if (mod->versym) {
+        const auto versym_addr = reinterpret_cast<uintptr_t>(mod->versym);
+        if (versym_addr % alignof(uint16_t) != 0) return;
+        cap = std::min(cap, available(*mod, versym_addr) / sizeof(uint16_t));
+    }
+    size_t needed = mod->sym_count_hint;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t type = rela_type(table[i].r_info);
+        if (type == kRAArch64None || type == kRAArch64Relative || type == kRAArch64IRelative) {
+            continue;
+        }
+        const uint32_t sym = rela_sym(table[i].r_info);
+        if (sym == 0) continue;
+        const size_t req = static_cast<size_t>(sym) + 1;
+        if (req > needed && req <= cap) {
+            needed = req;
+        }
+    }
+    mod->sym_count_hint = needed;
+}
+
 } // namespace
 
 bool map_a64_image(const ElfSourceBlob& blob, GuestModule* mod, std::string* error,
@@ -348,6 +377,8 @@ bool parse_a64_dynamic(GuestModule* mod, std::string* error) {
         !valid(*mod, mod->android_packed_rela, mod->android_packed_rela_sz) ||
         (soname_off != UINT64_MAX && soname_off >= mod->strsz))
         return invalid(*mod, error, "invalid AArch64 dynamic tables");
+    extend_sym_count_from_relas(mod, mod->rela, mod->rela_count);
+    extend_sym_count_from_relas(mod, mod->jmprel, mod->jmprel_count);
     if (soname_off != UINT64_MAX) mod->soname = mod->strtab + soname_off;
     for (uint64_t off : needed) {
         if (off >= mod->strsz) return invalid(*mod, error, "invalid DT_NEEDED");
@@ -509,7 +540,10 @@ bool relocate_a64(GuestModule* mod, const ResolveA64& resolve, const TlsDescA64&
                                              &decoded, error)) {
             return false;
         }
-        if (!decoded.empty() && !process_table(decoded.data(), decoded.size())) return false;
+        if (!decoded.empty()) {
+            extend_sym_count_from_relas(mod, decoded.data(), decoded.size());
+            if (!process_table(decoded.data(), decoded.size())) return false;
+        }
     }
     if (mod->rela && mod->rela_count > 0 && !process_table(mod->rela, mod->rela_count)) return false;
     if (mod->jmprel && mod->jmprel_count > 0 && !process_table(mod->jmprel, mod->jmprel_count)) return false;

@@ -31,8 +31,10 @@ public:
                 return false;
             }
             if (shift == 63) {
-                // Only sign-extension bits are valid in the 10th SLEB128 byte.
-                if (byte != 0x00u && byte != 0x7Fu) {
+                // Accept canonical SLEB128 sign-extension bytes (0x00, 0x7F) as well as
+                // 0x01 emitted by Android's relocation_packer for unsigned 64-bit
+                // wraparound deltas (matching AOSP Bionic's sleb128_decoder).
+                if (byte != 0x00u && byte != 0x01u && byte != 0x7Fu) {
                     return false;
                 }
             }
