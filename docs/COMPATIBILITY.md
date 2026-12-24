@@ -160,6 +160,12 @@ unadvertised.
 - Linux loads `libvulkan.so.1`. The selected ICD can be a GPU driver or a software
   implementation such as Mesa lavapipe. Check the device name in the
   `[Artlet][Vulkan]` swapchain log.
+  If character textures appear corrupted on Intel Linux, compare
+  `vulkaninfo` with `vk_require_astc=true vulkaninfo` on the same GPU. On
+  Lunar Lake with Mesa 26.2.4, this switched `textureCompressionASTC_LDR`
+  from false to true and restored the textures. To use the driver's ASTC
+  emulation for one launch, prefix the Artlet command with
+  `vk_require_astc=true`. Artlet leaves the driver setting unchanged.
 - Apple Silicon loads `libMoltenVK.dylib` directly. The Homebrew installation
   (`brew install molten-vk`) is supported. The loader and driver are optional for GLES apps.
 - `--renderer` selects the Android UI renderer. `ARTLET_ANGLE_BACKEND` selects the
