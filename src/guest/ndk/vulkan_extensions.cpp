@@ -55,8 +55,21 @@ constexpr ExtensionInfo devices[] = {
     {MemoryBudget, SPEC(EXT_MEMORY_BUDGET), Source::Native, Properties2},
     {MirrorClamp, SPEC(KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE), Source::Native},
     {Float16Int8, SPEC(KHR_SHADER_FLOAT16_INT8), Source::Native, Properties2},
+    {ScalarLayout, SPEC(EXT_SCALAR_BLOCK_LAYOUT), Source::Native, Properties2},
+    {ViewportLayer, SPEC(EXT_SHADER_VIEWPORT_INDEX_LAYER), Source::Native},
+    {AtomicInt64, SPEC(KHR_SHADER_ATOMIC_INT64), Source::Native, Properties2},
+    {AstcHdr, SPEC(EXT_TEXTURE_COMPRESSION_ASTC_HDR), Source::Native, Properties2},
+    {AstcDecode, SPEC(EXT_ASTC_DECODE_MODE), Source::Native, Properties2},
+    {DriverProperties, SPEC(KHR_DRIVER_PROPERTIES), Source::Native, Properties2},
 };
 #undef SPEC
+
+constexpr uint64_t native_device_extensions = [] {
+    uint64_t mask = 0;
+    for (const auto& ext : devices)
+        if (ext.source == Source::Native) mask |= ext.bit;
+    return mask;
+}();
 
 const VkExtensionProperties* find(std::span<const VkExtensionProperties> list, const char* name) {
     for (const auto& property : list)
@@ -180,11 +193,11 @@ VkResult validate_device_chain(const VkDeviceCreateInfo& info, VkPhysicalDevice 
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: bit = Storage16; break;
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES:
-                // Arithmetic is separate from 16-bit storage and only core in 1.2.
-                if (!(enabled.extensions & Float16Int8)) return VK_ERROR_FEATURE_NOT_PRESENT;
-                bit = Float16Int8;
-                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: bit = Float16Int8; break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: bit = ScalarLayout; break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES: bit = AtomicInt64; break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES_EXT: bit = AstcHdr; break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT: bit = AstcDecode; break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: bit = Multiview; break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES: bit = VariablePointers; break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES: bit = Ycbcr; break;
@@ -197,7 +210,10 @@ VkResult validate_device_chain(const VkDeviceCreateInfo& info, VkPhysicalDevice 
                 return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (seen & bit) return VK_ERROR_INITIALIZATION_FAILED;
-        if (enabled.version < VK_API_VERSION_1_1 && !(enabled.extensions & bit))
+        // Features outside the guest's 1.1 core require explicit enablement
+        // even when the host has promoted them to a newer core version.
+        if ((enabled.version < VK_API_VERSION_1_1 || (bit & native_device_extensions)) &&
+            !(enabled.extensions & bit))
             return VK_ERROR_FEATURE_NOT_PRESENT;
         seen |= bit;
     }

@@ -28,6 +28,8 @@ enum Extension : uint64_t {
     RelaxedLayout = 1ull << 23, ExternalMemory = 1ull << 24, ExternalFence = 1ull << 25,
     ExternalSemaphore = 1ull << 26, ImageFormatList = 1ull << 27, MemoryBudget = 1ull << 28,
     MirrorClamp = 1ull << 29, Float16Int8 = 1ull << 30,
+    ScalarLayout = 1ull << 31, ViewportLayer = 1ull << 32, AtomicInt64 = 1ull << 33,
+    AstcHdr = 1ull << 34, AstcDecode = 1ull << 35, DriverProperties = 1ull << 36,
 };
 
 struct Extensions {

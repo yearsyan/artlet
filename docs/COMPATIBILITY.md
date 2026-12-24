@@ -137,11 +137,14 @@ The bridge implements `VK_KHR_surface`, `VK_KHR_android_surface`,
 1.0 clients can enable selected KHR extensions promoted to 1.1, including
 `VK_KHR_get_physical_device_properties2`, `VK_KHR_get_memory_requirements2` and
 `VK_KHR_bind_memory2`. Device groups contain one GPU and support local present
-only. Swapchain image aliasing is unavailable. `VK_EXT_memory_budget`,
-`VK_KHR_image_format_list`, `VK_KHR_sampler_mirror_clamp_to_edge` and
-`VK_KHR_shader_float16_int8` depend on the selected driver. Query the shader
-arithmetic features independently of 16-bit storage and enable the extension
-at device creation. Use the guest extension enumerators for the actual lists.
+only. Swapchain image aliasing is unavailable.
+
+The selected driver determines support for memory budgets, image format lists,
+mirror clamp, driver properties, ASTC HDR and ASTC decode modes, scalar block
+layout, viewport index and layer outputs, 64-bit shader atomics and
+`VK_KHR_shader_float16_int8`. Query arithmetic features independently of 16-bit
+storage. Use the guest extension enumerators for the available names and
+enable the extensions at device creation.
 
 The first Vulkan query checks the host driver. If the loader, instance or
 graphics queue is unavailable, guest instance creation returns

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -42,12 +43,12 @@ struct Output {
     explicit Output(VkStructureType type, uint64_t extension = 0) : required(extension) {
         value.sType = type;
     }
-    void link(VkPhysicalDevice gpu, VkBaseOutStructure* node, void*& head) {
+    void link(VkBaseOutStructure* node, void*& head, const auto& supported) {
         if (target || node->sType != value.sType) return;
         target = reinterpret_cast<T*>(node);
         // A newer host may recognize a promoted feature even when the device
         // does not expose its extension to a 1.1 guest. Return zero in that case.
-        if (required && !(device_extensions(gpu).available & required)) return;
+        if (required && !supported(required)) return;
         value.pNext = head;
         head = &value;
     }
@@ -64,8 +65,13 @@ void query_chain(VkPhysicalDevice gpu, Root* out, void (*query)(VkPhysicalDevice
     if (!query || !out) return;
     Root result{};
     result.sType = out->sType;
+    std::optional<uint64_t> available;
+    const auto supported = [&](uint64_t bit) {
+        if (!available) available = device_extensions(gpu).available;
+        return (*available & bit) != 0;
+    };
     for (auto* p = static_cast<VkBaseOutStructure*>(out->pNext); p; p = p->pNext)
-        (nodes.link(gpu, p, result.pNext), ...);
+        (nodes.link(p, result.pNext, supported), ...);
     query(gpu, &result);
     result.pNext = out->pNext;
     *out = result;
@@ -362,6 +368,8 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice gpu, VkPhysicalDevicePropert
 void vkGetPhysicalDeviceProperties2(VkPhysicalDevice gpu, VkPhysicalDeviceProperties2* props) {
     if (!driver().vkGetPhysicalDeviceProperties2 || !props) return;
     query_chain(gpu, props, driver().vkGetPhysicalDeviceProperties2,
+        Output<VkPhysicalDeviceDriverProperties>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, DriverProperties),
         Output<VkPhysicalDeviceIDProperties>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES),
         Output<VkPhysicalDeviceSubgroupProperties>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES),
         Output<VkPhysicalDeviceMultiviewProperties>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES),
@@ -376,6 +384,14 @@ void vkGetPhysicalDeviceFeatures2(VkPhysicalDevice gpu, VkPhysicalDeviceFeatures
         Output<VkPhysicalDevice16BitStorageFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES),
         Output<VkPhysicalDeviceShaderFloat16Int8Features>(
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, Float16Int8),
+        Output<VkPhysicalDeviceScalarBlockLayoutFeatures>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES, ScalarLayout),
+        Output<VkPhysicalDeviceShaderAtomicInt64Features>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES, AtomicInt64),
+        Output<VkPhysicalDeviceTextureCompressionASTCHDRFeaturesEXT>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES_EXT, AstcHdr),
+        Output<VkPhysicalDeviceASTCDecodeFeaturesEXT>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT, AstcDecode),
         Output<VkPhysicalDeviceMultiviewFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES),
         Output<VkPhysicalDeviceProtectedMemoryFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES),
         Output<VkPhysicalDeviceVariablePointersFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES),
@@ -501,6 +517,10 @@ VkResult vkCreateDevice(VkPhysicalDevice gpu,
     host.enabledLayerCount = 0;
     host.ppEnabledLayerNames = nullptr;
     const auto requested = ext.host_names.size();
+    if (trace_vulkan()) {
+        for (auto* name : ext.host_names)
+            std::fprintf(stderr, "[Artlet][Vulkan] guest driver extension %s\n", name);
+    }
     bool sharing = (enabled.extensions & Swapchain) && ext.export_images;
     if (sharing) {
         for (auto name : sharing_extensions)
