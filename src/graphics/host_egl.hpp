@@ -316,6 +316,8 @@ private:
     void* phys_display_ = nullptr;
     EGLint phys_major_ = 1;
     EGLint phys_minor_ = 5;
+    enum class Robustness { None, Ext, Core };
+    Robustness robustness_ = Robustness::None;
     std::string phys_vendor_;
     std::string phys_version_;
     std::string advertised_extensions_;

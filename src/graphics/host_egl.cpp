@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <thread>
 
 #include "graphics/host_gles_dispatch.hpp"
@@ -38,6 +39,23 @@ constexpr uintptr_t kSyncHandleMask = 0x50000000u;
 
 constexpr int32_t kWindowFormatRgba8888 = 1;
 constexpr int32_t kWindowFormatRgbx8888 = 2;
+constexpr EGLint kRobustAccessExt = 0x30bf;
+constexpr EGLint kRobustAccessCore = 0x31b2;
+constexpr EGLint kResetStrategyExt = 0x3138;
+constexpr EGLint kResetStrategyCore = 0x31bd;
+constexpr EGLint kNoResetNotification = 0x31be;
+constexpr EGLint kLoseContextOnReset = 0x31bf;
+
+bool has_extension(const char* list, std::string_view name) {
+    std::string_view rest = list ? list : "";
+    while (!rest.empty()) {
+        const auto end = rest.find(' ');
+        if (rest.substr(0, end) == name) return true;
+        if (end == rest.npos) break;
+        rest.remove_prefix(end + 1);
+    }
+    return false;
+}
 
 #if defined(__APPLE__)
 template <class Copy>
@@ -224,6 +242,7 @@ struct HostEglLayer::DisplayRecord {
 };
 
 struct HostEglLayer::ContextRecord {
+    EGLint reset_strategy = kNoResetNotification;
     EGLContext handle = nullptr;
     void* phys_ctx = nullptr;
     EGLConfig config = nullptr;
@@ -392,10 +411,21 @@ bool HostEglLayer::ensure_physical_display_locked() {
         "EGL_KHR_no_config_context EGL_ANDROID_presentation_time EGL_ANDROID_recordable "
         "EGL_ANDROID_framebuffer_target EGL_KHR_swap_buffers_with_damage "
         "EGL_EXT_swap_buffers_with_damage EGL_KHR_partial_update";
+    // Android clients use EXT tokens. EGL 1.5 promoted both attributes
+    // with different token values, including on ANGLE's Metal backend.
+    const auto* physical = fns_->queryString(phys_display_, kEglExtensions);
+    if (has_extension(physical, "EGL_EXT_create_context_robustness")) {
+        robustness_ = Robustness::Ext;
+    } else if ((maj > 1 || (maj == 1 && min >= 5)) &&
+               (fns_->getProcAddress("glGetGraphicsResetStatusKHR") ||
+                fns_->getProcAddress("glGetGraphicsResetStatusEXT") ||
+                fns_->getProcAddress("glGetGraphicsResetStatus"))) {
+        robustness_ = Robustness::Core;
+    }
+    if (robustness_ != Robustness::None) exts += " EGL_EXT_create_context_robustness";
     if (fns_->createImageKHR && fns_->destroyImageKHR) {
         exts += " EGL_KHR_image_base"
                 " EGL_ANDROID_get_native_client_buffer EGL_ANDROID_image_native_buffer";
-        const auto* physical = fns_->queryString(phys_display_, kEglExtensions);
         bool texture2d = physical && std::strstr(physical, "EGL_KHR_gl_texture_2D_image");
 #ifdef __APPLE__
         // ANGLE Metal imports native textures but lacks direct GL texture
@@ -411,7 +441,6 @@ bool HostEglLayer::ensure_physical_display_locked() {
     if (fns_->createSyncKHR && fns_->destroySyncKHR && fns_->clientWaitSyncKHR) {
         exts += " EGL_KHR_fence_sync";
         if (fns_->waitSyncKHR) exts += " EGL_KHR_wait_sync";
-        const auto* physical = fns_->queryString(phys_display_, kEglExtensions);
         if (physical && std::strstr(physical, "EGL_ANDROID_native_fence_sync") &&
             load_egl("eglDupNativeFenceFDANDROID", &fns_->dupNativeFenceFDANDROID)) {
             exts += " EGL_ANDROID_native_fence_sync";
@@ -1334,6 +1363,9 @@ EGLContext HostEglLayer::egl_create_context(EGLDisplay dpy,
                                             const EGLint* attrib_list) {
     EGLint req_major = 1;
     EGLint req_minor = 0;
+    EGLint robust = kEglFalse;
+    EGLint strategy = kNoResetNotification;
+    bool has_robust = false, has_strategy = false;
     if (attrib_list) {
         for (int i = 0; attrib_list[i] != kEglNone; i += 2) {
             const EGLint attr = attrib_list[i];
@@ -1342,6 +1374,12 @@ EGLContext HostEglLayer::egl_create_context(EGLDisplay dpy,
                 req_major = val;
             } else if (attr == 0x30FB /* EGL_CONTEXT_MINOR_VERSION */) {
                 req_minor = val;
+            } else if (attr == kRobustAccessExt || attr == kRobustAccessCore) {
+                has_robust = true;
+                robust = val;
+            } else if (attr == kResetStrategyExt || attr == kResetStrategyCore) {
+                has_strategy = true;
+                strategy = val;
             }
         }
     }
@@ -1370,11 +1408,21 @@ EGLContext HostEglLayer::egl_create_context(EGLDisplay dpy,
         cfg_id = configs_.front().config_id;
     }
 
+    if (((has_robust || has_strategy) && robustness_ == Robustness::None) ||
+        (robust != kEglTrue && robust != kEglFalse) ||
+        (strategy != kNoResetNotification && strategy != kLoseContextOnReset)) {
+        set_error(kEglBadAttribute);
+        return nullptr;
+    }
     void* phys_share = nullptr;
     if (share_context != nullptr) {
         auto sit = contexts_.find(share_context);
         if (sit == contexts_.end() || !sit->second || sit->second->pending_destroy) {
             set_error(kEglBadContext);
+            return nullptr;
+        }
+        if (sit->second->reset_strategy != strategy) {
+            set_error(kEglBadMatch);
             return nullptr;
         }
         phys_share = sit->second->phys_ctx;
@@ -1384,6 +1432,16 @@ EGLContext HostEglLayer::egl_create_context(EGLDisplay dpy,
     std::vector<EGLint> ctx_attribs;
     ctx_attribs.push_back(kEglContextClientVersion);
     ctx_attribs.push_back(phys_major);
+    const bool core = robustness_ == Robustness::Core;
+    if (has_robust) {
+        ctx_attribs.push_back(core ? kRobustAccessCore : kRobustAccessExt);
+        ctx_attribs.push_back(robust);
+    }
+    if (has_strategy) {
+        ctx_attribs.push_back(core ? kResetStrategyCore : kResetStrategyExt);
+        ctx_attribs.push_back(strategy);
+    }
+    const auto minor_index = ctx_attribs.size();
     if (phys_major == 3 && req_minor > 0) {
         ctx_attribs.push_back(0x30FB);
         ctx_attribs.push_back(req_minor);
@@ -1391,17 +1449,20 @@ EGLContext HostEglLayer::egl_create_context(EGLDisplay dpy,
     ctx_attribs.push_back(kEglNone);
 
     void* phys_ctx = fns_->createContext(phys_display_, phys_cfg, phys_share, ctx_attribs.data());
-    if (!phys_ctx && phys_major == 3) {
-        // Fall back to ES 3.0 without minor version if driver rejected e.g. 3.2.
-        const EGLint fallback_attribs[] = {kEglContextClientVersion, 3, kEglNone};
-        phys_ctx = fns_->createContext(phys_display_, phys_cfg, phys_share, fallback_attribs);
+    if (!phys_ctx && phys_major == 3 && req_minor > 0) {
+        // Relax the minor version only. Never downgrade reset behavior.
+        fns_->getError();
+        ctx_attribs[minor_index] = kEglNone;
+        phys_ctx = fns_->createContext(phys_display_, phys_cfg, phys_share, ctx_attribs.data());
     }
     if (!phys_ctx) {
-        set_error(kEglBadMatch);
+        const EGLint error = fns_->getError();
+        set_error(error == kEglSuccess ? kEglBadMatch : error);
         return nullptr;
     }
 
     auto rec = std::make_unique<ContextRecord>();
+    rec->reset_strategy = strategy;
     rec->phys_ctx = phys_ctx;
     rec->config = config;
     rec->config_id = cfg_id;
@@ -1545,6 +1606,18 @@ EGLBoolean HostEglLayer::egl_make_current(EGLDisplay dpy,
         renderer_ = query(0x1f01);  // GL_RENDERER
         version_ = query(0x1f02);   // GL_VERSION
         const auto* extensions = renderer_.starts_with("ANGLE") ? query(0x1f03) : "";
+        if (const char* trace = std::getenv("ARTLET_TRACE_WEBVIEW");
+            trace && !std::strcmp(trace, "1") && new_ctx->reset_strategy == kLoseContextOnReset) {
+            const auto get_int = HostGlesDispatch::instance().core().getIntegerv;
+            const auto* available = query(0x1f03);
+            if (get_int && (has_extension(available, "GL_EXT_robustness") ||
+                            has_extension(available, "GL_KHR_robustness"))) {
+                GLint actual = 0;
+                get_int(0x8256 /* GL_RESET_NOTIFICATION_STRATEGY */, &actual);
+                std::fprintf(stderr, "[EGL] robustness=%s GL_RESET_NOTIFICATION_STRATEGY=%x\n",
+                             robustness_ == Robustness::Ext ? "EXT" : "core", actual);
+            }
+        }
         rules_ = GraphicsPolicy::instance().workarounds(renderer_, version_, extensions);
         new_ctx->rules = rules_;
         new_ctx->driver_checked = true;

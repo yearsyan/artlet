@@ -49,7 +49,7 @@ artlet ctl --data-dir ./run1 key back
 artlet ctl --data-dir ./run1 stop
 ```
 
-如需网页渲染，请按 [WebView 配置说明](docs/WEBVIEW.md) 单独准备可信的独立版 APK、绘制库和支持单进程的 Runtime Pack。
+如需网页渲染，请按 [WebView 配置说明](docs/WEBVIEW.md) 单独准备可信的独立版 APK、绘制库和支持单进程的 Runtime Pack。WebGL 支持取决于 WebView 版本和宿主机的图形驱动。
 
 安装脚本直接读取发布包附带的静态 `release-manifest.json`（不消耗 GitHub API 配额），将 `runtime/`解压到 `artlet` 同级目录（默认 `~/.local/share/artlet`），`artlet` 启动时会自动发现；重复执行仅增量更新版本或 SHA-256 发生变化的组件。如需指向自定义运行包目录，可传 `--runtime-pack <dir>` 或设置 `ARTLET_RUNTIME_PACK`。
 

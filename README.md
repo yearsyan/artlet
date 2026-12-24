@@ -49,7 +49,7 @@ artlet ctl --data-dir ./run1 key back
 artlet ctl --data-dir ./run1 stop
 ```
 
-For page rendering, [set up Android System WebView](docs/WEBVIEW.md) separately with a trusted standalone APK, the drawing library and a single-process capable Runtime Pack.
+For page rendering, [set up Android System WebView](docs/WEBVIEW.md) separately with a trusted standalone APK, the drawing library and a single-process capable Runtime Pack. WebGL support depends on the provider and the host graphics driver.
 
 The installer reads the release's static `release-manifest.json` (no GitHub API rate limit) and places `runtime/` next to `artlet` under `~/.local/share/artlet`, which `artlet` discovers automatically. Re-running the installer incrementally updates only components whose version or SHA-256 changed. To use a custom Runtime Pack directory instead, pass `--runtime-pack <dir>` or set `ARTLET_RUNTIME_PACK`.
 

@@ -42,7 +42,11 @@ For GPU drawing, rebuild the NDK library above and use a pack with the [HWUI fun
 
 In GPU windows HWUI retains the functor in the display list. RenderThread calls Chromium through the guest ABI and draws into a clip-sized sRGB GLES target. Skia composites the texture on the GPU. ANGLE Metal shares level-zero RGBA8 textures through native Metal storage. The bridge supports GLES drawing without surface overlays. WebGL, Vulkan functors and accelerated video are separate capabilities.
 
-Set `ARTLET_TRACE_WEBVIEW=1` to log the selected path, first completed `drawGL` callback and draw count at destruction. Creation alone does not confirm GPU drawing. To compare frame timings, start with `ARTLET_VSYNC_DIAG=1`, wait for navigation to finish, run `artlet ctl frame-stats --reset`, scroll the page and run `artlet ctl frame-stats --samples`. Use the same data directory for the app and its control commands.
+Chromium applies its own [GPU rules](https://github.com/chromium/chromium/blob/140.0.7339.4/gpu/config/software_rendering_list.json#L369-L388) for WebGL. With the Android GPU service in the app process, Chromium 140 checks the GLES reset notification strategy for WebGL 1. Artlet exposes `EGL_EXT_create_context_robustness` through the host extension or the equivalent EGL 1.5 context attributes. Shared contexts must agree on reset notification behavior. WebGL availability depends on the provider and driver.
+
+Set `ARTLET_TRACE_WEBVIEW=1` to log the selected path, first completed `drawGL` callback and draw count at destruction. Creation alone does not confirm GPU drawing. When the driver exposes a robustness extension, `GL_RESET_NOTIFICATION_STRATEGY=8252` records the driver reporting `GL_LOSE_CONTEXT_ON_RESET` for a context requesting reset notifications.
+
+To compare frame timings, start with `ARTLET_VSYNC_DIAG=1`, wait for navigation to finish, run `artlet ctl frame-stats --reset`, scroll the page and run `artlet ctl frame-stats --samples`. Use the same data directory for the app and its control commands. See [frame statistics](CLI.md#41-subcommands) for sampling details.
 
 ## Custom Java engine API v1
 
