@@ -19,6 +19,8 @@ struct Edge {
 static_assert(sizeof(Edge) == 16);
 extern "C" void artlet_a64_exit();
 extern "C" void artlet_a64_return();
+// Two instructions per input register (x0..x30) in gateway.S.
+extern "C" const uint32_t artlet_a64_indirect[31][2];
 extern "C" void artlet_a64_native();
 
 using Code = std::vector<uint32_t>;
@@ -30,7 +32,7 @@ public:
     Decoder(const Decoder&) = delete;
     Decoder& operator=(const Decoder&) = delete;
     bool translate(uintptr_t pc, size_t available, Code& out, std::string& error,
-                   uintptr_t returns = 0, size_t* guest_bytes = nullptr);
+                   uintptr_t targets = 0, size_t* guest_bytes = nullptr);
 private:
     size_t handle_ = 0;
     cs_insn* decoded_ = nullptr;

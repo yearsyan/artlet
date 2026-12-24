@@ -62,6 +62,43 @@ _test_tls:
 _test_indirect:
     br x0
 
+// Exercise both cold and published targets. The callee sees all guest
+// registers, even those the dispatcher uses for its own lookup.
+.globl _test_register_edges
+_test_register_edges:
+    stp x29, x30, [sp, #-16]!
+    mov x0, #0
+    adr x14, Ltail
+    adr x15, Lfinish
+    adr x16, Linc
+    adr x17, Linc
+    mov x9, #73
+    fmov d2, x9
+    cmp x0, x0
+    blr x16
+    blr x17
+    adr x30, Linc
+    blr x30
+Lafter_blr:
+    br x14
+Linc:
+    add x0, x0, #1
+    ret
+Ltail:
+    ret x15
+Lfinish:
+    b.ne Lbad
+    adr x10, Lafter_blr
+    cmp x30, x10
+    b.ne Lbad
+    fmov x10, d2
+    cmp x9, x10
+    b.ne Lbad
+    cmp x16, x17
+    b.ne Lbad
+    ldp x29, x30, [sp], #16
+    ret
+
 .globl _test_pac
 _test_pac:
     paciasp

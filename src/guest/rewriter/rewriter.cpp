@@ -2,6 +2,7 @@
 #include "guest/libdl.hpp"
 #include "guest/rewriter/rewriter.hpp"
 #include "guest/rewriter/code.hpp"
+#include "guest/rewriter/dispatch.h"
 #include "guest/rewriter/platform.hpp"
 #include "guest/translate/aapcs64.hpp"
 #include "guest/abi/arm64_signal.hpp"
@@ -40,7 +41,7 @@ namespace {
 
 // Keep one demand-paged MAP_JIT reservation. AArch64 B has a signed imm26
 // scaled by four, so every instruction can reach its own segment's stubs.
-// Direct links outside branch range retain the original dispatcher exit.
+// Distant direct links use the edge's gateway address instead of a B immediate.
 constexpr size_t kSegmentSize = 128u << 20;
 constexpr size_t kCodePerSegment = 120u << 20;
 constexpr size_t kSegmentCount = 4;
@@ -574,7 +575,19 @@ public:
         std::atomic_ref<uint32_t> word(*slot);
         if (word.load(std::memory_order_relaxed) != 0x14000001) return false;
         const auto displacement = (reinterpret_cast<intptr_t>(body) - reinterpret_cast<intptr_t>(slot)) / 4;
-        if (displacement < -(1LL << 25) || displacement >= (1LL << 25)) return false;
+        if (displacement < -(1LL << 25) || displacement >= (1LL << 25)) {
+            // An out-of-range direct edge can reuse its aligned gateway literal.
+            // Its spill still executes, so enter at the restore prefix, not the body.
+            if (edge->kind != Exit::Direct) return false;
+            auto* literal = reinterpret_cast<uintptr_t*>(const_cast<Edge*>(edge) + 1);
+            std::atomic_ref<uintptr_t> gateway(*literal);
+            if (gateway.load(std::memory_order_relaxed) != uintptr_t(&artlet_a64_exit)) return false;
+            long_links_.push_back(literal);
+            if (write_protect_) pthread_jit_write_protect_np(0);
+            gateway.store(uintptr_t(body - 1), std::memory_order_release);
+            if (write_protect_) pthread_jit_write_protect_np(1);
+            return true;
+        }
         const auto branch = 0x14000000u | (uint32_t(displacement) & 0x03ffffffu);
         if (write_protect_) pthread_jit_write_protect_np(0);
         word.store(branch, std::memory_order_release);
@@ -603,13 +616,16 @@ public:
     // Direct B instructions bypass lookup, including cross-image branches.
     // Return them to their original dispatcher exits before recycling code.
     void unlink() {
-        if (links_.empty()) return;
+        if (links_.empty() && long_links_.empty()) return;
         if (write_protect_) pthread_jit_write_protect_np(0);
+        for (auto* literal : long_links_)
+            std::atomic_ref<uintptr_t>(*literal).store(uintptr_t(&artlet_a64_exit), std::memory_order_release);
         for (auto* slot : links_)
             std::atomic_ref<uint32_t>(*slot).store(0x14000001u, std::memory_order_release);
         if (write_protect_) pthread_jit_write_protect_np(1);
         for (auto* slot : links_) sys_icache_invalidate(slot, 4);
         links_.clear();
+        long_links_.clear();
     }
 
     void recycle(uint32_t* entry, size_t bytes) {
@@ -621,6 +637,7 @@ public:
 
     size_t used = 0;
 private:
+    std::vector<uintptr_t*> long_links_;
     std::vector<uint32_t*> links_;
     Pool code_;
     std::array<Pool, kSegmentCount> stubs_;
@@ -738,7 +755,7 @@ struct Rewriter::Impl {
     // Live host block intervals [start, end) inside arena, maintained under mu for stale-edge checks.
     std::map<uintptr_t, uintptr_t> live_host_blocks;
     explicit Impl(Rewriter& self) : owner(self), engine_id(g_next_engine_id.fetch_add(1, std::memory_order_relaxed)) {}
-    // The return gateway reads this index without entering C++ and disturbing
+    // The branch gateways read this index without entering C++ and disturbing
     // a live LDXR reservation. Unlink nodes before retiring their storage.
     struct Block {
         uintptr_t pc;
@@ -749,7 +766,8 @@ struct Rewriter::Impl {
     };
     static_assert(offsetof(Block, pc) == 0 && offsetof(Block, entry) == 8 && offsetof(Block, next) == 16);
     static_assert(std::atomic<Block*>::is_always_lock_free);
-    std::atomic<Block*> returns[65536]{};
+    static constexpr size_t kIndexSize = size_t{1} << ARTLET_A64_INDEX_BITS;
+    std::atomic<Block*> targets[kIndexSize]{};
     // Sorted by guest PC so IC IVAU / invalidate_code / remove_code retire overlapping blocks
     // in O(log N + K) rather than scanning the whole translation cache under mu.
     std::map<uintptr_t, std::unique_ptr<Block>> blocks;
@@ -834,11 +852,7 @@ struct Rewriter::Impl {
     std::map<uintptr_t, Callback> callbacks;
 
     std::atomic<Block*>& bucket(uintptr_t pc) {
-        return returns[((pc ^ (pc >> 16)) >> 2) & 0xffff];
-    }
-
-    const std::atomic<Block*>& bucket(uintptr_t pc) const {
-        return returns[((pc ^ (pc >> 16)) >> 2) & 0xffff];
+        return targets[((pc ^ (pc >> ARTLET_A64_INDEX_BITS)) >> 2) & (kIndexSize - 1)];
     }
 
     // Fold exited slots under slot_mu (strict lock order: always mu -> slot_mu).
@@ -1011,8 +1025,8 @@ struct Rewriter::Impl {
         return addr >= prev->first && addr < prev->second;
     }
 
-    // Lock-free probe of the atomic return index. Caller must hold a Running guard.
-    Block* find_published(uintptr_t pc) const noexcept {
+    // Lock-free probe of the shared branch index. Caller must hold a Running guard.
+    Block* find_published(uintptr_t pc) noexcept {
         for (Block* b = bucket(pc).load(std::memory_order_acquire);
              b;
              b = b->next.load(std::memory_order_acquire)) {
@@ -1047,7 +1061,7 @@ struct Rewriter::Impl {
                 const bool trace_startup = startup::enabled();
                 const auto begin = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
                 size_t guest_bytes = 0;
-                if (!decoder.translate(pc, bytes, scratch, error, uintptr_t(returns), &guest_bytes)) return nullptr;
+                if (!decoder.translate(pc, bytes, scratch, error, uintptr_t(targets), &guest_bytes)) return nullptr;
                 const auto decoded = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
                 entry = arena.publish(scratch, error);
                 if (entry) {
