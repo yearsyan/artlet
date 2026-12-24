@@ -16,6 +16,7 @@ import sys
 
 REQUIRED_ABIS = ("darwin-arm64", "linux-x86_64")
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+PLUGIN_VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+){2,3})$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 PLATFORM_BY_SUFFIX = (
@@ -75,17 +76,18 @@ def validate_asset_entry(entry: object, label: str, expected_series: str | None 
     size = entry.get("size")
     url = entry.get("url")
 
-    if not isinstance(version, str) or not parse_semver(version):
-        fail(f"{label}.version must be x.y.z (got {version!r})")
     if expected_series is not None:
-        v = parse_semver(version)
-        assert v is not None
+        v = parse_semver(version) if isinstance(version, str) else None
+        if not v:
+            fail(f"{label}.version must be x.y.z (got {version!r})")
         actual_series = f"{v[0]}.{v[1]}"
         if actual_series != expected_series:
             fail(
                 f"{label}.version '{version}' series ({actual_series}) "
                 f"does not match runtimeSeries '{expected_series}'"
             )
+    elif not isinstance(version, str) or not PLUGIN_VERSION_RE.match(version.strip()):
+        fail(f"{label}.version must be x.y.z[.w] (got {version!r})")
     if not isinstance(tag, str) or not tag.strip():
         fail(f"{label}.tag must be a non-empty string")
     if not isinstance(name, str) or not name.strip() or "/" in name:
@@ -165,6 +167,10 @@ def load_and_validate_components(
         for abi in REQUIRED_ABIS:
             if abi in pdata:
                 pclean[abi] = validate_asset_entry(pdata[abi], f"plugins.{plugin_id}.{abi}")
+        if plugin_id == "webview-system":
+            for abi in REQUIRED_ABIS:
+                if abi not in pclean:
+                    fail(f"{components_path}: plugins.webview-system missing required ABI '{abi}'")
         plugins_clean[plugin_id] = pclean
 
     return (
@@ -312,6 +318,12 @@ def main() -> None:
         }
         if name.startswith("artlet-runtime-") or name.startswith("runtime-pack-"):
             runtime_entries[abi] = entry
+        elif name.startswith("artlet-webview-system-"):
+            m_ver = re.match(r"^artlet-webview-system-v?(\d+(?:\.\d+){2,3})-", name)
+            wv_entry = dict(entry)
+            if m_ver:
+                wv_entry["version"] = m_ver.group(1)
+            plugins_out.setdefault("webview-system", {"apiVersion": 1})[abi] = wv_entry
         elif name.startswith("artlet-webview-"):
             continue
         elif name.startswith("artlet-"):

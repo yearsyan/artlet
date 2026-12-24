@@ -18,5 +18,23 @@
       "size": 328687779
     }
   },
-  "plugins": {}
+  "plugins": {
+    "webview-system": {
+      "apiVersion": 1,
+      "darwin-arm64": {
+        "version": "140.0.7339.4",
+        "tag": "v0.1.16",
+        "name": "artlet-webview-system-140.0.7339.4-macos-arm64.tar.gz",
+        "sha256": "87fc368db8e00f42674407a87aa7c4d53392c0c6173e2271c6532fd913b8fc46",
+        "size": 109450278
+      },
+      "linux-x86_64": {
+        "version": "140.0.7339.4",
+        "tag": "v0.1.16",
+        "name": "artlet-webview-system-140.0.7339.4-linux-x86_64.tar.gz",
+        "sha256": "70dec5769c2a70a9b527aea3426eaa3287a3284c6a6240a4fe4439637374ec23",
+        "size": 149522711
+      }
+    }
+  }
 }

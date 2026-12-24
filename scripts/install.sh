@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Download the Artlet CLI and compatible Runtime Pack from GitHub Releases.
+# Download the Artlet CLI, compatible Runtime Pack, and Android System WebView
+# provider from GitHub Releases.
 #
 # Resolves components from the static release-manifest.json asset (no GitHub
 # API rate limits), with automatic fallback to the GitHub Releases API for
@@ -14,6 +15,22 @@ MANIFEST_SOURCE="${ARTLET_MANIFEST_URL:-}"
 CREATE_SYMLINK=1
 FORCE=0
 ONLY_MODE=""
+CLI_NO_WEBVIEW=""
+
+parse_env_bool() {
+    local val
+    val="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+    case "$val" in
+        1|true|yes|on) echo 1 ;;
+        0|false|no|off|"") echo 0 ;;
+        *)
+            echo "Error: invalid boolean value '$1' for ARTLET_NO_WEBVIEW (expected 0/1/true/false)." >&2
+            exit 2
+            ;;
+    esac
+}
+
+ENV_NO_WEBVIEW="$(parse_env_bool "${ARTLET_NO_WEBVIEW:-}")"
 
 usage() {
     cat <<'EOF'
@@ -28,6 +45,8 @@ Options:
   --no-symlink          Do not create a symlink in --bin-dir
   --cli-only            Download and install/update the CLI archive only
   --runtime-only        Download and install/update a compatible Runtime Pack only
+  --webview-only        Download and install/update the Android System WebView provider only
+  --no-webview          Skip installing/updating the Android System WebView provider (env ARTLET_NO_WEBVIEW=1)
   --force               Reinstall selected components even if already up to date
   -h, --help            Show this help message
 EOF
@@ -57,24 +76,43 @@ while [[ $# -gt 0 ]]; do
         --no-symlink) CREATE_SYMLINK=0; shift ;;
         --cli-only) set_only_mode "cli"; shift ;;
         --runtime-only) set_only_mode "runtime"; shift ;;
+        --webview-only) set_only_mode "webview"; shift ;;
+        --no-webview) CLI_NO_WEBVIEW=1; shift ;;
         --force) FORCE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
     esac
 done
 
+if [[ "$ONLY_MODE" == "webview" && "$CLI_NO_WEBVIEW" == "1" ]]; then
+    echo "Error: --webview-only cannot be combined with --no-webview." >&2
+    exit 2
+fi
+
 case "$ONLY_MODE" in
     cli)
         INSTALL_CLI=1
         INSTALL_RUNTIME=0
+        INSTALL_WEBVIEW=0
         ;;
     runtime)
         INSTALL_CLI=0
         INSTALL_RUNTIME=1
+        INSTALL_WEBVIEW=0
+        ;;
+    webview)
+        INSTALL_CLI=0
+        INSTALL_RUNTIME=0
+        INSTALL_WEBVIEW=1
         ;;
     "")
         INSTALL_CLI=1
         INSTALL_RUNTIME=1
+        if [[ "$CLI_NO_WEBVIEW" == "1" || "$ENV_NO_WEBVIEW" == "1" ]]; then
+            INSTALL_WEBVIEW=0
+        else
+            INSTALL_WEBVIEW=1
+        fi
         ;;
 esac
 
@@ -124,7 +162,7 @@ if [[ -n "$REQ_CLEAN" ]]; then
         exit 2
     fi
 elif [[ "$INSTALL_CLI" -eq 0 && -z "$MANIFEST_SOURCE" && -x "$INSTALL_DIR/artlet" ]]; then
-    # For --runtime-only without --version, honor the installed CLI's MAJOR.MINOR series.
+    # For --runtime-only / --webview-only without --version, honor the installed CLI's MAJOR.MINOR series.
     INSTALLED_SERIES="$(python3 - "$INSTALL_DIR/artlet" <<'PY'
 import re, subprocess, sys
 try:
@@ -203,7 +241,7 @@ if [[ "$USE_MANIFEST" -eq 0 ]]; then
 fi
 
 python3 - "$USE_MANIFEST" "$MANIFEST_JSON" "$RELEASES_JSON" "$HOST_OS" "$EXPECTED_HOST_ABI" \
-    "$TARGET_VERSION" "$INSTALL_DIR" "$INSTALL_CLI" "$INSTALL_RUNTIME" \
+    "$TARGET_VERSION" "$INSTALL_DIR" "$INSTALL_CLI" "$INSTALL_RUNTIME" "$INSTALL_WEBVIEW" \
     "$FORCE" "$PLAN_JSON" <<'PY'
 import json
 import pathlib
@@ -221,6 +259,7 @@ import sys
     install_dir_str,
     want_cli_s,
     want_rt_s,
+    want_wv_s,
     force_s,
     out_plan,
 ) = sys.argv[1:]
@@ -228,10 +267,12 @@ import sys
 use_manifest = use_manifest_s == "1"
 want_cli = want_cli_s == "1"
 want_rt = want_rt_s == "1"
+want_wv = want_wv_s == "1"
 force = force_s == "1"
 install_dir = pathlib.Path(install_dir_str)
 
 semver_re = re.compile(r"(?:^|[^0-9])v?(\d+)\.(\d+)\.(\d+)(?:$|[^0-9])")
+dotted_ver_re = re.compile(r"(?:^|[^0-9])v?(\d+(?:\.\d+){2,3})(?:$|[^0-9])")
 
 
 def parse_semver(text: str):
@@ -239,8 +280,13 @@ def parse_semver(text: str):
     return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 
+def parse_dotted_ver(text: str):
+    m = dotted_ver_re.search(text or "")
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
 def fmt_ver(ver) -> str:
-    return f"{ver[0]}.{ver[1]}.{ver[2]}" if ver else "unknown"
+    return ".".join(str(x) for x in ver) if ver else "unknown"
 
 
 def load_installed_state() -> dict:
@@ -279,6 +325,11 @@ def detect_installed_runtime():
 installed_state = load_installed_state()
 installed_cli_ver = detect_installed_cli_ver()
 installed_rt_ver, installed_rt_abi = detect_installed_runtime()
+expected_guest_abi = "arm64-v8a" if expected_abi == "darwin-arm64" else "x86_64"
+installed_wv_present = (
+    (install_dir / "plugins" / "webview-system" / "webview.apk").is_file()
+    and (install_dir / "plugins" / "webview-system" / "lib" / expected_guest_abi / "libwebviewchromium_plat_support.so").is_file()
+)
 
 req = requested_ver.strip().lstrip("vV")
 req_exact = None
@@ -295,6 +346,7 @@ if req:
 
 cli_item = None
 rt_item = None
+wv_item = None
 target_mm = req_mm
 
 if use_manifest:
@@ -318,10 +370,10 @@ if use_manifest:
             f"({target_mm[0]}.{target_mm[1]})."
         )
 
-    def normalize_manifest_entry(raw):
+    def normalize_manifest_entry(raw, extra=None, allow_four_part=False):
         if not isinstance(raw, dict):
             return None
-        ver = parse_semver(str(raw.get("version", "")))
+        ver = parse_dotted_ver(str(raw.get("version", ""))) if allow_four_part else parse_semver(str(raw.get("version", "")))
         out = {
             "ver": list(ver) if ver else None,
             "ver_str": fmt_ver(ver) if ver else str(raw.get("version", "")),
@@ -331,12 +383,20 @@ if use_manifest:
             "sha256": str(raw.get("sha256", "")).lower(),
             "checksums": [],
         }
+        if extra:
+            out.update(extra)
         if not out["name"] or not out["url"]:
             return None
         return out
 
     cli_item = normalize_manifest_entry((mdata.get("cli") or {}).get(expected_abi))
     rt_item = normalize_manifest_entry((mdata.get("runtime") or {}).get(expected_abi))
+    wv_plugin = (mdata.get("plugins") or {}).get("webview-system") or {}
+    wv_item = normalize_manifest_entry(
+        wv_plugin.get(expected_abi),
+        extra={"apiVersion": wv_plugin.get("apiVersion", 1)},
+        allow_four_part=True,
+    )
     if req_exact and cli_item and cli_item["ver"] and tuple(cli_item["ver"]) != req_exact:
         sys.exit(
             f"Error: release manifest CLI version {cli_item['ver_str']} does not match "
@@ -357,6 +417,12 @@ else:
     rt_fallback_re = re.compile(
         rf"^(?:artlet-runtime|runtime-pack)-[^/]*-{plat_re}\.tar\.(?:gz|zst|xz)$"
     )
+    wv_asset_re = re.compile(
+        rf"^artlet-webview-system-v?(\d+(?:\.\d+){{2,3}})(?:-[A-Za-z0-9._]+)?-{plat_re}\.tar\.(?:gz|zst|xz)$"
+    )
+    wv_fallback_re = re.compile(
+        rf"^artlet-webview-system-[^/]*-{plat_re}\.tar\.(?:gz|zst|xz)$"
+    )
 
     def find_checksum_urls(assets, target_name):
         urls = []
@@ -376,6 +442,7 @@ else:
 
     cli_candidates = []
     rt_candidates = []
+    wv_candidates = []
 
     for rel in releases:
         if rel.get("draft") or rel.get("prerelease"):
@@ -417,9 +484,26 @@ else:
                     "checksums": find_checksum_urls(assets, name),
                 })
                 continue
+            m_wv = wv_asset_re.match(name)
+            wver = tuple(int(x) for x in m_wv.group(1).split(".")) if m_wv else (tag_ver if wv_fallback_re.match(name) else None)
+            if wver is not None:
+                wv_candidates.append({
+                    "ver": list(wver),
+                    "ver_str": fmt_ver(wver),
+                    "tag_ver": list(tag_ver) if tag_ver else [0, 0, 0],
+                    "mm": (tag_ver[0], tag_ver[1]) if tag_ver else None,
+                    "tag": tag,
+                    "name": name,
+                    "url": url,
+                    "sha256": sha,
+                    "checksums": find_checksum_urls(assets, name),
+                    "apiVersion": 1,
+                })
+                continue
 
     cli_candidates.sort(key=lambda c: tuple(c["ver"]), reverse=True)
     rt_candidates.sort(key=lambda c: tuple(c["ver"]), reverse=True)
+    wv_candidates.sort(key=lambda c: (tuple(c["tag_ver"]), tuple(c["ver"])), reverse=True)
 
     if want_cli:
         for c in cli_candidates:
@@ -437,6 +521,8 @@ else:
             target_mm = cli_candidates[0]["mm"]
         elif rt_candidates:
             target_mm = rt_candidates[0]["mm"]
+        elif wv_candidates and wv_candidates[0]["mm"]:
+            target_mm = wv_candidates[0]["mm"]
         else:
             sys.exit("Error: no published releases found.")
 
@@ -445,6 +531,12 @@ else:
             if r["mm"] == target_mm:
                 rt_item = r
                 break
+        for w in wv_candidates:
+            if w["mm"] == target_mm:
+                wv_item = w
+                break
+    if wv_item is None and wv_candidates:
+        wv_item = wv_candidates[0]
 
 if target_mm is None:
     sys.exit("Error: could not determine target Artlet series.")
@@ -508,15 +600,52 @@ if want_rt:
             upgrade_rt_note = f"Upgrading Runtime Pack {fmt_ver(installed_rt_ver)} -> {rt_item['ver_str']}"
         selected_rt = rt_item
 
+selected_wv = None
+skip_wv_reason = ""
+upgrade_wv_note = ""
+rec_wv = (installed_state.get("plugins") or {}).get("webview-system") or {}
+rec_wv_sha = str(rec_wv.get("sha256") or "").lower()
+rec_wv_ver = str(rec_wv.get("version") or "")
+
+if want_wv:
+    if not wv_item:
+        if not want_cli and not want_rt:
+            sys.exit(f"Error: no prebuilt webview-system provider found for {expected_abi}.")
+        skip_wv_reason = (
+            f"No prebuilt webview-system provider listed for {expected_abi} in this release "
+            f"(skipping WebView; see docs/WEBVIEW.md for manual setup)."
+        )
+    else:
+        target_wv_sha = str(wv_item.get("sha256") or "").lower()
+        wv_up_to_date = False
+        if not force and installed_wv_present:
+            if target_wv_sha and rec_wv_sha:
+                wv_up_to_date = (rec_wv_sha == target_wv_sha)
+            elif not target_wv_sha and rec_wv_ver == wv_item.get("ver_str"):
+                wv_up_to_date = True
+        if wv_up_to_date:
+            skip_wv_reason = (
+                f"Installed WebView provider webview-system {wv_item['ver_str']} is already up to date "
+                f"(pass --force to reinstall)."
+            )
+        else:
+            if installed_wv_present and rec_wv_ver and rec_wv_ver != wv_item.get("ver_str"):
+                upgrade_wv_note = f"Upgrading WebView provider {rec_wv_ver} -> {wv_item['ver_str']}"
+            selected_wv = wv_item
+
 plan = {
     "source": "manifest" if use_manifest else "github-api",
     "series": f"{target_mm[0]}.{target_mm[1]}",
     "hostAbi": expected_abi,
+    "guestAbi": expected_guest_abi,
     "cli": selected_cli,
     "skip_cli_reason": skip_cli_reason,
     "runtime": selected_rt,
     "skip_runtime_reason": skip_rt_reason,
     "upgrade_runtime_note": upgrade_rt_note,
+    "webview": selected_wv,
+    "skip_webview_reason": skip_wv_reason,
+    "upgrade_webview_note": upgrade_wv_note,
 }
 pathlib.Path(out_plan).write_text(json.dumps(plan, indent=2), encoding="utf-8")
 PY
@@ -629,7 +758,15 @@ entry = {
     "sha256": sha,
     "hostAbi": plan.get("hostAbi", ""),
 }
-state[kind] = entry
+if kind == "webview":
+    entry["apiVersion"] = item.get("apiVersion", 1)
+    plugins = state.get("plugins")
+    if not isinstance(plugins, dict):
+        plugins = {}
+    plugins["webview-system"] = entry
+    state["plugins"] = plugins
+else:
+    state[kind] = entry
 
 tmp_state = install_dir / f".artlet-installed.json.tmp.{os.getpid()}"
 tmp_state.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
@@ -666,7 +803,12 @@ SKIP_CLI_MSG="$(plan_field skip_cli_reason)"
 HAS_RT="$(plan_field runtime)"
 SKIP_RT_MSG="$(plan_field skip_runtime_reason)"
 UPGRADE_RT_NOTE="$(plan_field upgrade_runtime_note)"
+HAS_WV="$(plan_field webview)"
+SKIP_WV_MSG="$(plan_field skip_webview_reason)"
+UPGRADE_WV_NOTE="$(plan_field upgrade_webview_note)"
+EXPECTED_GUEST_ABI="$(plan_field guestAbi)"
 
+CHANGED_CLI_OR_RT=0
 CHANGED_ANY=0
 
 if [[ -n "$SKIP_CLI_MSG" ]]; then
@@ -695,6 +837,7 @@ PY
     cp -RPp "$CLI_SRC"/. "$INSTALL_DIR"/
     chmod +x "$INSTALL_DIR/artlet"
     record_installed_component cli "$CLI_SHA"
+    CHANGED_CLI_OR_RT=1
     CHANGED_ANY=1
 fi
 
@@ -729,12 +872,57 @@ PY
     rm -rf "$INSTALL_DIR/runtime"
     mv "$RT_STAGED_DEST" "$INSTALL_DIR/runtime"
     record_installed_component runtime "$RT_SHA"
+    CHANGED_CLI_OR_RT=1
+    CHANGED_ANY=1
+fi
+
+if [[ -n "$SKIP_WV_MSG" ]]; then
+    echo "==> $SKIP_WV_MSG"
+elif [[ "$HAS_WV" == "1" ]]; then
+    if [[ -n "$UPGRADE_WV_NOTE" ]]; then
+        echo "==> $UPGRADE_WV_NOTE"
+    fi
+    WV_NAME="$(plan_field webview.name)"
+    WV_ARCHIVE="$TMP_DIR/$WV_NAME"
+    WV_SHA="$TMP_DIR/webview.sha256"
+    download_and_verify webview "$WV_ARCHIVE" "$WV_SHA"
+
+    WV_STAGE="$TMP_DIR/wv-extract"
+    extract_tarball "$WV_ARCHIVE" "$WV_STAGE"
+    WV_SRC="$(python3 - "$WV_STAGE" "$EXPECTED_GUEST_ABI" <<'PY'
+import pathlib, sys
+stage = pathlib.Path(sys.argv[1])
+guest_abi = sys.argv[2]
+def is_valid(d: pathlib.Path) -> bool:
+    return (
+        (d / "webview.apk").is_file()
+        and (d / "lib" / guest_abi / "libwebviewchromium_plat_support.so").is_file()
+    )
+if is_valid(stage):
+    print(stage)
+else:
+    hits = [p.parent for p in stage.rglob("webview.apk") if is_valid(p.parent)]
+    if not hits:
+        sys.exit(
+            f"Error: valid webview-system provider (webview.apk + lib/{guest_abi}/libwebviewchromium_plat_support.so) "
+            f"not found in archive."
+        )
+    print(hits[0])
+PY
+)"
+    mkdir -p "$INSTALL_DIR/plugins"
+    WV_STAGED_DEST="$INSTALL_DIR/plugins/.webview-system.new.$$"
+    rm -rf "$WV_STAGED_DEST"
+    mv "$WV_SRC" "$WV_STAGED_DEST"
+    rm -rf "$INSTALL_DIR/plugins/webview-system"
+    mv "$WV_STAGED_DEST" "$INSTALL_DIR/plugins/webview-system"
+    record_installed_component webview "$WV_SHA"
     CHANGED_ANY=1
 fi
 
 if [[ "$OS_NAME" == "Darwin" && "$CHANGED_ANY" -eq 1 ]]; then
     xattr -dr com.apple.quarantine "$INSTALL_DIR" 2>/dev/null || true
-    if [[ -x "$INSTALL_DIR/artlet" ]]; then
+    if [[ "$CHANGED_CLI_OR_RT" -eq 1 && -x "$INSTALL_DIR/artlet" ]]; then
         if [[ -f "$INSTALL_DIR/runtime/manifest.json" ]]; then
             "$INSTALL_DIR/artlet" prepare --runtime-pack "$INSTALL_DIR/runtime"
         else
