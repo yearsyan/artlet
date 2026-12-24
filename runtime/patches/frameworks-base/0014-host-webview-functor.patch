@@ -1,5 +1,5 @@
 diff --git a/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp b/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp
-index 89e98f4..d4d22c6 100644
+index 89e98f4..c9c64ad 100644
 --- a/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp
 +++ b/libs/hwui/pipeline/skia/SkiaRecordingCanvas.cpp
 @@ -40,6 +40,9 @@
@@ -12,35 +12,33 @@ index 89e98f4..d4d22c6 100644
  #include "RenderNode.h"
  #include "pipeline/skia/AnimatedDrawables.h"
  #include "pipeline/skia/BackdropFilterDrawable.h"
-@@ -203,7 +206,13 @@ void SkiaRecordingCanvas::drawRenderNode(uirenderer::RenderNode* renderNode) {
+@@ -203,7 +206,12 @@ void SkiaRecordingCanvas::drawRenderNode(uirenderer::RenderNode* renderNode) {
  }
  
  void SkiaRecordingCanvas::drawWebViewFunctor(int functor) {
 -#ifdef __ANDROID__ // Layoutlib does not support GL, Vulcan etc.
 +#ifdef ARTLET_HOST_ART
-+    auto handle = WebViewFunctorManager::instance().handleFor(functor);
-+    if (!handle) return;
-+    auto* canvas = asSkCanvas();
-+    auto drawable = sk_make_sp<artlet::WebViewDrawable>(std::move(handle), canvas->getLocalClipBounds());
-+    canvas->drawDrawable(drawable.get());
++    auto* drawable = mDisplayList->allocateDrawable<artlet::WebViewDrawable>(functor, asSkCanvas());
++    if (!drawable->valid()) return;
++    mDisplayList->mChildFunctors.push_back(drawable);
++    mRecorder.drawWebView(drawable);
 +#elif defined(__ANDROID__) // Layoutlib does not support GL, Vulcan etc.
      FunctorDrawable* functorDrawable;
      if (Properties::getRenderPipelineType() == RenderPipelineType::SkiaVulkan) {
          functorDrawable = mDisplayList->allocateDrawable<VkFunctorDrawable>(functor, asSkCanvas());
 diff --git a/libs/hwui/platform/artlet/WebViewDrawable.h b/libs/hwui/platform/artlet/WebViewDrawable.h
 new file mode 100644
-index 0000000..3bf0db8
+index 0000000..736f3bc
 --- /dev/null
 +++ b/libs/hwui/platform/artlet/WebViewDrawable.h
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,69 @@
 +#pragma once
 +
 +#include "HostRuntimeState.h"
-+#include "WebViewFunctorManager.h"
++#include "pipeline/skia/FunctorDrawable.h"
 +
 +#include <SkCanvas.h>
 +#include <SkColorSpace.h>
-+#include <SkDrawable.h>
 +#include <SkImage.h>
 +#include <SkSurface.h>
 +#include <include/gpu/ganesh/GrBackendSurface.h>
@@ -49,15 +47,14 @@ index 0000000..3bf0db8
 +
 +namespace android::uirenderer::artlet {
 +
-+// Recording holds a strong HWUI handle. The Android provider can release its
-+// reference as soon as the view detaches, before RenderThread replays this list.
-+class WebViewDrawable final : public SkDrawable {
++// SkiaDisplayList syncs the handle when RenderNode accepts the display list,
++// while the UI thread is blocked. Replays only draw the synchronized content.
++class WebViewDrawable final : public skiapipeline::FunctorDrawable {
 +public:
-+    WebViewDrawable(sp<WebViewFunctor::Handle> handle, SkRect bounds)
-+            : mHandle(std::move(handle)), mBounds(bounds) {}
-+private:
-+    SkRect onGetBounds() override { return mBounds; }
++    using FunctorDrawable::FunctorDrawable;
++    bool valid() const { return mWebViewHandle != nullptr; }
 +
++private:
 +    void onDraw(SkCanvas* canvas) override {
 +        auto* egl = getRenderThreadEglManager();
 +        auto* ctx = GrAsDirectContext(canvas->recordingContext());
@@ -77,7 +74,6 @@ index 0000000..3bf0db8
 +        auto surface = SkSurfaces::RenderTarget(ctx, skgpu::Budgeted::kYes, info, 0,
 +                                                 kBottomLeft_GrSurfaceOrigin, nullptr);
 +        if (!surface) return;
-+        mHandle->sync({false});
 +        surface->getCanvas()->clear(SK_ColorTRANSPARENT);
 +        auto target = SkSurfaces::GetBackendRenderTarget(
 +                surface.get(), SkSurfaces::BackendHandleAccess::kFlushWrite);
@@ -96,15 +92,12 @@ index 0000000..3bf0db8
 +        SkM44 matrix = canvas->getLocalToDevice();
 +        matrix.postTranslate(-clip.left(), -clip.top());
 +        matrix.getColMajor(frame.transform);
-+        mHandle->drawGl(frame);
++        mWebViewHandle->drawGl(frame);
 +        ctx->resetContext();
 +        SkAutoCanvasRestore restore(canvas, true);
 +        canvas->resetMatrix();
 +        surface->draw(canvas, clip.left(), clip.top(), SkSamplingOptions(), nullptr);
 +    }
-+
-+    sp<WebViewFunctor::Handle> mHandle;
-+    SkRect mBounds;
 +};
 +
 +}  // namespace android::uirenderer::artlet
@@ -129,10 +122,10 @@ index 1bc7e8c..71d538d 100644
      }
      mGrContext = std::move(context);
 diff --git a/libs/hwui/platform/host/WebViewFunctorManager.cpp b/libs/hwui/platform/host/WebViewFunctorManager.cpp
-index 66646b2..a25cc63 100644
+index 66646b2..5cef6f1 100644
 --- a/libs/hwui/platform/host/WebViewFunctorManager.cpp
 +++ b/libs/hwui/platform/host/WebViewFunctorManager.cpp
-@@ -16,6 +16,197 @@
+@@ -16,6 +16,198 @@
  
  #include "WebViewFunctorManager.h"
  
@@ -279,20 +272,21 @@ index 66646b2..a25cc63 100644
 +struct Client {
 +    uintptr_t callback, state;
 +    Invoke invoke;
-+    unsigned draws = 0;
++    unsigned draws = 0, syncs = 0;
 +    bool trace = [] {
 +        const char* value = std::getenv("ARTLET_TRACE_WEBVIEW");
 +        return value && !std::strcmp(value, "1");
 +    }();
 +    void send(int id, int event, const void* params = nullptr) {
 +        invoke(callback, state, id, event, params);
++        if (event == 1) ++syncs;
 +        if (event == 2 && ++draws == 1 && trace) {
 +            auto* frame = static_cast<const Frame*>(params);
 +            std::fprintf(stderr, "[DrawFunctor] drawGL id=%d target=%dx%d\n",
 +                         id, frame->width, frame->height);
 +        }
 +        if (event == 4 && trace) {
-+            std::fprintf(stderr, "[DrawFunctor] destroyed id=%d draws=%u\n", id, draws);
++            std::fprintf(stderr, "[DrawFunctor] destroyed id=%d draws=%u syncs=%u\n", id, draws, syncs);
 +        }
 +    }
 +};
@@ -330,7 +324,7 @@ index 66646b2..a25cc63 100644
  namespace android::uirenderer {
  
  WebViewFunctor::WebViewFunctor(void* data, const WebViewFunctorCallbacks& callbacks,
-@@ -82,3 +273,4 @@ sp<WebViewFunctor::Handle> WebViewFunctorManager::handleFor(int functor) {
+@@ -82,3 +274,4 @@ sp<WebViewFunctor::Handle> WebViewFunctorManager::handleFor(int functor) {
  }
  
  }  // namespace android::uirenderer
