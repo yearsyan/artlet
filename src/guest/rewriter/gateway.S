@@ -1,5 +1,7 @@
 // Darwin arm64 ABI. No generated instruction uses the platform register x18.
 // The guest uses a 16-byte-aligned stack; exits preserve a 128-byte red zone below SP.
+#include "dispatch.h"
+
 .text
 .p2align 4
 .globl _artlet_a64_enter
@@ -50,28 +52,69 @@ Lregisters:
     mov x30, #-4 // kReturn: never an executable address
     br x16
 
+// x16 = Edge. The invocation pins every block reachable from this index.
+// Check the full guest PC before loading the host entry. Do not change NZCV
+// or touch the exclusive monitor between an outlined load and store.
+.macro probe_target pc, node, tmp, miss
+    eor \tmp, \pc, \pc, lsr #ARTLET_A64_INDEX_BITS
+    ubfx \tmp, \tmp, #2, #ARTLET_A64_INDEX_BITS
+    ldr \node, [x16, #24]
+    add \node, \node, \tmp, lsl #3
+    ldar \node, [\node]
+1:
+    cbz \node, \miss
+    ldr \tmp, [\node]
+    eor \tmp, \tmp, \pc
+    cbz \tmp, 2f
+    add \node, \node, #16
+    ldar \node, [\node]
+    b 1b
+2:
+    ldr x17, [\node, #8]
+.endm
+
+// Each register has an eight-byte entry. x16 and x17 were spilled by the
+// edge prefix. The virtual x18 is available only in the full resolver.
+.p2align 4
+.globl _artlet_a64_indirect
+.private_extern _artlet_a64_indirect
+_artlet_a64_indirect:
+    .irp reg, x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15
+    mov x17, \reg
+    b Lindirect
+    .endr
+    ldr x17, [sp]
+    b Lindirect
+    ldr x17, [sp, #8]
+    b Lindirect
+    b _artlet_a64_exit
+    nop
+    .irp reg, x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29,x30
+    mov x17, \reg
+    b Lindirect
+    .endr
+Lindirect:
+    stp x14, x15, [sp, #-16]!
+    probe_target x17, x15, x14, Lindirect_miss
+    // BLR writes LR only after reading its source (including BLR x30).
+    // A miss must leave the original LR available to the full resolver.
+    ldr w14, [x16, #12]
+    tbz w14, #21, 3f
+    ldr x30, [x16]
+    add x30, x30, #4
+3:
+    ldp x14, x15, [sp], #16
+    br x17
+Lindirect_miss:
+    ldp x14, x15, [sp], #16
+    b _artlet_a64_exit
+
 .p2align 4
 .globl _artlet_a64_return
 .private_extern _artlet_a64_return
 _artlet_a64_return:
-    // x16 = Edge, x30 = guest PC. Keep NZCV intact. A slow exit between
-    // an outlined atomic load and store can cause permanent retry loops.
     str x15, [sp, #-16]!
-    eor x15, x30, x30, lsr #16
-    ubfx x15, x15, #2, #16
-    ldr x17, [x16, #24]
-    add x17, x17, x15, lsl #3
-    ldar x17, [x17]
-Lprobe:
-    cbz x17, Lmiss
-    ldr x15, [x17]
-    eor x15, x15, x30
-    cbz x15, Lhit
-    add x17, x17, #16
-    ldar x17, [x17]
-    b Lprobe
-Lhit:
-    ldr x17, [x17, #8]
+    probe_target x30, x17, x15, Lmiss
     ldr x15, [sp], #16
     br x17
 Lmiss:

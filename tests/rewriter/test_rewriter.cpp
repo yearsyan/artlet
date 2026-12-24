@@ -27,7 +27,7 @@ using namespace artlet::guest::a64;
 extern "C" {
 uint64_t test_loop(uint64_t n);
 extern const std::byte test_pc[], test_syscall[], test_tls[], test_indirect[],
-                       test_exclusive[], test_pair[], test_platform[], test_trap[], test_pac[],
+                       test_register_edges[], test_exclusive[], test_pair[], test_platform[], test_trap[], test_pac[],
                        test_pac_hints[], test_xpaclri[], test_critical_sum10[],
                        test_tlsdesc_call[], test_end[];
 }
@@ -115,9 +115,37 @@ static void check_code_retirement() {
     }
 }
 
+static void check_indirect_retirement() {
+    Rewriter jit;
+    std::string error;
+    uint32_t words[]{0xd61f0000, 0x52800020, 0xd65f03c0, 0x52800040, 0xd65f03c0};
+    const auto pc = uintptr_t(words);
+    CHECK(jit.add_code(std::as_bytes(std::span(words)), error));
+    auto branch = [&](uintptr_t target, unsigned expected) {
+        Arguments args;
+        args.x[0] = target;
+        Result result{};
+        CHECK(jit.invoke(pc, args, &result, error) && result.x0 == expected);
+    };
+    for (unsigned i = 0; i < 3; ++i) {
+        branch(pc + 4, 1);
+        branch(pc + 12, 2);
+    }
+    jit.invalidate_code(pc + 4, pc + 8);
+    words[1] = 0x52800060; // mov w0, #3
+    branch(pc + 4, 3);
+    branch(pc + 4, 3);
+    jit.remove_code(pc + 4, pc + 12);
+    branch(pc + 12, 2);
+    Arguments args;
+    args.x[0] = pc + 4;
+    CHECK(!jit.invoke(pc, args, nullptr, error));
+}
+
 int main() {
     check_decoder_reuse();
     check_code_retirement();
+    check_indirect_retirement();
     auto start = reinterpret_cast<uintptr_t>(&test_loop);
     auto size = reinterpret_cast<uintptr_t>(test_end) - start;
     CHECK(size > 32 && size <= 4096);
@@ -147,6 +175,7 @@ int main() {
     };
     for (int i = 0; i < 2; ++i) {
         CHECK(run(pc(test_pc)) == 42);
+        CHECK(run(pc(test_register_edges)) == 3);
         CHECK(run(pc(test_pac)) == 123);
         CHECK(run(pc(test_pac_hints)) == 1);
         CHECK(run(pc(test_xpaclri)) == 1);

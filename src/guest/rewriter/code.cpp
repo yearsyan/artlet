@@ -25,9 +25,9 @@ void quad(Code& code, uint64_t value) {
 constexpr uint32_t kPushIp = 0xa9b747f0u; // stp x16, x17, [sp, #-144]!
 constexpr uint32_t kPopIp  = 0xa8c947f0u; // ldp x16, x17, [sp], #144
 
-// The first B is the only mutable word. After a successful direct lookup it
-// can jump straight to the translated target, bypassing the entire slow exit.
-void edge(Code& out, uintptr_t pc, Exit kind, uint32_t insn = 0, uintptr_t returns = 0) {
+// A direct link patches the leading B or, for distant blocks, the aligned
+// gateway address after Edge. The descriptor and spill instructions stay fixed.
+void edge(Code& out, uintptr_t pc, Exit kind, uint32_t insn = 0, uintptr_t targets = 0) {
     if ((out.size() & 1u) == 0) out.push_back(0xd503201f); // align Edge
     out.push_back(0x14000001); // b .+4
     out.push_back(kPushIp);
@@ -37,8 +37,16 @@ void edge(Code& out, uintptr_t pc, Exit kind, uint32_t insn = 0, uintptr_t retur
     quad(out, pc);
     out.push_back(uint32_t(kind));
     out.push_back(insn);
-    quad(out, reinterpret_cast<uintptr_t>(returns ? &artlet_a64_return : &artlet_a64_exit));
-    if (returns) quad(out, returns);
+    if (!targets) {
+        quad(out, reinterpret_cast<uintptr_t>(&artlet_a64_exit));
+        return;
+    }
+    // Keep the four-instruction spill prefix unchanged for unaligned SP recovery.
+    const unsigned rn = (insn >> 5) & 31;
+    const auto gateway = insn == 0xd65f03c0 ? reinterpret_cast<uintptr_t>(&artlet_a64_return)
+                                            : reinterpret_cast<uintptr_t>(artlet_a64_indirect[rn]);
+    quad(out, gateway);
+    quad(out, targets);
 }
 
 // Immediate fields make many otherwise identical prologue, address and
@@ -261,7 +269,7 @@ Decoder::~Decoder() {
 }
 
 bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& error,
-                        uintptr_t returns, size_t* guest_bytes) {
+                        uintptr_t targets, size_t* guest_bytes) {
     if (!handle_ || !decoded_) {
         error = "arm64 decoder unavailable";
         return false;
@@ -323,7 +331,7 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
         if (branch == 0xd61f0000 || branch == 0xd63f0000 || branch == 0xd65f0000) {
             if (((op >> 5) & 31) == 31) return fail("invalid register branch");
             edge(out, pc, branch == 0xd63f0000 ? Exit::Call : Exit::Branch, op,
-                 op == 0xd65f03c0 ? returns : 0);
+                 ((op >> 5) & 31) == 18 ? 0 : targets);
             return finish(pc + 4);
         }
         if ((op & 0x1f000000) == 0x10000000) { // ADR / ADRP
@@ -382,7 +390,7 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
         }
         if (op == 0xd65f0bff || op == 0xd65f0fff) {
             out.push_back(op == 0xd65f0bff ? 0xd50323bf : 0xd50323ff);
-            edge(out, pc, Exit::Branch, 0xd65f03c0, returns); // RET x30
+            edge(out, pc, Exit::Branch, 0xd65f03c0, targets); // RET x30
             return finish(pc + 4);
         }
         if (op == 0xd4000001) { // Linux SVC #0 is never copied to the cache.
