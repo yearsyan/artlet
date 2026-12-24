@@ -21,6 +21,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -33,6 +34,8 @@ final class SystemWebView implements InvocationHandler {
     private Throwable failed;
 
     private static final boolean ENABLED = available();
+    private static volatile PackageInfo sPackageInfo;
+    private static volatile boolean sPackageInfoFailed;
 
     private static boolean available() {
         if (!"system".equals(System.getProperty("artlet.webview"))) return false;
@@ -64,6 +67,30 @@ final class SystemWebView implements InvocationHandler {
     }
 
     static boolean configured() { return ENABLED; }
+
+    static boolean hasFeature() { return ENABLED && !sPackageInfoFailed; }
+
+    static PackageInfo currentPackageInfo() { return sPackageInfo; }
+
+    /**
+     * Populates WebViewFactory.sPackageInfo from the already-indexed HostPackageManager
+     * before app code runs. Early WebView.getCurrentWebViewPackage() calls then return
+     * the provider metadata directly instead of falling through to WebViewUpdateManager
+     * and SystemServiceRegistry, while Chromium DEX and native loading stays lazy.
+     */
+    static void seedPackageInfo(PackageManager pm) {
+        if (!ENABLED || pm == null) return;
+        try {
+            PackageInfo info = resolvePackageInfo(pm);
+            Class<?> factoryCls = Class.forName("android.webkit.WebViewFactory");
+            setFactoryPackageInfo(factoryCls, info);
+            sPackageInfo = info;
+            sPackageInfoFailed = false;
+        } catch (Throwable t) {
+            sPackageInfoFailed = true;
+            System.err.println("[Artlet][WebView] Warning seeding WebView package metadata: " + t);
+        }
+    }
 
     static void install(Class<?> factory, Field slot, Class<?> providerInterface) throws Exception {
         slot.set(null, Proxy.newProxyInstance(providerInterface.getClassLoader(),
@@ -129,23 +156,13 @@ final class SystemWebView implements InvocationHandler {
             throw new UnsupportedOperationException("This Runtime Pack requires multiprocess WebView");
         Application app = (Application) delegateClass.getMethod("getApplication").invoke(delegate);
         String apk = ARCHIVE.getAbsolutePath();
-        PackageInfo info = app.getPackageManager().getPackageArchiveInfo(apk, PackageManager.GET_META_DATA);
-        if (info == null || info.applicationInfo == null || info.applicationInfo.metaData == null)
-            throw new IllegalArgumentException("Invalid standalone WebView APK");
-        info = app.getPackageManager().getPackageInfo(info.packageName, PackageManager.GET_META_DATA);
-        ApplicationInfo ai = info.applicationInfo;
-        if (!apk.equals(ai.sourceDir) || (ai.flags & ApplicationInfo.FLAG_SYSTEM) == 0
-                || ai.metaData == null || !"libwebviewchromium.so".equals(
-                        ai.metaData.getString("com.android.webview.WebViewLibrary")))
-            throw new IllegalArgumentException("Invalid WebView provider metadata or package conflict");
+        PackageInfo info = resolvePackageInfo(app.getPackageManager());
         String abi = Build.SUPPORTED_64_BIT_ABIS[0];
-        ai.nativeLibraryDir = apk + "!/lib/" + abi;
-        String libs = ai.nativeLibraryDir + File.pathSeparator
+        String libs = info.applicationInfo.nativeLibraryDir + File.pathSeparator
                 + new File(ARCHIVE.getParentFile(), "lib/" + abi);
         ClassLoader loader = providerLoader(libs);
-        Field pkg = factory.getDeclaredField("sPackageInfo");
-        pkg.setAccessible(true);
-        pkg.set(null, info);
+        setFactoryPackageInfo(factory, info);
+        sPackageInfo = info;
         Method add = AssetManager.class.getDeclaredMethod("addAssetPathAsSharedLibrary", String.class);
         add.setAccessible(true);
         int cookie = (Integer) add.invoke(app.getAssets(), apk);
@@ -157,6 +174,59 @@ final class SystemWebView implements InvocationHandler {
         System.err.println("[Artlet][WebView] Loading " + info.packageName + " " + info.versionName
                 + " for " + abi + " (single process)");
         return create.invoke(null, delegate);
+    }
+
+    private static PackageInfo resolvePackageInfo(PackageManager pm) throws PackageManager.NameNotFoundException {
+        String apk = ARCHIVE.getAbsolutePath();
+        PackageInfo info = null;
+        List<PackageInfo> systemPackages = pm.getInstalledPackages(
+                PackageManager.MATCH_SYSTEM_ONLY | PackageManager.GET_META_DATA);
+        if (systemPackages != null) {
+            for (PackageInfo candidate : systemPackages) {
+                if (candidate != null && candidate.applicationInfo != null
+                        && apk.equals(candidate.applicationInfo.sourceDir)) {
+                    info = candidate;
+                    break;
+                }
+            }
+        }
+        if (info == null) {
+            PackageInfo archiveInfo = pm.getPackageArchiveInfo(apk, PackageManager.GET_META_DATA);
+            if (archiveInfo == null || archiveInfo.applicationInfo == null
+                    || archiveInfo.applicationInfo.metaData == null) {
+                throw new IllegalArgumentException("Invalid standalone WebView APK");
+            }
+            info = pm.getPackageInfo(archiveInfo.packageName, PackageManager.GET_META_DATA);
+        }
+        ApplicationInfo ai = info.applicationInfo;
+        if (ai == null || !apk.equals(ai.sourceDir) || (ai.flags & ApplicationInfo.FLAG_SYSTEM) == 0
+                || ai.metaData == null || !"libwebviewchromium.so".equals(
+                        ai.metaData.getString("com.android.webview.WebViewLibrary"))) {
+            throw new IllegalArgumentException("Invalid WebView provider metadata or package conflict");
+        }
+        ai.nativeLibraryDir = apk + "!/lib/" + Build.SUPPORTED_64_BIT_ABIS[0];
+        return info;
+    }
+
+    private static void setFactoryPackageInfo(Class<?> factoryCls, PackageInfo info)
+            throws ReflectiveOperationException {
+        Field pkg = factoryCls.getDeclaredField("sPackageInfo");
+        pkg.setAccessible(true);
+        Object lock = null;
+        try {
+            Field lockField = factoryCls.getDeclaredField("sProviderLock");
+            lockField.setAccessible(true);
+            lock = lockField.get(null);
+        } catch (NoSuchFieldException ignored) {
+            // Fall through without lock if a framework build renamed sProviderLock.
+        }
+        if (lock != null) {
+            synchronized (lock) {
+                pkg.set(null, info);
+            }
+        } else {
+            pkg.set(null, info);
+        }
     }
 
     // Host ART opens a PathClassLoader's dex path outside the guest VFS.
