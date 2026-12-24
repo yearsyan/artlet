@@ -17,9 +17,6 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <libproc.h>
-#endif
 
 namespace artlet::guest::procfs {
 namespace {
@@ -164,36 +161,7 @@ void runtime_files(const Paths& p, Regions& out) {
         auto name = android_path(p, file);
         if (!name.empty()) out.emplace(start, Region{end, prot, shared, offset, inode, std::move(name)});
     };
-#ifdef __APPLE__
-    proc_regionwithpathinfo info{};
-    uint64_t at = 0;
-    while (proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, at, &info, sizeof(info)) == sizeof(info)) {
-        const auto& r = info.prp_prinfo;
-        auto end = r.pri_address + r.pri_size;
-        if (end <= at) break;
-        add(r.pri_address, end, r.pri_protection, r.pri_flags & PROC_REGION_SHARED, r.pri_offset,
-            info.prp_vip.vip_vi.vi_stat.vst_ino, info.prp_vip.vip_path);
-        at = end;
-    }
-#else
-    FILE* input = std::fopen("/proc/self/maps", "re");
-    if (!input) return;
-    char* line = nullptr;
-    size_t size = 0;
-    while (getline(&line, &size, input) > 0) {
-        unsigned long start, end, offset, inode;
-        char flags[5]{};
-        int n = 0;
-        if (std::sscanf(line, "%lx-%lx %4s %lx %*s %lu %n", &start, &end, flags, &offset, &inode, &n) != 5 ||
-            line[n] != '/') continue;
-        line[n + std::strcspn(line + n, "\n")] = 0;
-        int prot = (flags[0] == 'r' ? PROT_READ : 0) | (flags[1] == 'w' ? PROT_WRITE : 0) |
-                   (flags[2] == 'x' ? PROT_EXEC : 0);
-        add(start, end, prot, flags[3] == 's', offset, inode, line + n);
-    }
-    std::free(line);
-    std::fclose(input);
-#endif
+    metrics::visit_mapped_files(add);
 }
 
 }  // namespace

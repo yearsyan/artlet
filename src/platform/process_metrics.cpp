@@ -1,8 +1,11 @@
 #include "platform/process_metrics.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -177,6 +180,54 @@ ProcessUsage process_usage() {
     });
 #endif
     return u;
+}
+
+void visit_mapped_files(const MappedFileVisitor& add) {
+#ifdef __APPLE__
+    // XNU's PROC_PIDREGIONPATHINFO2 (bsd/sys/proc_info_private.h) skips
+    // anonymous regions in the kernel. Some SDKs omit the flavor from
+    // libproc.h. Fall back to the public full walk if it is unavailable.
+    constexpr int mapped_vnodes = 22;
+    int flavor = mapped_vnodes;
+    proc_regionwithpathinfo info{};
+    const int pid = getpid();
+    uint64_t at = 0;
+    for (;;) {
+        const auto bytes = proc_pidinfo(pid, flavor, at, &info, sizeof(info));
+        if (bytes != sizeof(info)) {
+            if (!at && flavor == mapped_vnodes) {
+                flavor = PROC_PIDREGIONPATHINFO;
+                continue;
+            }
+            break;
+        }
+        const auto& r = info.prp_prinfo;
+        const auto end = r.pri_address + r.pri_size;
+        if (end <= at) break;
+        if (*info.prp_vip.vip_path)
+            add(r.pri_address, end, r.pri_protection, r.pri_flags & PROC_REGION_SHARED,
+                r.pri_offset, info.prp_vip.vip_vi.vi_stat.vst_ino, info.prp_vip.vip_path);
+        at = end;
+    }
+#else
+    FILE* input = std::fopen("/proc/self/maps", "re");
+    if (!input) return;
+    char* line = nullptr;
+    size_t size = 0;
+    while (getline(&line, &size, input) > 0) {
+        unsigned long start, end, offset, inode;
+        char flags[5]{};
+        int n = 0;
+        if (std::sscanf(line, "%lx-%lx %4s %lx %*s %lu %n", &start, &end, flags, &offset, &inode, &n) != 5 ||
+            line[n] != '/') continue;
+        line[n + std::strcspn(line + n, "\n")] = 0;
+        int prot = (flags[0] == 'r' ? PROT_READ : 0) | (flags[1] == 'w' ? PROT_WRITE : 0) |
+                   (flags[2] == 'x' ? PROT_EXEC : 0);
+        add(start, end, prot, flags[3] == 's', offset, inode, line + n);
+    }
+    std::free(line);
+    std::fclose(input);
+#endif
 }
 
 }  // namespace artlet::metrics

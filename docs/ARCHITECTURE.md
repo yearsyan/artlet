@@ -110,6 +110,7 @@ only on the library itself.
 - The ELF loader publishes `PT_LOAD`, `RELRO`, and `BSS` ranges with guest memory permissions before running constructors, allowing raw ARM64 code pages to stay non-executable on translated hosts.
 - Legacy Android ELFs compiled with 64 KB `PT_LOAD` alignment and 4 KB `RELRO` boundaries are shifted by 4 KB inside an aligned anonymous reservation when needed on 16 KB page hosts (such as Apple Silicon) so `RELRO` does not share a page with writable data.
 - Dynamic guest `mmap`, `mprotect`, and `munmap` calls update the logical map table alongside ART-mapped APKs and boot jars.
+- Each read enumerates current file mappings in the platform layer. macOS first requests file-backed regions from XNU and falls back to a full region walk if that query is unavailable. Only paths with an Android translation appear in the guest view.
 
 ---
 

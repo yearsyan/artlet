@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -30,5 +31,11 @@ Memory memory();
 Resident resident(bool detailed = false);
 ProcessUsage process_usage();
 std::vector<int> open_descriptors();
+
+// Only file-backed ranges of the current process. The path is valid during
+// the callback and must be translated before exposure to a guest.
+using MappedFileVisitor = std::function<void(uintptr_t start, uintptr_t end, int prot, bool shared,
+                                            uint64_t offset, uint64_t inode, const char* path)>;
+void visit_mapped_files(const MappedFileVisitor& add);
 
 }  // namespace artlet::metrics
