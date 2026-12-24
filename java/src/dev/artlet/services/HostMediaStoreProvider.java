@@ -191,6 +191,11 @@ public final class HostMediaStoreProvider extends ContentProvider {
      */
     public Uri indexExistingFile(File file, String mimeType, String collectionHint) {
         if (file == null || !file.isFile()) return null;
+        try {
+            file = file.getCanonicalFile();
+        } catch (IOException ignored) {
+            // Keep caller path if canonicalization fails.
+        }
         String mime = (mimeType != null && !mimeType.isEmpty())
                 ? mimeType : guessMimeType(file.getName());
         int mediaType = inferMediaType(collectionHint, mime);
@@ -375,7 +380,7 @@ public final class HostMediaStoreProvider extends ContentProvider {
             title = stripExtension(displayName);
         }
 
-        File targetDir = mState.sharedStorageDir(relPath);
+        File targetDir = mState.guestSharedStorageDir(relPath);
         targetDir.mkdirs();
         File targetFile = deduplicateFile(targetDir, displayName);
         try {
@@ -452,7 +457,7 @@ public final class HostMediaStoreProvider extends ContentProvider {
                         String nextRel = upd.containsKey("relative_path")
                                 ? sanitizeRelativePath(upd.getAsString("relative_path")) : curRel;
                         if (curFile.exists() && (!nextName.equals(curName) || !nextRel.equals(curRel))) {
-                            File destDir = mState.sharedStorageDir(nextRel);
+                            File destDir = mState.guestSharedStorageDir(nextRel);
                             destDir.mkdirs();
                             File dest = deduplicateFile(destDir, nextName);
                             if (curFile.renameTo(dest)) {
@@ -653,7 +658,7 @@ public final class HostMediaStoreProvider extends ContentProvider {
 
     private String computeRelativePath(File file) {
         try {
-            String root = mState.sharedStorageDir().getCanonicalPath();
+            String root = mState.guestSharedStorageDir().getCanonicalPath();
             String parent = file.getParentFile() != null ? file.getParentFile().getCanonicalPath() : root;
             if (parent.startsWith(root + File.separator)) {
                 String rel = parent.substring(root.length() + 1).replace('\\', '/');

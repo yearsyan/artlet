@@ -26,7 +26,7 @@ jstring guest_asset_name(JNIEnv* env, jclass type, jlong handle) {
     if (!value || !paths::installed()) return value;
     const char* name = env->GetStringUTFChars(value, nullptr);
     if (!name) return nullptr;
-    const auto guest = paths::webview_guest_path(name);
+    const auto guest = paths::guest_asset_path(name);
     env->ReleaseStringUTFChars(value, name);
     return guest.empty() ? value : env->NewStringUTF(guest.data());
 }
@@ -98,7 +98,8 @@ bool keyword(std::string_view& sql, std::string_view word) {
     return true;
 }
 
-bool allowed_statement(std::string_view sql) {
+bool authorize_statement(std::string_view original, std::string& rewritten) {
+    std::string_view sql = original;
     skip_space(sql);
     while (sql.starts_with(';')) {
         sql.remove_prefix(1);
@@ -119,30 +120,53 @@ bool allowed_statement(std::string_view sql) {
     skip_space(sql);
     if (!sql.starts_with('\'')) return false;
     sql.remove_prefix(1);
+    const size_t literal_start = static_cast<size_t>(sql.data() - original.data());
     size_t end = sql.find('\'');
     if (end == sql.npos) return false;
+    const size_t literal_end = literal_start + end;
     std::string path(sql.substr(0, end));
     sql.remove_prefix(end + 1);
     skip_space(sql);
     if (attach ? !keyword(sql, "AS") : !sql.empty() && sql.front() != ';') return false;
     if (attach && path == ":memory:") return true;
-    return path.starts_with('/') &&
-           paths::resolve(AT_FDCWD, path.c_str(), paths::Intent::Mutate) == path;
+    if (!path.starts_with('/')) return false;
+    auto host = paths::resolve(AT_FDCWD, path.c_str(), paths::Intent::Mutate);
+    if (host.empty()) return false;
+    if (host != path) {
+        rewritten.reserve(original.size() + host.size());
+        rewritten.append(original.substr(0, literal_start));
+        for (char ch : host) {
+            if (ch == '\'') rewritten.push_back('\'');
+            rewritten.push_back(ch);
+        }
+        rewritten.append(original.substr(literal_end));
+    }
+    return true;
 }
 
 jlong checked_prepare(JNIEnv* env, jclass cls, jlong connection, jstring sql) {
+    jstring effective = sql;
+    jstring owned = nullptr;
     if (paths::installed() && sql) {
         auto text = env->GetStringUTFChars(sql, nullptr);
         if (!text) return 0;
-        bool ok = allowed_statement(text);
+        std::string rewritten;
+        bool ok = authorize_statement(text, rewritten);
         env->ReleaseStringUTFChars(sql, text);
         if (!ok) {
             env->ThrowNew(env->FindClass("android/database/sqlite/SQLiteException"),
                           "Cannot authorize a secondary database path");
             return 0;
         }
+        if (!rewritten.empty()) {
+            owned = env->NewStringUTF(rewritten.c_str());
+            if (!owned) return 0;
+            effective = owned;
+        }
     }
-    return prepare(env, cls, connection, sql);
+    jlong stmt = prepare(env, cls, connection, effective);
+    if (owned) env->DeleteLocalRef(owned);
+    return stmt;
 }
 
 // The framework registers these functions by address. They are private symbols

@@ -29,6 +29,8 @@ struct View {
     std::string container, container_alias;
     std::string data, data_alias;
     std::string host_secure, app_id;
+    std::string pkg, apk, apk_alias, apk_raw;
+    std::string guest_apk, guest_data;
     std::string image, plugins;
     std::vector<Mount> mounts;
     std::map<std::string, std::vector<Entry>, std::less<>> dirs;
@@ -248,6 +250,12 @@ bool install(std::string pkg, std::string apk, std::string data, std::string pac
     next.data_alias = next.container_alias + "/app";
     next.app_id = std::to_string(uid) + "-" + pkg;
     next.host_secure = next.container + "/host/secure/" + next.app_id;
+    next.pkg = pkg;
+    next.apk = app;
+    next.apk_alias = clean(fs::absolute(apk));
+    next.apk_raw = apk;
+    next.guest_apk = "/data/app/" + pkg + "/base.apk";
+    next.guest_data = "/data/user/0/" + pkg;
 
     // Freeze the launcher's choice before guest code can modify system properties.
     // A plugin must never come from app-writable storage.
@@ -457,6 +465,14 @@ std::string_view webview_guest_path(std::string_view path) {
     return {};
 }
 
+std::string_view guest_asset_path(std::string_view path) {
+    if (!installed() || path.empty()) return {};
+    if (auto webview = webview_guest_path(path); !webview.empty()) return webview;
+    if (!view.apk.empty() && (path == view.apk || path == view.apk_alias || path == view.apk_raw))
+        return view.guest_apk;
+    return {};
+}
+
 bool data_ancestor(std::string_view path) {
     if (!installed() || path.size() < 2 || path.front() != '/') return false;
     auto prefix = [path](std::string_view root) {
@@ -560,14 +576,61 @@ std::string resolve(int base, const char* name, Intent intent, bool preserve_inp
     return denied();
 }
 
+namespace {
+bool is_host_alias_mount(const Mount& m) {
+    return m.input_alias ||
+           m.name == view.apk || m.name == view.apk_alias ||
+           m.name == view.image || m.name == view.data || m.name == view.data_alias ||
+           under(m.name, view.container) || under(m.name, view.container_alias);
+}
+
+int virtual_mount_rank(std::string_view name) {
+    if (name.starts_with("/data/user/0/")) return 4;
+    if (name.starts_with("/storage/emulated/0")) return 4;
+    if (name.starts_with("/data/app/")) return 4;
+    if (name.starts_with("/data/user_de/0/")) return 4;
+    if (name.starts_with("/data/local/tmp")) return 4;
+    if (name.starts_with("/system/")) return 3;
+    if (name.starts_with("/apex/")) return 3;
+    if (name.starts_with("/etc")) return 2;
+    return 1;
+}
+
+std::string guest_path_for_host(std::string_view host, std::string_view requested = {}) {
+    if (!installed() || host.empty()) return std::string(host);
+    if (!requested.empty() && requested.front() == '/') {
+        auto req = clean(requested);
+        for (const auto& m : view.mounts) {
+            if (is_host_alias_mount(m)) continue;
+            if ((m.tree ? under(req, m.name) : req == m.name) &&
+                (m.tree ? under(host, m.root) : host == m.root)) {
+                return m.name + std::string(host.substr(m.root.size()));
+            }
+        }
+    }
+    const Mount* best = nullptr;
+    for (const auto& m : view.mounts) {
+        if (is_host_alias_mount(m)) continue;
+        if (m.tree ? !under(host, m.root) : host != m.root) continue;
+        if (!best || m.root.size() > best->root.size() ||
+            (m.root.size() == best->root.size() &&
+             virtual_mount_rank(m.name) > virtual_mount_rank(best->name))) {
+            best = &m;
+        }
+    }
+    if (best) return best->name + std::string(host.substr(best->root.size()));
+    return std::string(host);
+}
+}  // namespace
+
 std::string canonical_name(const char* name) {
-    auto path = clean(name);
-    if (!installed()) return path;
-    const auto* mount = app_mount(path);
-    if (!mount) return path;
-    auto host = resolve(AT_FDCWD, name);
-    if (host.empty() || !under(host, view.data)) return path;
-    return mount->name + host.substr(view.data.size());
+    if (!name || !*name) return {};
+    if (!installed()) return clean(name);
+    std::string raw = *name == '/' ? std::string(name) : (view.guest_data + "/" + name);
+    auto path = clean(raw);
+    auto host = resolve(AT_FDCWD, raw.c_str());
+    if (host.empty()) return path;
+    return guest_path_for_host(host, path);
 }
 
 int stat_host(int base, const char* name, struct stat* st, int flags) {
@@ -870,15 +933,32 @@ int fchdir(int) {
 }
 char* getcwd(char* buffer, size_t size) {
     if (!installed()) return ::getcwd(buffer, size);
-    if (!buffer) return strdup(view.data.c_str());
-    if (size <= view.data.size()) {
+    const std::string& cwd = view.guest_data;
+    if (!buffer) return strdup(cwd.c_str());
+    if (size <= cwd.size()) {
         errno = ERANGE;
         return nullptr;
     }
-    return strcpy(buffer, view.data.c_str());
+    return strcpy(buffer, cwd.c_str());
 }
 char* realpath(const char* path, char* out) {
+    if (!path) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    if (!installed()) return ::realpath(path, out);
     auto file = resolve(AT_FDCWD, path);
-    return file.empty() ? nullptr : ::realpath(file.c_str(), out);
+    if (file.empty()) return nullptr;
+    char resolved[PATH_MAX];
+    if (!::realpath(file.c_str(), resolved)) return nullptr;
+    std::string guest = guest_path_for_host(
+        resolved, *path == '/' ? std::string_view(path) : std::string_view{});
+    if (guest.size() >= PATH_MAX) {
+        errno = ENAMETOOLONG;
+        return nullptr;
+    }
+    if (!out) return strdup(guest.c_str());
+    std::memcpy(out, guest.c_str(), guest.size() + 1);
+    return out;
 }
 }  // namespace artlet::vfs::paths

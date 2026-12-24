@@ -278,18 +278,24 @@ public final class ArtletBootstrap {
                     ? android.os.Build.SUPPORTED_64_BIT_ABIS[0]
                     : "x86_64";
             ApkCodeCache prepared = ApkCodeCache.take(apkPath, dataDir, primaryAbi);
-            String nativeLibPath = prepared.librarySearchPath();
+            String nativeLibPath = prepared.guestLibrarySearchPath(
+                    deviceState.guestApkPath, deviceState.guestNativeLibraryDir(primaryAbi));
             NativeBridge.markStartup("native_libs_ready");
             ApkCodeCache.DexFiles dex = prepared.awaitDex();
             NativeBridge.markStartup("dex_files_ready");
 
             // Lock down the guest VFS & install AppSecrets before creating the app ClassLoader.
             HostProcfs.install(deviceState);
+            // Switch guest-visible Java path properties from host bootstrap directories to
+            // canonical Android storage paths once the VFS mounts are active.
+            System.setProperty("java.io.tmpdir", deviceState.guestCacheDir().getPath());
+            System.setProperty("user.home", deviceState.guestDataDir.getPath());
+            System.setProperty("user.dir", deviceState.guestDataDir.getPath());
             // Select providers only after the VFS has accepted read-only plugin
             // mounts and before any application class can affect discovery.
             dev.artlet.services.HostWebViewSupport.install(deviceState);
 
-            ClassLoader appClassLoader = createAppLoader(apkPath, nativeLibPath, dex);
+            ClassLoader appClassLoader = createAppLoader(apkPath, deviceState.guestApkPath, nativeLibPath, dex);
             bindResourceClassLoader(appResources, appClassLoader);
             Thread.currentThread().setContextClassLoader(appClassLoader);
 
@@ -2377,7 +2383,10 @@ public final class ArtletBootstrap {
     private static native PathClassLoader nativeCreateCachedClassLoader(
             String dexPath, String libs, ClassLoader parent, int workers);
 
-    private static ClassLoader createAppLoader(String apk, String libs, ApkCodeCache.DexFiles cached) {
+    private static ClassLoader createAppLoader(String hostApk,
+                                               String guestApk,
+                                               String libs,
+                                               ApkCodeCache.DexFiles cached) {
         ClassLoader parent = ArtletBootstrap.class.getClassLoader();
         if (cached != null) {
             try {
@@ -2387,7 +2396,7 @@ public final class ArtletBootstrap {
                         ? nativeCreateCachedClassLoader(path, libs, parent, cached.workers) : null;
                 if (loader == null) loader = new PathClassLoader(path, libs, parent);
                 NativeBridge.markStartup("dex_open_end");
-                // Raw DEX elements have no resource ZIP. Associate the original APK
+                // Raw DEX elements have no resource ZIP. Associate the guest APK mount
                 // with the first element exactly once, before publishing the loader.
                 // Fail closed if the host libcore layout or the DEX count differs.
                 Field listField = dalvik.system.BaseDexClassLoader.class.getDeclaredField("pathList");
@@ -2405,14 +2414,14 @@ public final class ArtletBootstrap {
                 }
                 Constructor<?> ctor = element.getDeclaredConstructor(dex.getType(), File.class);
                 ctor.setAccessible(true);
-                elements[0] = ctor.newInstance(dex.get(elements[0]), new File(apk));
+                elements[0] = ctor.newInstance(dex.get(elements[0]), new File(guestApk));
                 NativeBridge.markStartup(cached.reused ? "dex_cache_hit" : "dex_cache_filled");
                 return loader;
             } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
                 System.err.println("[Artlet][Bootstrap] Falling back to APK class loader: " + e);
             }
         }
-        return new PathClassLoader(apk, libs, parent);
+        return new PathClassLoader(hostApk, libs, parent);
     }
 
     public static void dumpStartupTimeout() {
