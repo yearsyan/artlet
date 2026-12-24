@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <sys/types.h>
 
 namespace artlet::guest {
@@ -279,6 +280,36 @@ void register_ndk_media_codec_symbols(const std::function<void(const char*, void
     });
     reg("AMediaCodec_setParameters", +[](Codec codec, Format* params) {
         return codec && params ? unsupported : invalid_parameter;
+    });
+
+    // Match the unopened android.media.MediaExtractor state. The host codec
+    // consumes elementary streams and has no container demuxer. Never open a
+    // guest-supplied path directly or report a successful data source.
+    struct Extractor {};
+    reg("AMediaExtractor_new", +[]() { return new (std::nothrow) Extractor; });
+    reg("AMediaExtractor_delete", +[](Extractor* e) {
+        if (!e) return invalid_object;
+        delete e;
+        return ok;
+    });
+    reg("AMediaExtractor_setDataSource", +[](Extractor* e, const char* url) {
+        return !e ? invalid_object : !url ? invalid_parameter : unsupported;
+    });
+    reg("AMediaExtractor_setDataSourceFd", +[](Extractor* e, int fd, int64_t off, int64_t len) {
+        if (!e) return invalid_object;
+        return fd < 0 || off < 0 || len < 0 ? invalid_parameter : unsupported;
+    });
+    reg("AMediaExtractor_getTrackCount", +[](Extractor*) -> size_t { return 0; });
+    reg("AMediaExtractor_getTrackFormat", +[](Extractor*, size_t) -> Format* { return nullptr; });
+    auto track = +[](Extractor* e, size_t) { return e ? invalid_operation : invalid_object; };
+    reg("AMediaExtractor_selectTrack", track);
+    reg("AMediaExtractor_unselectTrack", track);
+    reg("AMediaExtractor_readSampleData", +[](Extractor*, uint8_t*, size_t) -> ssize_t { return -1; });
+    reg("AMediaExtractor_getSampleTime", +[](Extractor*) -> int64_t { return -1; });
+    reg("AMediaExtractor_getSampleTrackIndex", +[](Extractor*) -> int { return -1; });
+    reg("AMediaExtractor_advance", +[](Extractor*) { return false; });
+    reg("AMediaExtractor_seekTo", +[](Extractor* e, int64_t, int) {
+        return e ? invalid_operation : invalid_object;
     });
 
     // The NDK image queue is optional. Reject creation explicitly so a client

@@ -546,6 +546,10 @@ jobject bbq_native_get_surface(JNIEnv* env, jclass, jlong ptr, jboolean /*includ
     return surface;
 }
 
+jobject bbq_pixel_copy_surface(JNIEnv* env, jclass cls, jlong ptr) {
+    return bbq_native_get_surface(env, cls, ptr, JNI_FALSE);
+}
+
 void bbq_native_update(JNIEnv*, jclass, jlong ptr, jlong sc, jlong w, jlong h, jint fmt) {
     if (ptr > 0) {
         HostSurfaceRegistry::instance().update_bbq(
@@ -603,6 +607,8 @@ bool register_blast_buffer_queue(JNIEnv* env, std::string* error) {
         make_method("nativeDestroy", "(J)V", reinterpret_cast<void*>(&bbq_native_destroy)),
         make_method("nativeGetSurface", "(JZ)Landroid/view/Surface;",
                     reinterpret_cast<void*>(&bbq_native_get_surface)),
+        make_method("nativeAidlGetSurfaceForPixelCopy", "(J)Landroid/view/Surface;",
+                    reinterpret_cast<void*>(&bbq_pixel_copy_surface)),
         make_method("nativeUpdate", "(JJJJI)V", reinterpret_cast<void*>(&bbq_native_update)),
         make_method("nativeAidlUpdate", "(JJJJI)V", reinterpret_cast<void*>(&bbq_native_update)),
         make_method("nativeMergeWithNextTransaction", "(JJJ)V",

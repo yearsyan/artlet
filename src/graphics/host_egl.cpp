@@ -455,6 +455,7 @@ bool HostEglLayer::ensure_physical_display_locked() {
     // with different token values, including on ANGLE's Metal backend.
     load_virtual_configs_locked();
     const auto* physical = fns_->queryString(phys_display_, kEglExtensions);
+    no_config_context_ = has_extension(physical, "EGL_KHR_no_config_context");
     if (has_extension(physical, "EGL_EXT_create_context_robustness")) {
         robustness_ = Robustness::Ext;
     } else if ((maj > 1 || (maj == 1 && min >= 5)) && !configs_.empty() &&
@@ -1443,10 +1444,10 @@ EGLContext HostEglLayer::egl_create_context(EGLDisplay dpy,
         }
         phys_cfg = vc->phys_config;
         cfg_id = vc->config_id;
-    } else if (!configs_.empty()) {
-        // EGL_KHR_no_config_context fallback.
+    } else if (!no_config_context_ && !configs_.empty()) {
+        // Only fall back to a concrete host config when the driver requires
+        // one. A configless guest context must retain EGL_CONFIG_ID zero.
         phys_cfg = configs_.front().phys_config;
-        cfg_id = configs_.front().config_id;
     }
 
     if (((has_robust || has_strategy) && robustness_ == Robustness::None) ||
