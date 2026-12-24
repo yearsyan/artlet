@@ -442,6 +442,11 @@ void ArtRuntimeBackend::run_apk_on_vm_thread(const std::filesystem::path& framew
             "Leaked " + std::to_string(leaked_surfaces) + " live GPU surface(s) after Activity teardown");
     }
     // Pools can outlive their Activity. Stop callbacks before destroying ART and SDL.
+    if (libartlet_nb_.is_open()) {
+        auto shutdown = reinterpret_cast<void (*)()>(
+                libartlet_nb_.symbol("artlet_nb_shutdown_presenters", nullptr));
+        if (shutdown) shutdown();
+    }
     if (libsoundpool_.is_open()) {
         auto shutdown = reinterpret_cast<void (*)(JNIEnv*)>(
                 libsoundpool_.symbol("artlet_soundpool_shutdown", nullptr));

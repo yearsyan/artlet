@@ -118,6 +118,9 @@ struct VulkanSymbol {
     bool proc_address;
 };
 void register_ndk_vulkan_symbols(const std::function<void(const VulkanSymbol&)>& add);
+namespace vk {
+void shutdown_presenters();
+}
 
 // Resolves OpenGL ES 2.0/3.0/OES symbols dynamically from libartlet_gfx.so HostGlesDispatch.
 void* resolve_ndk_gles_symbol(const char* name);

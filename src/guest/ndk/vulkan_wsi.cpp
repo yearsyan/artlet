@@ -1,5 +1,6 @@
 #include "guest/ndk/vulkan_transfer.hpp"
 #include "guest/ndk/vulkan_extensions.hpp"
+#include "guest/ndk/ndk_apis.hpp"
 
 #include "graphics/host_egl.hpp"
 #include "graphics/host_surface_registry.hpp"
@@ -7,8 +8,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <jni.h>
 #include <memory>
 #include <mutex>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 
 extern "C" void bionic_ANativeWindow_acquire(void*);
@@ -56,6 +60,13 @@ struct Device {
 };
 
 struct Chain {
+    enum class State { Available, Acquired, Pending };
+    struct Present {
+        VkQueue queue;
+        uint32_t index;
+        SwapchainImages::Frame frame;
+    };
+
     VkDevice device;
     std::shared_ptr<Surface> surface;
     VkExtent2D extent;
@@ -64,8 +75,17 @@ struct Chain {
     std::mutex mutex;
     std::condition_variable available;
     bool retired = false;
-    std::vector<bool> acquired;
+    VkResult error = VK_SUCCESS;
+    std::vector<State> slots;
     uint32_t next = 0;
+    // Every queued copy owns a distinct image until publication. Preallocate
+    // the FIFO so enqueue cannot fail after consuming the guest semaphores.
+    std::vector<Present> fifo;
+    uint64_t submitted = 0;
+    uint64_t completed = 0;
+    std::condition_variable work;
+    std::thread worker;
+    bool inline_only = false;
     std::mutex transfer;
     std::shared_ptr<gfx::HostEglLayer::SwapState> pacing =
         std::make_shared<gfx::HostEglLayer::SwapState>();
@@ -76,9 +96,17 @@ struct Chain {
           const VkSwapchainCreateInfoKHR& info,
           VkExtent2D size)
         : device(device), surface(std::move(surface)), extent(info.imageExtent), window_size(size),
-          images(device, gpu), acquired(info.minImageCount) {}
+          images(device, gpu), slots(info.minImageCount), fifo(info.minImageCount) {}
 
-    ~Chain() { gfx::HostSurfaceRegistry::instance().replace_producer(surface->id, this, nullptr); }
+    ~Chain() { disconnect(); }
+
+    void disconnect() {
+        retire();
+        // Idle waits and VM shutdown can retain a registry snapshot. Release
+        // driver objects before vkDestroyDevice, independent of that lifetime.
+        images.destroy();
+        gfx::HostSurfaceRegistry::instance().replace_producer(surface->id, this, nullptr);
+    }
 
     VkResult check_size() const {
         VkExtent2D current;
@@ -89,25 +117,164 @@ struct Chain {
     }
 
     bool retire() {
-        std::lock_guard lock(mutex);
-        if (retired) return false;
-        retired = true;
+        std::lock_guard submit(transfer);
+        {
+            std::lock_guard lock(mutex);
+            if (retired) return false;
+            retired = true;
+        }
         available.notify_all();
+        work.notify_one();
         gfx::HostEglLayer::instance().cancel_swap(pacing);
+        // Drain before replacing the producer or destroying any driver object.
+        if (worker.joinable()) worker.join();
         return true;
     }
 
-    void release(uint32_t index) {
-        std::lock_guard lock(mutex);
-        acquired[index] = false;
-        available.notify_one();
+    uint64_t release(uint32_t index, VkResult result = VK_SUCCESS, bool queued = false) {
+        uint64_t depth;
+        {
+            std::lock_guard lock(mutex);
+            if (error == VK_SUCCESS) error = result;
+            slots[index] = State::Available;
+            depth = submitted - completed;
+            if (queued) ++completed;
+        }
+        available.notify_all();
+        return depth;
     }
+
+    VkResult drain(VkQueue queue = VK_NULL_HANDLE) {
+        std::unique_lock lock(mutex);
+        // Snapshot the last matching submission. Later presents on other
+        // queues must not extend the wait indefinitely.
+        uint64_t end = submitted;
+        while (end > completed && queue && fifo[(end - 1) % fifo.size()].queue != queue) --end;
+        available.wait(lock, [&] { return completed >= end; });
+        return error;
+    }
+
+    VkResult publish(SwapchainImages::Frame frame, const char* fallback);
+    VkResult present(const Queue& q, uint32_t index, uint32_t count, const VkSemaphore* waits);
+    void run();
 };
+
+VkResult Chain::publish(SwapchainImages::Frame frame, const char* fallback) {
+    auto status = check_size();
+    if (status != VK_SUCCESS) return status;
+    auto& registry = gfx::HostSurfaceRegistry::instance();
+    const auto id = surface->id;
+    const bool staged = fallback && frame;
+    const auto [w, h] = extent;
+    bool published = frame
+        ? registry.publish_buffer(id, std::move(frame), images.opaque(), gfx::BufferProducer::Vulkan)
+        : registry.publish_rgba(id, images.pixels(), w, h, w * 4);
+    if (!published) return VK_ERROR_SURFACE_LOST_KHR;
+    if (fallback) registry.record_vulkan_readback(staged, fallback);
+    return VK_SUCCESS;
+}
+
+VkResult Chain::present(const Queue& q, uint32_t index, uint32_t count, const VkSemaphore* waits) {
+    std::lock_guard submit(transfer);
+    VkResult previous;
+    {
+        std::lock_guard lock(mutex);
+        if (index >= slots.size() || slots[index] != State::Acquired)
+            return VK_ERROR_OUT_OF_DATE_KHR;
+        slots[index] = State::Pending;
+        previous = retired ? VK_ERROR_OUT_OF_DATE_KHR : error;
+    }
+    // A resized window still consumes the batch's binary semaphore waits.
+    auto& registry = gfx::HostSurfaceRegistry::instance();
+    auto* fallback = registry.layer_fallback(surface->id, gfx::BufferProducer::Vulkan);
+    SwapchainImages::Frame frame;
+    auto status = images.submit(q.handle, q.family, index, count, waits, !fallback, frame);
+    if (status != VK_SUCCESS) {
+        release(index);
+        return status;
+    }
+    if (frame && !inline_only && previous == VK_SUCCESS) {
+        if (!worker.joinable()) {
+            try {
+                worker = std::thread(&Chain::run, this);
+            } catch (const std::system_error&) {
+                inline_only = true;
+                std::fprintf(stderr, "[Artlet][Vulkan] using inline presentation\n");
+            }
+        }
+        if (worker.joinable()) {
+            status = check_size();
+            {
+                std::lock_guard lock(mutex);
+                fifo[submitted++ % fifo.size()] = {q.handle, index, std::move(frame)};
+                if (status == VK_SUCCESS) status = error;
+            }
+            work.notify_one();
+            return status;
+        }
+    }
+
+    // CPU readback and native-window hooks retain their calling thread.
+    // An export failure must not let a staged frame overtake a GPU frame.
+    status = images.complete(index, !fallback, frame);
+    if (status == VK_SUCCESS) status = previous;
+    if (status == VK_SUCCESS) status = drain();
+    if (status == VK_SUCCESS)
+        status = publish(std::move(frame), fallback ? fallback : images.export_fallback());
+    release(index, status);
+    return status;
+}
+
+void Chain::run() {
+    // The SurfaceView invalidation hook calls into ART on every frame.
+    auto* vm = static_cast<JavaVM*>(ndk_host_java_vm());
+    JNIEnv* env = nullptr;
+    char name[] = "VulkanPresent";
+    JavaVMAttachArgs args{JNI_VERSION_1_6, name, nullptr};
+    const bool attached = vm &&
+        vm->AttachCurrentThreadAsDaemon(reinterpret_cast<void**>(&env), &args) == JNI_OK;
+    using Clock = std::chrono::steady_clock;
+    const bool trace = trace_vulkan();
+    uint64_t peak = 0;
+    std::chrono::nanoseconds elapsed{};
+    for (;;) {
+        Present* task;
+        VkResult status;
+        {
+            std::unique_lock lock(mutex);
+            work.wait(lock, [&] { return retired || submitted != completed; });
+            if (submitted == completed) break;
+            // The slot stays Pending, so no producer can wrap the ring onto
+            // this entry. Its queue remains visible to vkQueueWaitIdle.
+            task = &fifo[completed % fifo.size()];
+            status = error;
+        }
+        const auto start = trace ? Clock::now() : Clock::time_point{};
+        auto result = images.complete(task->index, true, task->frame);
+        if (trace) elapsed += Clock::now() - start;
+        if (result == VK_SUCCESS && status == VK_SUCCESS)
+            result = publish(std::move(task->frame), nullptr);
+        task->frame.reset();
+        auto depth = release(task->index, result, true);
+        if (!trace) continue;
+        peak = std::max(peak, depth);
+        if (completed % 240 == 0) {
+            std::fprintf(stderr, "[Artlet][Vulkan] async frames=%llu peak=%llu completion_us=%lld\n",
+                         static_cast<unsigned long long>(completed),
+                         static_cast<unsigned long long>(peak),
+                         static_cast<long long>(elapsed.count() / 240000));
+            peak = 0;
+            elapsed = {};
+        }
+    }
+    if (attached) vm->DetachCurrentThread();
+}
 
 // Object ownership is independent of the registry lock. Never hold it across
 // driver waits, ANativeWindow release or a callback into the compositor.
 struct Objects {
     std::mutex mutex;
+    bool stopping = false;
     std::unordered_map<VkSurfaceKHR, std::shared_ptr<Surface>> surfaces;
     std::unordered_map<VkSwapchainKHR, std::shared_ptr<Chain>> chains;
     std::unordered_map<VkDevice, std::shared_ptr<Device>> devices;
@@ -139,6 +306,14 @@ std::shared_ptr<Queue> queue_for(VkQueue handle) {
     return objects().get(objects().queues, handle);
 }
 
+std::vector<std::shared_ptr<Chain>> chains_for(VkDevice device) {
+    std::vector<std::shared_ptr<Chain>> pending;
+    std::lock_guard lock(objects().mutex);
+    for (const auto& [_, chain] : objects().chains)
+        if (!device || chain->device == device) pending.push_back(chain);
+    return pending;
+}
+
 std::vector<VkQueueFamilyProperties> families(VkPhysicalDevice gpu) {
     uint32_t count = 0;
     driver().vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
@@ -162,6 +337,14 @@ bool valid_surface(VkSurfaceKHR surface) {
 }
 
 }  // namespace
+
+void shutdown_presenters() {
+    {
+        std::lock_guard lock(objects().mutex);
+        objects().stopping = true;
+    }
+    for (const auto& chain : chains_for(VK_NULL_HANDLE)) chain->retire();
+}
 
 void add_device(VkPhysicalDevice gpu,
                 VkDevice device,
@@ -199,6 +382,8 @@ void add_device(VkPhysicalDevice gpu,
 
 void remove_device(VkDevice device) {
     auto& registry = objects();
+    for (const auto& chain : chains_for(device))
+        vkDestroySwapchainKHR(device, reinterpret_cast<VkSwapchainKHR>(chain.get()), nullptr);
     std::lock_guard lock(registry.mutex);
     std::erase_if(registry.queues,
                   [device](const auto& pair) { return pair.second->device == device; });
@@ -228,8 +413,14 @@ vkQueueBindSparse(VkQueue queue, uint32_t count, const VkBindSparseInfo* binds, 
 VkResult vkQueueWaitIdle(VkQueue queue) {
     auto q = queue_for(queue);
     if (!q) return VK_ERROR_DEVICE_LOST;
-    std::lock_guard lock(q->mutex);
-    return driver().vkQueueWaitIdle(queue);
+    VkResult status;
+    {
+        std::lock_guard lock(q->mutex);
+        status = driver().vkQueueWaitIdle(queue);
+    }
+    if (status == VK_SUCCESS)
+        for (const auto& chain : chains_for(q->device)) chain->drain(queue);
+    return status;
 }
 
 VkResult vkDeviceWaitIdle(VkDevice device) {
@@ -237,7 +428,11 @@ VkResult vkDeviceWaitIdle(VkDevice device) {
     if (!state) return VK_ERROR_DEVICE_LOST;
     std::unique_lock<std::mutex> lock;
     if (state->signal) lock = std::unique_lock(state->signal->mutex);
-    return driver().vkDeviceWaitIdle(device);
+    auto status = driver().vkDeviceWaitIdle(device);
+    if (lock.owns_lock()) lock.unlock();
+    if (status == VK_SUCCESS)
+        for (const auto& chain : chains_for(device)) chain->drain();
+    return status;
 }
 
 VkResult vkCreateAndroidSurfaceKHR(VkInstance instance,
@@ -406,9 +601,10 @@ VkResult vkCreateSwapchainKHR(VkDevice device,
         return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
     status = chain->images.create(*info, state->export_images);
     if (status != VK_SUCCESS) return status;
-    *out = reinterpret_cast<VkSwapchainKHR>(chain.get());
     {
         std::lock_guard lock(objects().mutex);
+        if (objects().stopping) return VK_ERROR_DEVICE_LOST;
+        *out = reinterpret_cast<VkSwapchainKHR>(chain.get());
         objects().chains.emplace(*out, chain);
     }
     VkPhysicalDeviceProperties props{};
@@ -426,7 +622,7 @@ void vkDestroySwapchainKHR(VkDevice device,
                            const VkAllocationCallbacks*) {
     auto chain = chain_for(swapchain);
     if (!chain || chain->device != device) return;
-    chain->retire();
+    chain->disconnect();
     std::lock_guard lock(objects().mutex);
     objects().chains.erase(swapchain);
 }
@@ -450,9 +646,11 @@ VkResult vkAcquireNextImageKHR(VkDevice device,
     auto status = chain->check_size();
     if (status != VK_SUCCESS) return status;
     std::unique_lock lock(chain->mutex);
+    using State = Chain::State;
     auto ready = [&] {
-        return chain->retired || std::find(chain->acquired.begin(), chain->acquired.end(), false) !=
-                                     chain->acquired.end();
+        return chain->retired || chain->error != VK_SUCCESS ||
+               std::find(chain->slots.begin(), chain->slots.end(), State::Available) !=
+                   chain->slots.end();
     };
     if (!ready()) {
         if (!timeout) return VK_NOT_READY;
@@ -464,11 +662,12 @@ VkResult vkAcquireNextImageKHR(VkDevice device,
             return VK_TIMEOUT;
     }
     if (chain->retired) return VK_ERROR_OUT_OF_DATE_KHR;
-    while (chain->acquired[chain->next])
-        chain->next = (chain->next + 1) % chain->acquired.size();
+    if (chain->error != VK_SUCCESS) return chain->error;
+    while (chain->slots[chain->next] != State::Available)
+        chain->next = (chain->next + 1) % chain->slots.size();
     uint32_t index = chain->next;
-    chain->next = (index + 1) % chain->acquired.size();
-    chain->acquired[index] = true;
+    chain->next = (index + 1) % chain->slots.size();
+    chain->slots[index] = State::Acquired;
     lock.unlock();
 
     // The previous presentation completed before release(). An empty queue
@@ -510,47 +709,14 @@ VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
         auto chain = chain_for(info->pSwapchains[i]);
         auto index = info->pImageIndices[i];
         if (!chain || chain->device != q->device) return VK_ERROR_OUT_OF_DATE_KHR;
-        {
-            std::lock_guard lock(chain->mutex);
-            if (index >= chain->acquired.size() || !chain->acquired[index])
-                return VK_ERROR_OUT_OF_DATE_KHR;
-        }
         // The first copy waits on the entire batch. Later copies are ordered
         // on the same queue. Consume waits even when a window has resized.
-        std::lock_guard transfer(chain->transfer);
-        VkResult status;
-        auto& registry = gfx::HostSurfaceRegistry::instance();
-        const auto id = chain->surface->id;
-        const auto* fallback = registry.layer_fallback(id, gfx::BufferProducer::Vulkan);
-        std::shared_ptr<gfx::ahb::Buffer> frame;
-        {
-            std::lock_guard lock(q->mutex);
-            status = chain->images.present(queue, q->family, index, wait_count,
-                                            info->pWaitSemaphores, !fallback, frame);
-        }
+        auto status = chain->present(*q, index, wait_count, info->pWaitSemaphores);
         wait_count = 0;
-        if (status != VK_SUCCESS) {
-            chain->release(index);
-            return status;
-        }
-        status = chain->check_size();
-        if (status == VK_SUCCESS) {
-            auto [w, h] = chain->extent;
-            if (!fallback) fallback = chain->images.export_fallback();
-            const bool staged = fallback && frame;
-            bool published = frame
-                ? registry.publish_buffer(id, std::move(frame), chain->images.opaque(),
-                                          gfx::BufferProducer::Vulkan)
-                : registry.publish_rgba(id, chain->images.pixels(), w, h, w * 4);
-            if (!published) {
-                status = VK_ERROR_SURFACE_LOST_KHR;
-            } else {
-                if (fallback) registry.record_vulkan_readback(staged, fallback);
-                if (!pacing) pacing = chain->pacing;
-            }
-        }
-        chain->release(index);
+        if (status == VK_SUCCESS && !pacing) pacing = chain->pacing;
         if (info->pResults) info->pResults[i] = status;
+        if (status != VK_SUCCESS && status != VK_ERROR_SURFACE_LOST_KHR &&
+            status != VK_ERROR_OUT_OF_DATE_KHR) return status;
         if (status == VK_ERROR_SURFACE_LOST_KHR || result == VK_SUCCESS) result = status;
     }
     if (pacing) gfx::HostEglLayer::instance().pace_swap(*pacing, 1);

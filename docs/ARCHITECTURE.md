@@ -209,14 +209,21 @@ Apple Silicon, MoltenVK exports a [Metal texture](https://docs.vulkan.org/refpag
 to ANGLE. Both paths wrap the resulting EGLImage in an internal `AHardwareBuffer`.
 
 One GPU copy or channel-swizzling blit separates the layer snapshot from the
-reusable swapchain image. The presenter waits for the submission fence before
-publishing the snapshot and releasing the swapchain slot. The HWUI display
-list retains the buffer and binds a texture on RenderThread at the existing
-child layer position. The layer keeps its crop, rounded corners, alpha and
-stacking order. The EGLImage owns the backing storage across swapchain teardown.
+reusable swapchain image. Each slot has a fence and a command pool for its
+present queue family. The guest submits the copy under the queue lock, then
+continues with normal FIFO pacing. A worker per active GPU swapchain waits
+for copies in submission order, publishes each completed snapshot and returns
+its slot to acquire. The swapchain image count bounds the number of pending
+copies. A delayed surface or driver error is reported on the next acquire or
+present. Retirement drains the FIFO before a new producer can take over.
+The HWUI display list retains the buffer and binds a texture on RenderThread
+at the existing child layer position. The layer keeps its crop, rounded
+corners, alpha and stacking order. The EGLImage owns the backing storage
+across swapchain teardown.
 
 If export is unavailable, the same submission copies into a mapped staging
-buffer. The drawable can sample a CPU-backed snapshot without a Java pixel
+buffer. The producer completes that copy inline and drains earlier snapshots
+before publishing. The drawable can sample a CPU-backed snapshot without a Java pixel
 array or Bitmap conversion. A software renderer or older runtime pack uses
 the existing RGBA surface callback. Output from HWUI to SDL is negotiated
 separately from the guest-to-HWUI transfer.

@@ -173,9 +173,11 @@ unadvertised.
 - FIFO swapchains support 2–4 single-layer RGBA8 or BGRA8 images. The GPU
   renderer can composite SurfaceView layers through an internal `AHardwareBuffer`
   on Linux with linear DMA-BUF export and EGL import, or on macOS with Metal
-  texture export and ANGLE Metal. Presentation still waits for one GPU copy
-  or blit. BGRA8 sRGB, unsupported formats or drivers, CPU rendering and older
-  runtime packs use readback.
+  texture export and ANGLE Metal. A presentation worker waits for the GPU
+  copy or blit and releases the image after publishing its snapshot. Guests
+  can render into other swapchain images concurrently. BGRA8 sRGB, unsupported
+  formats or drivers, CPU rendering and older runtime packs use synchronous
+  readback.
 - In `artlet ctl status`, check `graphics.vulkanSharedFrames` and
   `graphics.gpuBufferDraws` for GPU publication and HWUI sampling.
   `vulkanReadbacks` counts staged presentations. `rasterBufferDraws` counts

@@ -81,14 +81,23 @@ SwapchainImages::SwapchainImages(VkDevice device, VkPhysicalDevice gpu)
 }
 
 SwapchainImages::~SwapchainImages() {
+    destroy();
+}
+
+void SwapchainImages::destroy() {
+    if (!device_) return;
     const auto& vk = driver();
-    if (pool_) vk.vkDestroyCommandPool(device_, pool_, nullptr);
-    if (fence_) vk.vkDestroyFence(device_, fence_, nullptr);
+    for (auto& copy : copies_) {
+        if (copy.pool) vk.vkDestroyCommandPool(device_, copy.pool, nullptr);
+        if (copy.fence) vk.vkDestroyFence(device_, copy.fence, nullptr);
+    }
+    copies_.clear();
     destroy_staging();
     for (auto image : images_)
         if (image) vk.vkDestroyImage(device_, image, nullptr);
     for (auto mem : backing_)
         if (mem) vk.vkFreeMemory(device_, mem, nullptr);
+    device_ = VK_NULL_HANDLE;
 }
 
 VkResult SwapchainImages::allocate(const VkMemoryRequirements& requirements,
@@ -149,7 +158,11 @@ VkResult SwapchainImages::create(const VkSwapchainCreateInfoKHR& info, bool expo
 
     VkFenceCreateInfo fence{};
     fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    return vk.vkCreateFence(device_, &fence, nullptr, &fence_);
+    for (auto& copy : copies_) {
+        auto status = vk.vkCreateFence(device_, &fence, nullptr, &copy.fence);
+        if (status != VK_SUCCESS) return status;
+    }
+    return VK_SUCCESS;
 }
 
 void SwapchainImages::destroy_staging() {
@@ -187,29 +200,32 @@ VkResult SwapchainImages::enumerate_images(uint32_t* count, VkImage* out) const 
 
 VkResult SwapchainImages::record(uint32_t family, uint32_t index, VkImage target) {
     const auto& vk = driver();
-    if (family_ != family) {
-        if (pool_) vk.vkDestroyCommandPool(device_, pool_, nullptr);
-        pool_ = VK_NULL_HANDLE;
-        family_ = VK_QUEUE_FAMILY_IGNORED;
-        std::fill(copies_.begin(), copies_.end(), VK_NULL_HANDLE);
-        export_copy_ = VK_NULL_HANDLE;
+    // Other images can still be executing on a different queue family.
+    auto& copy = copies_[index];
+    if (copy.family != family) {
+        if (copy.pool) vk.vkDestroyCommandPool(device_, copy.pool, nullptr);
+        copy.pool = VK_NULL_HANDLE;
+        copy.family = VK_QUEUE_FAMILY_IGNORED;
+        copy.command = VK_NULL_HANDLE;
+        copy.staging_recorded = false;
         VkCommandPoolCreateInfo pool{};
         pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         pool.queueFamilyIndex = family;
         pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        auto status = vk.vkCreateCommandPool(device_, &pool, nullptr, &pool_);
+        auto status = vk.vkCreateCommandPool(device_, &pool, nullptr, &copy.pool);
         if (status != VK_SUCCESS) return status;
-        family_ = family;
+        copy.family = family;
     }
     // Staging destinations are fixed and their commands can be replayed.
     // Exported destinations change with every presentation.
-    if (!target && copies_[index]) return VK_SUCCESS;
-    auto cmd = target ? export_copy_ : VK_NULL_HANDLE;
+    if (!target && copy.staging_recorded) return VK_SUCCESS;
+    copy.staging_recorded = false;
+    auto& cmd = copy.command;
     VkResult status;
     if (!cmd) {
         VkCommandBufferAllocateInfo alloc{};
         alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        alloc.commandPool = pool_;
+        alloc.commandPool = copy.pool;
         alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         alloc.commandBufferCount = 1;
         status = vk.vkAllocateCommandBuffers(device_, &alloc, &cmd);
@@ -278,23 +294,24 @@ VkResult SwapchainImages::record(uint32_t family, uint32_t index, VkImage target
                             target ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_HOST_BIT,
                             0, target ? 0 : 1, &host, 0, nullptr, target ? 2 : 1, barriers);
     status = vk.vkEndCommandBuffer(cmd);
-    if (status == VK_SUCCESS) {
-        if (target) export_copy_ = cmd;
-        else copies_[index] = cmd;
-    }
+    copy.staging_recorded = status == VK_SUCCESS && !target;
     return status;
 }
 
-VkResult SwapchainImages::present(VkQueue queue, uint32_t family, uint32_t index,
-                                  uint32_t wait_count, const VkSemaphore* waits, bool layer,
-                                  Frame& frame) {
+VkResult SwapchainImages::submit(VkQueue queue, uint32_t family, uint32_t index,
+                                 uint32_t wait_count, const VkSemaphore* waits, bool layer,
+                                 Frame& frame) {
     const auto& vk = driver();
-    Export dst{device_};
+    auto& copy = copies_[index];
+    std::unique_ptr<Export> dst;
     // Negotiate before submitting. A failed import must not consume a binary
     // semaphore twice or require the guest to submit another frame.
     if (layer && !export_fallback_) {
-        frame = export_image(dst);
+        dst = std::make_unique<Export>();
+        dst->device = device_;
+        frame = export_image(*dst);
         if (!frame) {
+            dst.reset();
             export_fallback_ = "image_export_failed";
             std::fprintf(stderr, "[Artlet][Vulkan] image export unavailable, using staging\n");
         }
@@ -306,9 +323,9 @@ VkResult SwapchainImages::present(VkQueue queue, uint32_t family, uint32_t index
             return status;
         }
     }
-    auto status = record(family, index, frame ? dst.image : VK_NULL_HANDLE);
+    auto status = record(family, index, dst ? dst->image : VK_NULL_HANDLE);
     if (status != VK_SUCCESS) return status;
-    status = vk.vkResetFences(device_, 1, &fence_);
+    status = vk.vkResetFences(device_, 1, &copy.fence);
     if (status != VK_SUCCESS) return status;
     std::vector<VkPipelineStageFlags> stages(wait_count, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     VkSubmitInfo submit{};
@@ -317,14 +334,27 @@ VkResult SwapchainImages::present(VkQueue queue, uint32_t family, uint32_t index
     submit.pWaitSemaphores = waits;
     submit.pWaitDstStageMask = stages.data();
     submit.commandBufferCount = 1;
-    submit.pCommandBuffers = frame ? &export_copy_ : &copies_[index];
-    status = vk.vkQueueSubmit(queue, 1, &submit, fence_);
-    if (status != VK_SUCCESS) return status;
-    status = vk.vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+    submit.pCommandBuffers = &copy.command;
+    // Use the same short queue lock as guest submissions and acquire signals.
+    status = vkQueueSubmit(queue, 1, &submit, copy.fence);
+    if (status == VK_SUCCESS) copy.target = std::move(dst);
+    return status;
+}
+
+VkResult SwapchainImages::complete(uint32_t index, bool layer, Frame& frame) {
+    const auto& vk = driver();
+    auto& copy = copies_[index];
+    VkResult status;
+    do {
+        status = vk.vkWaitForFences(device_, 1, &copy.fence, VK_TRUE, UINT64_MAX);
+    } while (status == VK_TIMEOUT);
     if (status != VK_SUCCESS) return status;
     // The fence covers the guest waits, copy and release. The imported EGL
     // image now owns its storage independently of this queue and device.
-    if (frame) return VK_SUCCESS;
+    if (frame) {
+        copy.target.reset();
+        return VK_SUCCESS;
+    }
     VkMappedMemoryRange range{};
     range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
     range.memory = memory_;
