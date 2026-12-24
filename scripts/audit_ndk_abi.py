@@ -78,6 +78,8 @@ def extract_shared_abi_symbols(root: Path) -> set[str]:
 
     vk_commands = registration_source(root / "src/guest/ndk/vulkan_commands.inc")
     syms.update(re.findall(r"^ARTLET_VK\(\w+,\s*\w+,\s*(vk\w+)\)", vk_commands, re.M))
+    for name in re.findall(r"^ARTLET_VK_PROMOTED\(\w+,\s*\w+,\s*(vk\w+),", vk_commands, re.M):
+        syms.update((name, name + "KHR"))
 
     # 1. arm64_zlib.hpp (STREAM, DIRECT, add("..."))
     zlib_txt = registration_source(root / "src/guest/abi/arm64_zlib.hpp")

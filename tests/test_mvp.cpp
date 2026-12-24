@@ -52,6 +52,7 @@ void test_vulkan_capabilities() {
         VkPhysicalDeviceType type;
         VkPhysicalDeviceFeatures features{};
         VkQueueFlags queues = VK_QUEUE_GRAPHICS_BIT;
+        uint32_t version = VK_API_VERSION_1_1;
     };
     static std::vector<Device> devices;
     guest::vk::Driver vk;
@@ -73,7 +74,7 @@ void test_vulkan_capabilities() {
         };
     vk.vkGetPhysicalDeviceProperties = [](VkPhysicalDevice gpu, VkPhysicalDeviceProperties* out) {
         out->deviceType = reinterpret_cast<Device*>(gpu)->type;
-        out->apiVersion = VK_API_VERSION_1_1;
+        out->apiVersion = reinterpret_cast<Device*>(gpu)->version;
     };
     vk.vkGetPhysicalDeviceFeatures = [](VkPhysicalDevice gpu, VkPhysicalDeviceFeatures* out) {
         *out = reinterpret_cast<Device*>(gpu)->features;
@@ -101,6 +102,10 @@ void test_vulkan_capabilities() {
     caps = inspect();
     ARTLET_CHECK(caps.hardware_level == 1 && caps.api_version == VK_API_VERSION_1_0);
     ARTLET_CHECK(std::string_view(caps.type) == "discrete");
+    vk.api_version = VK_API_VERSION_1_1;
+    ARTLET_CHECK(inspect().api_version == VK_API_VERSION_1_1);
+    devices[1].version = VK_API_VERSION_1_0;
+    ARTLET_CHECK(inspect().api_version == VK_API_VERSION_1_0);
     ARTLET_CHECK(!gfx::probed_vulkan_capabilities());
 }
 

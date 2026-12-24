@@ -19,10 +19,7 @@ namespace artlet::guest::vk {
 // to the desktop loader, even if it happens to export the same symbols.
 struct Driver {
     const char* error = "loader_unavailable";
-#if defined(__linux__)
-    PFN_vkGetPhysicalDeviceImageFormatProperties2 image_format = nullptr;
-    PFN_vkGetPhysicalDeviceFormatProperties2 format = nullptr;
-#endif
+    uint32_t api_version = VK_API_VERSION_1_0;
 #define ARTLET_VK_Core(name) PFN_##name name = nullptr;
 #define ARTLET_VK_Bridge(name) ARTLET_VK_Core(name)
 #define ARTLET_VK_Local(name)
@@ -61,12 +58,18 @@ VkResult enumerate(uint32_t* count, T* out, const T* items, uint32_t size) {
     return *count < size ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
+struct Enabled {
+    uint32_t version = 0;
+    uint64_t extensions = 0;
+};
+
 void add_device(VkPhysicalDevice gpu,
                 VkDevice device,
                 const VkDeviceCreateInfo& info,
-                bool swapchain);
+                Enabled enabled,
+                bool export_images);
 void remove_device(VkDevice device);
-bool has_swapchain(VkDevice device);
+Enabled device_enabled(VkDevice device);
 bool has_android_surface(VkInstance instance);
 
 }  // namespace artlet::guest::vk

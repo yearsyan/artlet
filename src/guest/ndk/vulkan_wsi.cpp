@@ -1,4 +1,5 @@
 #include "guest/ndk/vulkan_transfer.hpp"
+#include "guest/ndk/vulkan_extensions.hpp"
 
 #include "graphics/host_egl.hpp"
 #include "graphics/host_surface_registry.hpp"
@@ -49,7 +50,7 @@ struct Queue {
 
 struct Device {
     VkPhysicalDevice gpu;
-    bool swapchain;
+    Enabled enabled;
     bool export_images;
     std::shared_ptr<Queue> signal;
 };
@@ -165,11 +166,12 @@ bool valid_surface(VkSurfaceKHR surface) {
 void add_device(VkPhysicalDevice gpu,
                 VkDevice device,
                 const VkDeviceCreateInfo& info,
-                bool swapchain) {
+                Enabled enabled,
+                bool export_images) {
     auto state = std::make_shared<Device>();
     state->gpu = gpu;
-    state->swapchain = swapchain;
-    state->export_images = info.enabledExtensionCount != 0;
+    state->enabled = enabled;
+    state->export_images = export_images;
     auto props = families(gpu);
     auto& registry = objects();
     for (uint32_t i = 0; i < info.queueCreateInfoCount; ++i) {
@@ -179,8 +181,14 @@ void add_device(VkPhysicalDevice gpu,
             queue->device = device;
             queue->family = q.queueFamilyIndex;
             queue->graphics = props[queue->family].queueFlags & VK_QUEUE_GRAPHICS_BIT;
-            driver().vkGetDeviceQueue(device, queue->family, j, &queue->handle);
-            if (!state->signal && queue->graphics) state->signal = queue;
+            if (q.flags) {
+                VkDeviceQueueInfo2 query{VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2, nullptr,
+                                         q.flags, queue->family, j};
+                driver().vkGetDeviceQueue2(device, &query, &queue->handle);
+            } else {
+                driver().vkGetDeviceQueue(device, queue->family, j, &queue->handle);
+            }
+            if (!state->signal && queue->graphics && !q.flags) state->signal = queue;
             std::lock_guard lock(registry.mutex);
             registry.queues.emplace(queue->handle, queue);
         }
@@ -197,9 +205,9 @@ void remove_device(VkDevice device) {
     registry.devices.erase(device);
 }
 
-bool has_swapchain(VkDevice device) {
+Enabled device_enabled(VkDevice device) {
     auto state = device_for(device);
-    return state && state->swapchain;
+    return state ? state->enabled : Enabled{};
 }
 
 VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
@@ -312,16 +320,64 @@ VkResult vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice,
     return enumerate(count, out, modes, std::size(modes));
 }
 
+VkResult vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice gpu,
+        const VkPhysicalDeviceSurfaceInfo2KHR* info, VkSurfaceCapabilities2KHR* out) {
+    if (!info || !out) return VK_ERROR_INITIALIZATION_FAILED;
+    return vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, info->surface, &out->surfaceCapabilities);
+}
+
+VkResult vkGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice gpu,
+        const VkPhysicalDeviceSurfaceInfo2KHR* info, uint32_t* count, VkSurfaceFormat2KHR* out) {
+    if (!info || !count) return VK_ERROR_INITIALIZATION_FAILED;
+    VkSurfaceFormatKHR tmp[std::size(formats)];
+    auto result = vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, info->surface, count, out ? tmp : nullptr);
+    if (out && (result == VK_SUCCESS || result == VK_INCOMPLETE))
+        for (uint32_t i = 0; i < *count; ++i) out[i].surfaceFormat = tmp[i];
+    return result;
+}
+
+VkResult vkGetPhysicalDevicePresentRectanglesKHR(VkPhysicalDevice, VkSurfaceKHR surface,
+                                                 uint32_t* count, VkRect2D* out) {
+    auto target = surface_for(surface);
+    VkRect2D rect{};
+    if (!target || !target->size(rect.extent)) return VK_ERROR_SURFACE_LOST_KHR;
+    return enumerate(count, out, &rect, 1);
+}
+
+VkResult vkGetDeviceGroupPresentCapabilitiesKHR(VkDevice device,
+                                                VkDeviceGroupPresentCapabilitiesKHR* out) {
+    if (!device_for(device)) return VK_ERROR_DEVICE_LOST;
+    std::fill_n(out->presentMask, VK_MAX_DEVICE_GROUP_SIZE, 0);
+    out->presentMask[0] = 1;
+    out->modes = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR;
+    return VK_SUCCESS;
+}
+
+VkResult vkGetDeviceGroupSurfacePresentModesKHR(VkDevice device, VkSurfaceKHR surface,
+                                                VkDeviceGroupPresentModeFlagsKHR* out) {
+    if (!device_for(device)) return VK_ERROR_DEVICE_LOST;
+    if (!valid_surface(surface)) return VK_ERROR_SURFACE_LOST_KHR;
+    *out = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR;
+    return VK_SUCCESS;
+}
+
 VkResult vkCreateSwapchainKHR(VkDevice device,
                               const VkSwapchainCreateInfoKHR* info,
                               const VkAllocationCallbacks*,
                               VkSwapchainKHR* out) {
     auto state = device_for(device);
-    if (!state || !state->swapchain || !state->signal || !info || !out)
+    if (!state || !(state->enabled.extensions & Swapchain) || !state->signal || !info || !out)
         return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     auto surface = surface_for(info->surface);
     if (!surface) return VK_ERROR_SURFACE_LOST_KHR;
+    if (info->flags) return VK_ERROR_FEATURE_NOT_PRESENT;
+    for (auto* p = static_cast<const VkBaseInStructure*>(info->pNext); p; p = p->pNext) {
+        if (p->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_SWAPCHAIN_CREATE_INFO_KHR ||
+            reinterpret_cast<const VkDeviceGroupSwapchainCreateInfoKHR*>(p)->modes !=
+                VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     auto previous = chain_for(info->oldSwapchain);
     if (info->oldSwapchain) {
         if (!previous || previous->device != device || previous->surface != surface)
@@ -429,9 +485,24 @@ VkResult vkAcquireNextImageKHR(VkDevice device,
     return status;
 }
 
+VkResult vkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR* info,
+                                uint32_t* out) {
+    if (!info || !out || info->deviceMask != 1) return VK_ERROR_INITIALIZATION_FAILED;
+    return vkAcquireNextImageKHR(device, info->swapchain, info->timeout,
+                                 info->semaphore, info->fence, out);
+}
+
 VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     auto q = queue_for(queue);
     if (!q || !q->graphics || !info) return VK_ERROR_DEVICE_LOST;
+    for (auto* p = static_cast<const VkBaseInStructure*>(info->pNext); p; p = p->pNext) {
+        if (p->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR) continue;
+        auto& group = *reinterpret_cast<const VkDeviceGroupPresentInfoKHR*>(p);
+        if (group.mode != VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR ||
+            group.swapchainCount != info->swapchainCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+        for (uint32_t i = 0; i < group.swapchainCount; ++i)
+            if (group.pDeviceMasks[i] != 1) return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     auto result = VK_SUCCESS;
     uint32_t wait_count = info->waitSemaphoreCount;
     std::shared_ptr<gfx::HostEglLayer::SwapState> pacing;
