@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <system_error>
 #include <vector>
 
 #include "platform/pal.hpp"
@@ -107,6 +108,63 @@ FrameTelemetry::FrameTelemetry() {
     }
 }
 
+FrameTelemetry::~FrameTelemetry() {
+    if (!visual_worker_.joinable()) return;
+    {
+        std::lock_guard lock(mu_);
+        stopping_ = true;
+    }
+    visual_ready_.notify_one();
+    visual_worker_.join();
+}
+
+void FrameTelemetry::set_fingerprint_locked(FrameSample& sample, uint64_t fingerprint) {
+    sample.fingerprint = fingerprint;
+    sample.visual_changed = !has_fingerprint_ || fingerprint != last_frame_fingerprint_;
+    last_frame_fingerprint_ = fingerprint;
+    has_fingerprint_ = true;
+    if (sample.visual_changed) ++frames_visual_changed_;
+}
+
+void FrameTelemetry::process_visual_jobs() {
+    for (;;) {
+        VisualJob job;
+        {
+            std::unique_lock lock(mu_);
+            visual_ready_.wait(lock, [&] { return stopping_ || !visual_jobs_.empty(); });
+            if (stopping_) return;
+            job = std::move(visual_jobs_.front());
+            visual_jobs_.pop_front();
+        }
+        // Wait on the producer fence and read the retained image without holding
+        // the telemetry mutex. A reset may start a new interval in the meantime.
+        const int64_t start = pal::host_monotonic_ns();
+        std::optional<uint64_t> fingerprint;
+        try {
+            fingerprint = job.read();
+        } catch (const std::exception&) {
+            // A failed diagnostic read must not stop rendering.
+        }
+        const int64_t elapsed = pal::host_monotonic_ns() - start;
+        std::lock_guard lock(mu_);
+        if (job.generation != reset_generation_) continue;
+        --visual_pending_;
+        if (!fingerprint || job.index < frame_ring_.total - frame_ring_.count) {
+            ++visual_skipped_;
+            continue;
+        }
+        auto& frame = frame_ring_.data[job.index % kFrameRingCapacity];
+        frame.fingerprint_ns = elapsed;
+        set_fingerprint_locked(frame, *fingerprint);
+        if (frame.visual_changed) stamp_inputs_locked(frame);
+        for (size_t i = sdl_ring_.count; i > 0; --i) {
+            auto& present = sdl_ring_.at_chronological(i - 1);
+            if (present.frame_id < frame.frame_id) break;
+            if (present.frame_id == frame.frame_id) present.visual_changed = frame.visual_changed;
+        }
+    }
+}
+
 void FrameTelemetry::set_enabled(bool enabled) {
     enabled_.store(enabled, std::memory_order_release);
     if (enabled) {
@@ -118,14 +176,17 @@ void FrameTelemetry::set_enabled(bool enabled) {
 }
 
 uint64_t FrameTelemetry::reset() {
+    std::deque<VisualJob> retired;
     std::lock_guard<std::mutex> lock(mu_);
     ++reset_generation_;
+    retired.swap(visual_jobs_);
+    visual_pending_ = visual_skipped_ = 0;
+    has_fingerprint_ = false;
     window_start_ns_ = pal::host_monotonic_ns();
     vsync_missed_slots_total_ = 0;
     vsync_late_latches_total_ = 0;
     vsync_anomalies_total_ = 0;
     frames_visual_changed_ = 0;
-    has_prev_frame_ = false;
     last_frame_fingerprint_ = 0;
     last_tree_hash_ = 0;
     frames_by_cause_.fill(0);
@@ -213,7 +274,8 @@ void FrameTelemetry::record_frame_commit(uint64_t frame_id,
                                          int64_t pixel_copy_ns,
                                          int64_t fingerprint_ns,
                                          int64_t lock_wait_ns,
-                                         int64_t commit_done_ns) {
+                                         int64_t commit_done_ns,
+                                         ReadFingerprint deferred) {
     if (!enabled()) return;
     std::lock_guard<std::mutex> lock(mu_);
 
@@ -241,14 +303,34 @@ void FrameTelemetry::record_frame_commit(uint64_t frame_id,
         pending_frame_.valid = false;
     }
 
-    const bool vis_changed = !has_prev_frame_ || (fingerprint != last_frame_fingerprint_);
-    const bool tr_changed = !has_prev_frame_ || (tree_hash != last_tree_hash_);
-    rec.visual_changed = vis_changed ? 1 : 0;
-    rec.tree_changed = tr_changed ? 1 : 0;
-    has_prev_frame_ = true;
-    last_frame_fingerprint_ = fingerprint;
-    last_tree_hash_ = tree_hash;
-    if (vis_changed) ++frames_visual_changed_;
+    // Keep mixed CPU/GPU commits ordered. Bound retained images even when
+    // a GPU fence stalls. A missing sample must not delay presentation.
+    if (!deferred && visual_pending_ == 0) {
+        set_fingerprint_locked(rec, fingerprint);
+    } else {
+        rec.fingerprint_ns = -1;
+        constexpr uint64_t kMaxPendingVisuals = 3;
+        if (!visual_worker_.joinable()) {
+            try {
+                visual_worker_ = std::thread(&FrameTelemetry::process_visual_jobs, this);
+            } catch (const std::system_error&) {
+                // Count a skipped sample if the host cannot start a worker.
+            }
+        }
+        if (visual_worker_.joinable() && visual_pending_ < kMaxPendingVisuals) {
+            if (!deferred) deferred = [fingerprint] { return fingerprint; };
+            visual_jobs_.push_back({reset_generation_, frame_ring_.total, std::move(deferred)});
+            ++visual_pending_;
+            visual_ready_.notify_one();
+        } else {
+            ++visual_skipped_;
+        }
+    }
+    // A timing-only commit carries no inspection. Compare actual snapshots.
+    if (tree_hash != 0) {
+        rec.tree_changed = last_tree_hash_ != 0 && tree_hash != last_tree_hash_;
+        last_tree_hash_ = tree_hash;
+    }
 
     if (rec.cause < frames_by_cause_.size()) {
         ++frames_by_cause_[rec.cause];
@@ -269,6 +351,13 @@ void FrameTelemetry::record_frame_commit(uint64_t frame_id,
     }
 
     frame_ring_.push(rec);
+    stamp_inputs_locked(rec);
+}
+
+void FrameTelemetry::stamp_inputs_locked(const FrameSample& frame) {
+    const auto committed_input_seq = frame.committed_input_seq;
+    const auto frame_id = frame.frame_id;
+    const auto commit_done_ns = frame.commit_done_ns;
 
     // Complete ALL open InputSamples covered by this commit (do not break on newly stamped
     // coalesced inputs; only stop when encountering an input that was ALREADY fully stamped).
@@ -277,7 +366,10 @@ void FrameTelemetry::record_frame_commit(uint64_t frame_id,
         for (size_t k = 0; k < lookback; ++k) {
             InputSample& in = input_ring_.at_chronological(input_ring_.count - 1 - k);
             if (in.input_seq == 0 || in.input_seq > committed_input_seq) continue;
-            const bool already_done = (in.first_commit_ns != 0 && in.first_visual_change_ns != 0);
+            // A delayed fingerprint may describe an earlier visual response
+            // than a tree change already seen by the commit thread.
+            const bool already_done = in.first_commit_ns != 0 && in.first_visual_change_ns != 0 &&
+                                      in.first_visual_change_ns <= commit_done_ns;
             if (already_done) {
                 break;
             }
@@ -285,7 +377,8 @@ void FrameTelemetry::record_frame_commit(uint64_t frame_id,
                 in.first_commit_ns = commit_done_ns;
                 in.first_commit_frame_id = frame_id;
             }
-            if (in.first_visual_change_ns == 0 && (vis_changed || tr_changed)) {
+            if ((in.first_visual_change_ns == 0 || in.first_visual_change_ns > commit_done_ns) &&
+                (frame.visual_changed || frame.tree_changed)) {
                 in.first_visual_change_ns = commit_done_ns;
                 in.first_visual_frame_id = frame_id;
             }
@@ -595,6 +688,8 @@ json::Value FrameTelemetry::build_stats_json(bool include_samples) const {
         fo["stored"] = static_cast<uint64_t>(frame_ring_.count);
         fo["overwritten"] = frame_ring_.overwritten;
         fo["visualChangedTotal"] = frames_visual_changed_;
+        fo["visualPending"] = visual_pending_;
+        fo["visualSkippedTotal"] = visual_skipped_;
         {
             json::Value::Object by_cause;
             for (size_t c = 0; c < frames_by_cause_.size(); ++c) {
@@ -756,6 +851,7 @@ json::Value FrameTelemetry::build_stats_json(bool include_samples) const {
             o["pixelCopyNs"] = f.pixel_copy_ns;
             o["fingerprintNs"] = f.fingerprint_ns;
             o["lockWaitNs"] = f.lock_wait_ns;
+            o["visualSampled"] = f.fingerprint_ns >= 0;
             o["visualChanged"] = (f.visual_changed != 0);
             o["inputSeq"] = f.committed_input_seq;
             fr_arr.emplace_back(std::move(o));

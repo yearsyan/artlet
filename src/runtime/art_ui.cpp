@@ -121,8 +121,9 @@ bool ArtRuntimeBackend::on_java_commit_frame(gfx::SharedFrame frame,
 
     std::vector<UiNode> parsed_nodes;
     if (!tree_json.empty()) parsed_nodes = parse_tree_json(tree_json);
-    const int64_t after_parse_ns = diag ? pal::host_monotonic_ns() : 0;
-    const uint64_t tree_hash = diag ? hash_string_fnv1a(tree_json) : 0;
+    const bool inspected = diag && !tree_json.empty();
+    const int64_t parse_ns = inspected ? pal::host_monotonic_ns() - commit_enter_ns : 0;
+    const uint64_t tree_hash = inspected ? hash_string_fnv1a(tree_json) : 0;
 
     uint64_t published_frame_id = 0;
     uint64_t published_root_gen = 0;
@@ -186,7 +187,7 @@ bool ArtRuntimeBackend::on_java_commit_frame(gfx::SharedFrame frame,
                                 tree_hash,
                                 gfx::RendererKindTag::Cpu,
                                 commit_enter_ns,
-                                after_parse_ns - commit_enter_ns,
+                                parse_ns,
                                 pixel_copy_ns,
                                 fp_ns,
                                 lock_wait_ns,
@@ -210,23 +211,35 @@ bool ArtRuntimeBackend::on_java_commit_rgba_frame(gfx::SharedFrame frame,
     const bool diag = tel.enabled();
     const int64_t commit_enter_ns = diag ? pal::host_monotonic_ns() : 0;
 
-    const uint8_t* rgba_pixels = diag ? frame.pixels() : nullptr;
-    if (!frame || (diag && !rgba_pixels) || width == 0 || height == 0 || stride_bytes != width * 4u ||
+    const bool defer_visual = diag && frame.is_metal();
+    const uint8_t* rgba_pixels = diag && !defer_visual ? frame.pixels() : nullptr;
+    if (!frame || (diag && !defer_visual && !rgba_pixels) ||
+        width == 0 || height == 0 || stride_bytes != width * 4u ||
         (frame.rgba && frame.rgba->size() != static_cast<size_t>(stride_bytes) * height)) {
         std::lock_guard<std::mutex> lock(mu_);
         ++commit_failures_;
         if (diag) tel.clear_pending_frame_timing();
         return false;
     }
+    const bool inspected = diag && !tree_json.empty();
+    const int64_t parse_start_ns = inspected ? pal::host_monotonic_ns() : 0;
     std::vector<UiNode> parsed_nodes;
     if (!tree_json.empty()) parsed_nodes = parse_tree_json(tree_json);
-    const int64_t after_parse_ns = diag ? pal::host_monotonic_ns() : 0;
-    // IDLE_STABLE samples the owned framebuffer on demand. Diagnostics
-    // need a fingerprint for every commit, even if nobody inspects that frame.
-    const uint64_t fingerprint = diag
+    const int64_t parse_ns = inspected ? pal::host_monotonic_ns() - parse_start_ns : 0;
+    // A Metal frame owns its IOSurface and readiness event. Presentation can
+    // use the event directly while diagnostics wait on a separate thread.
+    gfx::FrameTelemetry::ReadFingerprint deferred;
+    if (defer_visual) {
+        deferred = [frame, width, height, stride_bytes]() -> std::optional<uint64_t> {
+            const auto* pixels = frame.pixels();
+            if (!pixels) return std::nullopt;
+            return compute_rgba_fingerprint(pixels, width, height, stride_bytes);
+        };
+    }
+    const uint64_t fingerprint = rgba_pixels
         ? compute_rgba_fingerprint(rgba_pixels, width, height, stride_bytes) : 0;
     const int64_t after_fp_ns = diag ? pal::host_monotonic_ns() : 0;
-    const uint64_t tree_hash = diag ? hash_string_fnv1a(tree_json) : 0;
+    const uint64_t tree_hash = inspected ? hash_string_fnv1a(tree_json) : 0;
 
     uint64_t published_frame_id = 0;
     uint64_t published_input_seq = 0;
@@ -276,7 +289,7 @@ bool ArtRuntimeBackend::on_java_commit_rgba_frame(gfx::SharedFrame frame,
         published_pixels_ = std::move(frame);
         if (diag) pixel_copy_ns = pal::host_monotonic_ns() - px_start_ns;
         last_accepted_gpu_frame_ = surface_frame_number;
-        if (diag) last_frame_fingerprint_ = fingerprint;
+        if (rgba_pixels) last_frame_fingerprint_ = fingerprint;
         else last_frame_fingerprint_.reset();
         ++frame_id_;
         ++tree_version_;
@@ -301,11 +314,12 @@ bool ArtRuntimeBackend::on_java_commit_rgba_frame(gfx::SharedFrame frame,
                                 tree_hash,
                                 gfx::RendererKindTag::Gpu,
                                 commit_enter_ns,
-                                after_parse_ns - commit_enter_ns,
+                                parse_ns,
                                 pixel_copy_ns,
-                                after_fp_ns - after_parse_ns,
+                                after_fp_ns - commit_enter_ns - parse_ns,
                                 lock_wait_ns,
-                                commit_done_ns);
+                                commit_done_ns,
+                                std::move(deferred));
     }
     cv_.notify_all();
     notify_frame_committed(published_frame_id);
