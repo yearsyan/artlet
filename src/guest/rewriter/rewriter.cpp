@@ -75,6 +75,8 @@ struct Invocation {
     uint64_t x18 = 0;
     uint64_t saved = 0;
     UnalignedTrap trap{};
+    const Registers* interrupted = nullptr;
+    uintptr_t guest_pc = 0;
 };
 thread_local Invocation* current;
 
@@ -1280,7 +1282,10 @@ struct Rewriter::Impl {
                 if (kind == Exit::Call) regs.x[30] = pc + 4;
                 break;
             case Exit::Syscall:
+                inv.interrupted = &regs;
+                inv.guest_pc = pc;
                 regs.x[0] = syscall(regs.x[8], regs.x);
+                inv.interrupted = nullptr;
                 break;
             case Exit::ThreadPointer:
                 if ((op & 31) != 31) {
@@ -1302,8 +1307,12 @@ struct Rewriter::Impl {
             }
         }
         if (const Import* fn = imports.find(target)) {
+            inv.interrupted = &regs;
+            inv.guest_pc = regs.x[30];
             Arm64Signals::current().poll();
-            if (!(*fn)(regs, error)) return nullptr;
+            const bool ok = (*fn)(regs, error);
+            inv.interrupted = nullptr;
+            if (!ok) return nullptr;
             target = regs.x[30];
         }
         if (target == kReturn) return nullptr;
@@ -1708,11 +1717,18 @@ bool Rewriter::invoke(uintptr_t pc, const Arguments& args, Result* result, std::
     Impl::Running running(*impl_);
     uint32_t* entry = impl_->lookup(pc, *running.slot, error);
     if (!entry) return false;
-    Arm64Signals::current().attach(this, [](void* ctx, uintptr_t handler, unsigned sig, const void* info) {
+    Arm64Signals::current().attach(this, [](void* ctx, uintptr_t handler, unsigned sig,
+                                            const void* info, uint64_t mask) {
+        Arm64SignalContext interrupted{};
+        if (info && current && current->interrupted) {
+            const auto& r = *current->interrupted;
+            interrupted.capture(mask, r.x, r.guest_sp(), current->guest_pc, r.nzcv, r.q, r.fpsr, r.fpcr);
+            interrupted.x[18] = current->x18;
+        }
         Arguments a;
         a.x[0] = sig;
         a.x[1] = uintptr_t(info);
-        a.x[2] = 0;
+        a.x[2] = info ? uintptr_t(&interrupted) : 0;
         std::string why;
         if (!static_cast<Rewriter*>(ctx)->invoke(handler,a,nullptr,why))
             std::fprintf(stderr, "[signal] %s\n",why.c_str());

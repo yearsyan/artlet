@@ -15,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <thread>
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
@@ -352,6 +353,11 @@ struct GuestThreadContext::Callbacks final : public Dynarmic::A64::UserCallbacks
     }
 
     void ExceptionRaised(Dynarmic::A64::VAddr pc, Dynarmic::A64::Exception ex) override {
+        if (ex == Dynarmic::A64::Exception::WaitForEvent) {
+            // WFE is a hint. The guest rechecks its wait condition on return.
+            std::this_thread::yield();
+            return;
+        }
         if (ex == Dynarmic::A64::Exception::Yield || ex == Dynarmic::A64::Exception::SendEvent ||
             ex == Dynarmic::A64::Exception::SendEventLocal) {
             return;
@@ -575,8 +581,15 @@ void GuestThreadContext::restore_registers(const A64Registers& r) {
 }
 
 void GuestThreadContext::invoke_guest(uint64_t guest_pc, Aapcs64CallFrame& frame) {
-    Arm64Signals::current().attach(this, [](void* ctx, uintptr_t handler, unsigned sig, const void* info) {
-        static_cast<GuestThreadContext*>(ctx)->invoke_u64(handler, sig, uintptr_t(info), 0);
+    Arm64Signals::current().attach(this, [](void* ctx, uintptr_t handler, unsigned sig,
+                                            const void* info, uint64_t mask) {
+        auto* thread = static_cast<GuestThreadContext*>(ctx);
+        Arm64SignalContext interrupted{};
+        if (info) {
+            auto r = thread->snapshot_registers();
+            interrupted.capture(mask, r.x.data(), r.sp, r.pc, r.pstate, r.v.data(), r.fpsr, r.fpcr);
+        }
+        thread->invoke_u64(handler, sig, uintptr_t(info), info ? uintptr_t(&interrupted) : 0);
     });
     const A64Registers saved = snapshot_registers();
     const uint64_t prev_token = current_invoke_token_;

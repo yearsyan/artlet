@@ -469,6 +469,12 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
         // control transfers (including authenticated branches), and exceptions
         // must not pass through just because they decode on the host.
         if ((op & 0xfffffc1f) == 0xd503241f) continue;
+        // Guest wait loops recheck their condition after WFE. Use YIELD to
+        // avoid blocking on an event register shared with the host thread.
+        if (op == 0xd503205f) {
+            out.push_back(0xd503203f);
+            continue;
+        }
         const bool barrier = decoded->id == ARM64_INS_CLREX ||
                              decoded->id == ARM64_INS_DMB || decoded->id == ARM64_INS_DSB ||
                              decoded->id == ARM64_INS_ISB;

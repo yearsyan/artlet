@@ -229,7 +229,7 @@ static void targeted_signal() {
     std::thread receiver([&] {
         auto& signals = Arm64Signals::current();
         int delivered = 0;
-        signals.attach(&delivered, [](void* data, uintptr_t pc, unsigned n, const void*) {
+        signals.attach(&delivered, [](void* data, uintptr_t pc, unsigned n, const void*, uint64_t) {
             CHECK(pc == 0x1000 && n == sig);
             ++*static_cast<int*>(data);
             CHECK(!Arm64Signals::current().poll());

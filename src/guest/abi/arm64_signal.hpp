@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -67,6 +68,42 @@ inline int arm64_sigaltstack(const Arm64AltStack* set, Arm64AltStack* old) {
     return 0;
 }
 
+// Android LP64 ucontext_t, including the Linux sigcontext extension area.
+// SA_SIGINFO users (including conservative collectors) scan the interrupted
+// guest registers and stack. Do not pass them a host libc ucontext_t.
+struct Arm64SignalContext {
+    uint64_t flags, link;
+    Arm64AltStack stack;
+    uint64_t mask, mask_padding[15];
+    alignas(16) uint64_t fault_address;
+    uint64_t x[31], sp, pc, pstate;
+    struct alignas(16) Fpsimd {
+        uint32_t magic, size, fpsr, fpcr;
+        uint8_t v[32][16];
+    } fpsimd;
+    uint8_t reserved[4096 - sizeof(Fpsimd)];
+
+    void capture(uint64_t previous_mask, const uint64_t* regs, uint64_t guest_sp,
+                 uint64_t guest_pc, uint64_t state, const void* vectors,
+                 uint32_t fpsr, uint32_t fpcr) {
+        arm64_sigaltstack(nullptr, &stack);
+        mask = previous_mask;
+        std::memcpy(x, regs, sizeof(x));
+        sp = guest_sp;
+        pc = guest_pc;
+        pstate = state;
+        fpsimd.magic = 0x46508001; // FPSIMD_MAGIC
+        fpsimd.size = sizeof(Fpsimd);
+        fpsimd.fpsr = fpsr;
+        fpsimd.fpcr = fpcr;
+        std::memcpy(fpsimd.v, vectors, sizeof(fpsimd.v));
+    }
+};
+static_assert(offsetof(Arm64SignalContext, fault_address) == 176);
+static_assert(offsetof(Arm64SignalContext, sp) == 432);
+static_assert(offsetof(Arm64SignalContext, fpsimd) == 464);
+static_assert(sizeof(Arm64SignalContext) == 4560);
+
 inline int arm64_sigaction(unsigned sig, const Arm64Action* action, Arm64Action* old) {
     static std::mutex mu;
     static Arm64Action actions[65]{};
@@ -118,7 +155,7 @@ class Arm64Signals {
     std::atomic<uint64_t> pending{};
     std::condition_variable cv;
     uint64_t mask = 0;
-    using Dispatch = void (*)(void*, uintptr_t, unsigned, const void*);
+    using Dispatch = void (*)(void*, uintptr_t, unsigned, const void*, uint64_t);
     Dispatch dispatch = nullptr;
     void* context = nullptr;
 
@@ -291,7 +328,7 @@ public:
         mask |= action.mask;
         if (!(action.flags & 0x40000000)) mask |= bit; // SA_NODEFER
         int saved = errno;
-        dispatch(context, action.handler, sig, (action.flags & 4) ? &info : nullptr);
+        dispatch(context, action.handler, sig, (action.flags & 4) ? &info : nullptr, previous);
         errno = saved;
         mask = previous;
         return true;
