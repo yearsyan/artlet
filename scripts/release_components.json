@@ -4,18 +4,18 @@
   "runtimeApiVersion": 1,
   "runtime": {
     "darwin-arm64": {
-      "version": "0.1.10",
-      "tag": "v0.1.10",
-      "name": "artlet-runtime-v0.1.10-macos-arm64.tar.gz",
-      "sha256": "70817c33af0766567040ce7c3eb8164adc6e0c0219b3ab4a1f587af2223923fc",
-      "size": 93110322
+      "version": "0.1.16",
+      "tag": "v0.1.16",
+      "name": "artlet-runtime-v0.1.16-macos-arm64.tar.gz",
+      "sha256": "b9b2fac6749a6261fec44ef89361a0d1362bbf9327ad695c8de08addcb12ed12",
+      "size": 93146781
     },
     "linux-x86_64": {
-      "version": "0.1.0",
-      "tag": "v0.1.0",
-      "name": "artlet-runtime-v0.1.0-linux-x86_64.tar.gz",
-      "sha256": "d83c86a55f660ab981517db21601b0711b2b2caa2e2e4cd10ef12fc4ecfbf591",
-      "size": 328338001
+      "version": "0.1.16",
+      "tag": "v0.1.16",
+      "name": "artlet-runtime-v0.1.16-linux-x86_64.tar.gz",
+      "sha256": "a2a4c82dfcb2bb74d50c60817a65cc8cab9688e7c9d2c6b4eb090c40571c9ced",
+      "size": 328687779
     }
   },
   "plugins": {}
