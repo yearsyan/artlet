@@ -54,6 +54,7 @@ constexpr ExtensionInfo devices[] = {
     {ImageFormatList, SPEC(KHR_IMAGE_FORMAT_LIST), Source::Native},
     {MemoryBudget, SPEC(EXT_MEMORY_BUDGET), Source::Native, Properties2},
     {MirrorClamp, SPEC(KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE), Source::Native},
+    {Float16Int8, SPEC(KHR_SHADER_FLOAT16_INT8), Source::Native, Properties2},
 };
 #undef SPEC
 
@@ -179,6 +180,11 @@ VkResult validate_device_chain(const VkDeviceCreateInfo& info, VkPhysicalDevice 
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: bit = Storage16; break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES:
+                // Arithmetic is separate from 16-bit storage and only core in 1.2.
+                if (!(enabled.extensions & Float16Int8)) return VK_ERROR_FEATURE_NOT_PRESENT;
+                bit = Float16Int8;
+                break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: bit = Multiview; break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES: bit = VariablePointers; break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES: bit = Ycbcr; break;

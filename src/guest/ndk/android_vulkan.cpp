@@ -37,11 +37,17 @@ template<class T>
 struct Output {
     T value{};
     T* target = nullptr;
+    uint64_t required = 0;
 
-    explicit Output(VkStructureType type) { value.sType = type; }
-    void link(VkBaseOutStructure* node, void*& head) {
+    explicit Output(VkStructureType type, uint64_t extension = 0) : required(extension) {
+        value.sType = type;
+    }
+    void link(VkPhysicalDevice gpu, VkBaseOutStructure* node, void*& head) {
         if (target || node->sType != value.sType) return;
         target = reinterpret_cast<T*>(node);
+        // A newer host may recognize a promoted feature even when the device
+        // does not expose its extension to a 1.1 guest. Return zero in that case.
+        if (required && !(device_extensions(gpu).available & required)) return;
         value.pNext = head;
         head = &value;
     }
@@ -59,7 +65,7 @@ void query_chain(VkPhysicalDevice gpu, Root* out, void (*query)(VkPhysicalDevice
     Root result{};
     result.sType = out->sType;
     for (auto* p = static_cast<VkBaseOutStructure*>(out->pNext); p; p = p->pNext)
-        (nodes.link(p, result.pNext), ...);
+        (nodes.link(gpu, p, result.pNext), ...);
     query(gpu, &result);
     result.pNext = out->pNext;
     *out = result;
@@ -368,6 +374,8 @@ void vkGetPhysicalDeviceProperties2(VkPhysicalDevice gpu, VkPhysicalDeviceProper
 void vkGetPhysicalDeviceFeatures2(VkPhysicalDevice gpu, VkPhysicalDeviceFeatures2* out) {
     query_chain(gpu, out, driver().vkGetPhysicalDeviceFeatures2,
         Output<VkPhysicalDevice16BitStorageFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES),
+        Output<VkPhysicalDeviceShaderFloat16Int8Features>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, Float16Int8),
         Output<VkPhysicalDeviceMultiviewFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES),
         Output<VkPhysicalDeviceProtectedMemoryFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES),
         Output<VkPhysicalDeviceVariablePointersFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES),

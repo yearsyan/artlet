@@ -27,7 +27,7 @@ enum Extension : uint64_t {
     Storage16 = 1ull << 20, StorageClass = 1ull << 21, VariablePointers = 1ull << 22,
     RelaxedLayout = 1ull << 23, ExternalMemory = 1ull << 24, ExternalFence = 1ull << 25,
     ExternalSemaphore = 1ull << 26, ImageFormatList = 1ull << 27, MemoryBudget = 1ull << 28,
-    MirrorClamp = 1ull << 29,
+    MirrorClamp = 1ull << 29, Float16Int8 = 1ull << 30,
 };
 
 struct Extensions {
