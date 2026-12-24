@@ -170,6 +170,7 @@ constexpr uint64_t kNrWrite = 64;
 constexpr uint64_t kNrReadv = 65;
 constexpr uint64_t kNrWritev = 66;
 constexpr uint64_t kNrPread64 = 67;
+constexpr uint64_t kNrPselect6 = 72;
 constexpr uint64_t kNrPpoll = 73;
 constexpr uint64_t kNrReadlinkat = 78;
 constexpr uint64_t kNrNewfstatat = 79;
@@ -326,6 +327,12 @@ void handle_aarch64_raw_syscall(GuestThreadContext& ctx) {
                 static_cast<int>(a0),
                 reinterpret_cast<struct itimerspec*>(strip_a64_tbi(a1))));
             break;
+        case kNrPselect6:
+            ret = linux_ret(arm64_pselect(int(a0), reinterpret_cast<fd_set*>(strip_a64_tbi(a1)),
+                reinterpret_cast<fd_set*>(strip_a64_tbi(a2)), reinterpret_cast<fd_set*>(strip_a64_tbi(a3)),
+                reinterpret_cast<const timespec*>(strip_a64_tbi(a4)),
+                reinterpret_cast<const void*>(strip_a64_tbi(a5)), true));
+            break;
         case kNrPpoll: {
             const auto* sm = reinterpret_cast<const uint64_t*>(strip_a64_tbi(a3));
             if (sm && static_cast<size_t>(a4) != sizeof(uint64_t)) {
@@ -436,13 +443,8 @@ void handle_aarch64_raw_syscall(GuestThreadContext& ctx) {
                                              static_cast<size_t>(a3), vfs::Source::Syscall));
             break;
         case kNrProcessVmReadv: {
-            const pid_t pid = static_cast<pid_t>(a0);
-            if (pid != ::getpid()) {
-                ret = -EPERM;
-                break;
-            }
-            ret = linux_ret(::process_vm_readv(
-                pid,
+            ret = linux_ret(session::read_selfv(
+                static_cast<pid_t>(a0),
                 reinterpret_cast<const struct iovec*>(strip_a64_tbi(a1)),
                 static_cast<unsigned long>(a2),
                 reinterpret_cast<const struct iovec*>(strip_a64_tbi(a3)),

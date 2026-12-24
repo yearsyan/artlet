@@ -1,5 +1,6 @@
 #include "guest/ndk/vulkan_transfer.hpp"
 #include "guest/ndk/vulkan_extensions.hpp"
+#include "guest/ndk/vulkan_pipeline_cache.hpp"
 #include "guest/ndk/ndk_apis.hpp"
 
 #include "graphics/host_egl.hpp"
@@ -57,6 +58,7 @@ struct Device {
     Enabled enabled;
     bool export_images;
     std::shared_ptr<Queue> signal;
+    PipelineCache pipelines;
 };
 
 struct Chain {
@@ -339,11 +341,16 @@ bool valid_surface(VkSurfaceKHR surface) {
 }  // namespace
 
 void shutdown_presenters() {
+    std::vector<std::pair<VkDevice, std::shared_ptr<Device>>> devices;
     {
         std::lock_guard lock(objects().mutex);
         objects().stopping = true;
+        for (const auto& item : objects().devices) devices.push_back(item);
     }
     for (const auto& chain : chains_for(VK_NULL_HANDLE)) chain->retire();
+    // Games can exit without calling vkDestroyDevice. Snapshot the cache with
+    // the device still alive and never call the driver under the registry lock.
+    for (const auto& [device, state] : devices) state->pipelines.flush(device, false);
 }
 
 void add_device(VkPhysicalDevice gpu,
@@ -382,6 +389,7 @@ void add_device(VkPhysicalDevice gpu,
 
 void remove_device(VkDevice device) {
     auto& registry = objects();
+    if (auto state = device_for(device)) state->pipelines.flush(device, true);
     for (const auto& chain : chains_for(device))
         vkDestroySwapchainKHR(device, reinterpret_cast<VkSwapchainKHR>(chain.get()), nullptr);
     std::lock_guard lock(registry.mutex);
@@ -393,6 +401,68 @@ void remove_device(VkDevice device) {
 Enabled device_enabled(VkDevice device) {
     auto state = device_for(device);
     return state ? state->enabled : Enabled{};
+}
+
+VkResult vkCreatePipelineCache(VkDevice device, const VkPipelineCacheCreateInfo* info,
+                               const VkAllocationCallbacks*, VkPipelineCache* out) {
+    auto result = driver().vkCreatePipelineCache(device, info, nullptr, out);
+    if (result == VK_SUCCESS && !info->flags && !info->pNext && !info->initialDataSize) {
+        if (auto state = device_for(device)) state->pipelines.track(*out);
+    }
+    if (trace_vulkan() && result == VK_SUCCESS && info->initialDataSize)
+        std::fprintf(stderr, "[Artlet][Vulkan] guest pipeline cache initial=%zu\n", info->initialDataSize);
+    return result;
+}
+
+void vkDestroyPipelineCache(VkDevice device, VkPipelineCache cache, const VkAllocationCallbacks*) {
+    if (auto state = device_for(device)) state->pipelines.release(device, cache);
+    driver().vkDestroyPipelineCache(device, cache, nullptr);
+}
+
+VkResult vkGetPipelineCacheData(VkDevice device, VkPipelineCache cache, size_t* size, void* data) {
+    if (auto state = device_for(device)) state->pipelines.forget(cache);
+    return driver().vkGetPipelineCacheData(device, cache, size, data);
+}
+
+VkResult vkMergePipelineCaches(VkDevice device, VkPipelineCache dst, uint32_t count,
+                               const VkPipelineCache* src) {
+    if (auto state = device_for(device)) {
+        state->pipelines.forget(dst);
+        for (uint32_t i = 0; i < count; ++i) state->pipelines.forget(src[i]);
+    }
+    return driver().vkMergePipelineCaches(device, dst, count, src);
+}
+
+namespace {
+template<class Info, class Create>
+VkResult create_pipelines(Create create, VkDevice device, VkPipelineCache cache,
+                          uint32_t count, const Info* infos, VkPipeline* out) {
+    const bool guest = cache != VK_NULL_HANDLE;
+    if (auto state = device_for(device)) cache = state->pipelines.get(state->gpu, device, cache);
+    if (!trace_vulkan()) return create(device, cache, count, infos, nullptr, out);
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = create(device, cache, count, infos, nullptr, out);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+    if (us >= 5000 || result != VK_SUCCESS)
+        std::fprintf(stderr, "[Artlet][Vulkan] %s pipelines=%u cache=%s time_us=%lld status=%d\n",
+                     std::is_same_v<Info, VkGraphicsPipelineCreateInfo> ? "graphics" : "compute",
+                     count, guest ? "guest" : cache ? "host" : "none",
+                     static_cast<long long>(us), result);
+    return result;
+}
+}  // namespace
+
+VkResult vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                   const VkGraphicsPipelineCreateInfo* infos,
+                                   const VkAllocationCallbacks*, VkPipeline* out) {
+    return create_pipelines(driver().vkCreateGraphicsPipelines, device, cache, count, infos, out);
+}
+
+VkResult vkCreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                  const VkComputePipelineCreateInfo* infos,
+                                  const VkAllocationCallbacks*, VkPipeline* out) {
+    return create_pipelines(driver().vkCreateComputePipelines, device, cache, count, infos, out);
 }
 
 VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence) {

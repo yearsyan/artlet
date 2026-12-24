@@ -55,6 +55,7 @@ std::shared_ptr<HostMutex> get_or_create_host_mutex(void* guest_mutex) {
     }
 
     auto hm = std::make_shared<HostMutex>();
+    hm->error_check = (first_word & 0xC000u) == kBionicStaticErrorCheckMagic;
     if (::pthread_mutex_init(&hm->native, &attr) == 0) {
         hm->initialized = true;
     }
@@ -113,6 +114,7 @@ extern "C" int bionic_pthread_mutex_init(void* guest_mutex, const long* attr) {
         ::pthread_mutexattr_settype(&hattr, PTHREAD_MUTEX_NORMAL);
     }
     auto hm = std::make_shared<HostMutex>();
+    hm->error_check = btype == static_cast<int>(kBionicMutexTypeErrorCheck);
     int rc = ::pthread_mutex_init(&hm->native, &hattr);
     ::pthread_mutexattr_destroy(&hattr);
     if (rc == 0) {

@@ -1,4 +1,6 @@
 #include "guest/proc_maps.hpp"
+#include "guest/abi/arm64_libc.hpp"
+#include "guest/abi/arm64_signal.hpp"
 #include "guest/abi/arm64_stat.hpp"
 #include "platform/darwin_allocate.hpp"
 #include "platform/virtual_files.hpp"
@@ -799,11 +801,18 @@ bool do_ppoll(Registers& r) {
     int timeout_ms = -1;
     if (const auto* tmo = reinterpret_cast<const timespec*>(r.x[2])) {
         if (!valid_timespec(*tmo)) { errno = EINVAL; return result(r, -1); }
-        const int64_t ms = static_cast<int64_t>(tmo->tv_sec) * 1000 + (tmo->tv_nsec + 999999) / 1000000;
-        timeout_ms = ms > INT32_MAX ? INT32_MAX : static_cast<int>(ms);
+        const auto ms = std::min<time_t>(tmo->tv_sec, INT_MAX / 1000 + 1) * 1000
+                        + (tmo->tv_nsec + 999999) / 1000000;
+        timeout_ms = static_cast<int>(std::min<time_t>(INT_MAX, ms));
     }
-    return result(r, session::poll(reinterpret_cast<pollfd*>(r.x[0]),
-                                   static_cast<nfds_t>(r.x[1]), timeout_ms));
+    // Temporarily apply the guest mask while leaving the host ART thread alone.
+    const auto* mask = reinterpret_cast<const uint64_t*>(r.x[3]);
+    auto& signals = Arm64Signals::current();
+    uint64_t previous{};
+    if (mask) signals.change_mask(2, mask, &previous);
+    const int rc = arm64_poll(reinterpret_cast<pollfd*>(r.x[0]), static_cast<nfds_t>(r.x[1]), timeout_ms);
+    if (mask) signals.change_mask(2, &previous, nullptr);
+    return result(r, rc);
 }
 
 // Share path translation, descriptor state and errno mapping with libc.
@@ -967,6 +976,7 @@ std::optional<int64_t> io_syscall(uint64_t number, const uint64_t* args) {
             result(r, resource_limits::pwrite(int(args[0]), reinterpret_cast<const void*>(args[1]), args[2], off_t(args[3])));
             break;
         case 73: // ppoll
+            if (args[3] && args[4] != sizeof(uint64_t)) return -EINVAL;
             std::copy_n(args, 4, r.x);
             do_ppoll(r);
             break;
@@ -1018,6 +1028,11 @@ std::optional<int64_t> io_syscall(uint64_t number, const uint64_t* args) {
                                            dirfd_host(args[2]), path(args[3]).c_str()));
             break;
         }
+        case 270: // process_vm_readv
+            result(r, session::read_selfv(static_cast<pid_t>(args[0]),
+                reinterpret_cast<const iovec*>(args[1]), args[2],
+                reinterpret_cast<const iovec*>(args[3]), args[4], args[5]));
+            break;
         case 279: // memfd_create
             std::copy_n(args, 2, r.x);
             do_memfd_create(r);
@@ -1080,9 +1095,23 @@ void install_io(Rewriter& engine, Imports& imports) {
         int rc = artlet::guest::invoke_guest_system(reinterpret_cast<const char*>(r.x[0]));
         return result(r, rc);
     });
-    bind("poll", [](Registers& r, std::string&) {
-        return result(r,session::poll(reinterpret_cast<pollfd*>(r.x[0]),r.x[1],int(r.x[2])));
+    auto poll_fn = [](Registers& r, std::string&) {
+        return result(r, arm64_poll(reinterpret_cast<pollfd*>(r.x[0]), r.x[1], int(r.x[2])));
+    };
+    bind("poll", poll_fn);
+    bind("__poll_chk", [poll_fn](Registers& r, std::string& error) {
+        if (r.x[1] > r.x[3] / sizeof(pollfd)) fortify_fail();
+        return poll_fn(r, error);
     });
+    auto ppoll_fn = [](Registers& r, std::string&) { return do_ppoll(r); };
+    bind("ppoll", ppoll_fn);
+    bind("ppoll64", ppoll_fn);
+    auto ppoll_chk_fn = [](Registers& r, std::string&) {
+        if (r.x[1] > r.x[4] / sizeof(pollfd)) fortify_fail();
+        return do_ppoll(r);
+    };
+    bind("__ppoll_chk", ppoll_chk_fn);
+    bind("__ppoll64_chk", ppoll_chk_fn);
     bind("ioctl", [](Registers& r, std::string&) { return do_ioctl(r); });
     bind("eventfd", event_create);
     bind("eventfd_read", [](Registers& r, std::string&) { return event_transfer(r, false); });

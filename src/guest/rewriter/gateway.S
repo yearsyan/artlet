@@ -7,7 +7,7 @@
 .globl _artlet_a64_enter
 .private_extern _artlet_a64_enter
 _artlet_a64_enter:
-    // x0 = Arguments*, x1 = translated body, x2 = saved SP slot.
+    // x0 = Arguments*, x1 = translated body, x2 = saved SP slot, x3 = guest return marker.
     sub sp, sp, #176
     stp x29, x30, [sp]
     stp x19, x20, [sp, #16]
@@ -40,6 +40,7 @@ Lcopy_args:
     sub x10, x10, #1
     cbnz x10, Lcopy_args
 Lregisters:
+    mov x30, x3
     ldp d0, d1, [x0, #64]
     ldp d2, d3, [x0, #80]
     ldp d4, d5, [x0, #96]
@@ -49,13 +50,20 @@ Lregisters:
     ldp x2, x3, [x0, #16]
     ldp x0, x1, [x0]
     mov x29, #0
-    mov x30, #-4 // kReturn: never an executable address
     br x16
 
 // x16 = Edge. The invocation pins every block reachable from this index.
 // Check the full guest PC before loading the host entry. Do not change NZCV
 // or touch the exclusive monitor between an outlined load and store.
 .macro probe_target pc, node, tmp, miss
+    // A hot translated loop can stay in the dispatch cache indefinitely.
+    // Only the C++ resolver runs guest handlers, with all registers saved.
+    mrs \tmp, tpidrro_el0
+    ubfx \tmp, \tmp, #ARTLET_A64_HINT_SHIFT, #ARTLET_A64_HINT_BITS
+    adrp \node, _artlet_a64_signal_hints@PAGE
+    add \node, \node, _artlet_a64_signal_hints@PAGEOFF
+    ldr \tmp, [\node, \tmp, lsl #3]
+    cbnz \tmp, \miss
     eor \tmp, \pc, \pc, lsr #ARTLET_A64_INDEX_BITS
     ubfx \tmp, \tmp, #2, #ARTLET_A64_INDEX_BITS
     ldr \node, [x16, #24]
@@ -148,11 +156,6 @@ Lexit_common:
     stp x26, x27, [sp, #208]
     stp x28, x29, [sp, #224]
     stp x30, xzr, [sp, #240]
-    mrs x9, nzcv
-    mrs x10, fpcr
-    mrs x11, fpsr
-    stp x9, x10, [sp, #256]
-    str x11, [sp, #272]
     stp q0, q1, [sp, #288]
     stp q2, q3, [sp, #320]
     stp q4, q5, [sp, #352]
@@ -169,10 +172,30 @@ Lexit_common:
     stp q26, q27, [sp, #704]
     stp q28, q29, [sp, #736]
     stp q30, q31, [sp, #768]
+    mrs x9, nzcv
+    mrs x10, fpcr
+    mrs x11, fpsr
+    stp x9, x10, [sp, #256]
+    str x11, [sp, #272]
     mov x0, sp
     bl _artlet_a64_resolve
     cbz x0, Lreturn
     mov x16, x0
+    // Most resolutions leave the floating-point environment unchanged.
+    // A host call or a signal handler may change either side of the comparison.
+    ldp x9, x10, [sp, #256]
+    ldr x11, [sp, #272]
+    mrs x12, fpcr
+    mrs x13, fpsr
+    cmp x12, x10
+    b.eq 1f
+    msr fpcr, x10
+1:
+    cmp x13, x11
+    b.eq 2f
+    msr fpsr, x11
+2:
+    msr nzcv, x9
     ldp q0, q1, [sp, #288]
     ldp q2, q3, [sp, #320]
     ldp q4, q5, [sp, #352]
@@ -189,11 +212,6 @@ Lexit_common:
     ldp q26, q27, [sp, #704]
     ldp q28, q29, [sp, #736]
     ldp q30, q31, [sp, #768]
-    ldp x9, x10, [sp, #256]
-    ldr x11, [sp, #272]
-    msr nzcv, x9
-    msr fpcr, x10
-    msr fpsr, x11
     ldp x0, x1, [sp]
     ldp x2, x3, [sp, #16]
     ldp x4, x5, [sp, #32]

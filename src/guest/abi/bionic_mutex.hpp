@@ -12,6 +12,7 @@ namespace artlet::guest {
 struct HostMutex {
     pthread_mutex_t native{};
     bool initialized = false;
+    bool error_check = false;
 
     ~HostMutex() {
         if (initialized) {

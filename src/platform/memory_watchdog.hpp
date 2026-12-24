@@ -18,6 +18,8 @@ uint64_t default_memory_limit_bytes();
 // Polls process physical memory footprint (macOS phys_footprint, Linux VmRSS + VmSwap).
 // At 80% of the configured limit, dispatches an Android trim/low-memory callback on a
 // separate worker thread so the watchdog never blocks on ART/JNI locks.
+// Repeats only after footprint grows by another 5% of the limit or recovers
+// below 75% and crosses the threshold again.
 // At 100% sustained (or >=125% immediately), writes diagnostics to stderr and terminates
 // the process with exit code 137.
 class MemoryWatchdog {

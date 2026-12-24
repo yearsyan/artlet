@@ -435,6 +435,12 @@ void register_arm64_libc_ext(Add add) {
         return ::madvise(addr, len, hadvice) == 0 ? 0 : errno;
     });
     reg("readv", &session::readv);
+    reg("process_vm_readv", +[](pid_t pid, const iovec* local, size_t lc,
+                                const iovec* remote, size_t rc, unsigned long flags) -> ssize_t {
+        const auto n = session::read_selfv(pid, local, lc, remote, rc, flags);
+        if (n < 0) SetErrno(errno);
+        return n;
+    });
     auto preadv_impl = +[](int fd, const struct iovec* iov, int iovcnt, off_t off) -> ssize_t {
         return ::preadv(fd, iov, iovcnt, off);
     };
@@ -1021,7 +1027,6 @@ void register_arm64_container_degrades(Add add) {
     BIONIC_FALLBACK(Unsupported, ptrace);
     BIONIC_FALLBACK(Unsupported, daemon);
     BIONIC_FALLBACK(Unsupported, forkpty);
-    BIONIC_FALLBACK(Unsupported, process_vm_readv);
     BIONIC_FALLBACK(Unsupported, process_vm_writev);
     BIONIC_FALLBACK(Unsupported, pidfd_open);
     BIONIC_FALLBACK(Unsupported, pidfd_send_signal);

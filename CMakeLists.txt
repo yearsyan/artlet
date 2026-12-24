@@ -354,6 +354,7 @@ add_library(artlet_guest STATIC
     src/guest/ndk/android_egl.cpp
     src/guest/ndk/android_vulkan.cpp
     src/guest/ndk/vulkan_extensions.cpp
+    src/guest/ndk/vulkan_pipeline_cache.cpp
     src/guest/ndk/vulkan_buffer.cpp
     src/guest/ndk/vulkan_transfer.cpp
     src/guest/ndk/vulkan_wsi.cpp
@@ -388,7 +389,8 @@ if(NOT ARTLET_VULKAN_HEADERS)
 endif()
 target_include_directories(artlet_guest SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
 target_include_directories(artlet_gfx SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
-target_link_libraries(artlet_guest PRIVATE artlet_audio_decoder)
+find_package(ZLIB REQUIRED)
+target_link_libraries(artlet_guest PRIVATE artlet_audio_decoder ZLIB::ZLIB)
 target_link_libraries(artlet_guest PUBLIC artlet_gfx artlet_warnings ${CMAKE_DL_LIBS} Threads::Threads resolv)
 target_link_libraries(artlet_guest PRIVATE framework_connectivity_jni)
 if(APPLE)
@@ -410,8 +412,7 @@ if(APPLE)
         src/guest/translate/aapcs64.cpp
     )
     target_include_directories(artlet_guest SYSTEM PRIVATE ${CAPSTONE_INCLUDE_DIR})
-    find_package(ZLIB REQUIRED)
-    target_link_libraries(artlet_guest PUBLIC ${CAPSTONE_ARCHIVE} ZLIB::ZLIB)
+    target_link_libraries(artlet_guest PUBLIC ${CAPSTONE_ARCHIVE})
     set_target_properties(artlet_guest PROPERTIES CXX_VISIBILITY_PRESET hidden)
 else()
     target_sources(artlet_guest PRIVATE

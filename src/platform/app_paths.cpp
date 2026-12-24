@@ -1,5 +1,6 @@
 #include "platform/app_paths.hpp"
 #include "platform/obb.hpp"
+#include "platform/private_files.hpp"
 #include "platform/resource_limits.hpp"
 #include "platform/documents.hpp"
 #include <strings.h>
@@ -27,7 +28,7 @@ struct Mount {
 struct View {
     std::string container, container_alias;
     std::string data, data_alias;
-    std::string host_secure;
+    std::string host_secure, app_id;
     std::string image, plugins;
     std::vector<Mount> mounts;
     std::map<std::string, std::vector<Entry>, std::less<>> dirs;
@@ -201,6 +202,18 @@ std::string host_secure_dir() {
     return installed() ? view.host_secure : std::string{};
 }
 
+int open_pipeline_cache_dir(bool create) {
+    if (!installed()) return -1;
+    int fd = ::open(view.container.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    for (auto name : {"host", "pipelines", view.app_id.c_str()}) {
+        if (fd < 0) return -1;
+        const int child = platform::open_private_subdir(fd, name, create, std::strcmp(name, "host") != 0);
+        ::close(fd);
+        fd = child;
+    }
+    return fd;
+}
+
 bool install(std::string pkg, std::string apk, std::string data, std::string pack,
              std::string catalog, std::string plugins, unsigned uid) {
     std::lock_guard lock(install_lock);
@@ -233,7 +246,8 @@ bool install(std::string pkg, std::string apk, std::string data, std::string pac
     if (next.data.empty()) return false;
     next.container_alias = clean(fs::absolute(data));
     next.data_alias = next.container_alias + "/app";
-    next.host_secure = next.container + "/host/secure/" + std::to_string(uid) + "-" + pkg;
+    next.app_id = std::to_string(uid) + "-" + pkg;
+    next.host_secure = next.container + "/host/secure/" + next.app_id;
 
     // Freeze the launcher's choice before guest code can modify system properties.
     // A plugin must never come from app-writable storage.
@@ -254,7 +268,7 @@ bool install(std::string pkg, std::string apk, std::string data, std::string pac
             children.push_back({item, S_IFDIR | 0555});
     };
     dir("/", {"apex", "data", "dev", "etc", "mnt", "odm", "proc", "product", "sdcard", "storage",
-              "sys", "system", "vendor"});
+              "sys", "system", "system_ext", "vendor"});
     dir("/data", {"app", "data", "local", "user", "user_de"});
     dir("/data/app", {pkg});
     std::string app_dir = "/data/app/" + pkg;
@@ -272,7 +286,7 @@ bool install(std::string pkg, std::string apk, std::string data, std::string pac
     dir("/mnt", {"sdcard", "obb"});
     dir("/mnt/obb", {});
     obb::configure(pkg);
-    for (std::string root : {"/odm", "/product"}) {
+    for (std::string root : {"/odm", "/product", "/system_ext"}) {
         dir(root, {"etc", "lib64"});
         dir(root + "/etc", {});
         dir(root + "/lib64", {});
@@ -483,6 +497,10 @@ std::string resolve(int base, const char* name, Intent intent, bool preserve_inp
         (path == "/dev/null" || path == "/dev/zero" ||
          (intent == Intent::Read && (path == "/dev/random" || path == "/dev/urandom"))))
         return path;
+    if (intent == Intent::Read &&
+        (under(path, "/dev/null") || under(path, "/dev/zero") ||
+         under(path, "/dev/random") || under(path, "/dev/urandom")))
+        return denied(ENOTDIR);
     if (discovering_plugins && intent == Intent::Read && under(path, view.plugins)) {
         auto suffix = std::string_view(path).substr(view.plugins.size());
         // Trusted host plugin trees are read-only and outside the container.
@@ -501,7 +519,11 @@ std::string resolve(int base, const char* name, Intent intent, bool preserve_inp
         return selected;
     }
     for (auto& m : view.mounts) {
-        if (m.tree ? !under(path, m.name) : path != m.name) continue;
+        if (!under(path, m.name)) continue;
+        // A file mount (e.g. base.apk) cannot have children. Report the
+        // traversal error without probing the host or falling through to
+        // a broader mount.
+        if (!m.tree && path.size() != m.name.size()) return denied(ENOTDIR);
         if (intent != Intent::Read && !m.writable) return denied();
         auto host = m.root + path.substr(m.name.size());
         const bool app = m.root == view.data && m.writable && m.tree;
@@ -526,6 +548,14 @@ std::string resolve(int base, const char* name, Intent intent, bool preserve_inp
         // APK, including launcher aliases such as /tmp on Darwin.
         if (preserve_input && m.input_alias && physical(path) == host) return path;
         return host;
+    }
+    if (intent == Intent::Read &&
+        (under(path, "/system") || under(path, "/system_ext") ||
+         under(path, "/apex") || under(path, "/dev"))) {
+        // Virtual Android system trees are world-traversable; unmounted
+        // entries below them do not exist, whereas writes and non-Android
+        // host paths remain denied with EACCES.
+        return denied(ENOENT);
     }
     return denied();
 }

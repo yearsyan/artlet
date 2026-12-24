@@ -52,7 +52,7 @@ struct Api {
 
     template<Number Op, class... Args>
     static long call(Args... args) {
-        const uint64_t regs[4] = {uint64_t(args)...};
+        const uint64_t regs[6] = {uint64_t(args)...};
         return result(*dispatch(Op, regs, Arm64));
     }
 
@@ -94,7 +94,9 @@ struct Api {
         reg("uname", +[](void* uts) { return int(call<Uname>(uts)); });
         reg("gethostname", +[](char* out, size_t n) { return int(result(copy_name(false, untag(out), n))); });
         reg("getdomainname", +[](char* out, size_t n) { return int(result(copy_name(true, untag(out), n))); });
-        reg("prctl", +[](int op, uintptr_t arg) { return int(call<Prctl>(op, arg)); });
+        reg("prctl", +[](int op, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
+            return int(call<Prctl>(op, a2, a3, a4, a5));
+        });
         reg("getpriority", +[](int which, int tid) -> PriorityResult {
             long encoded = call<GetPriority>(which, tid);
             return encoded < 0 ? -1 : int(20 - encoded);

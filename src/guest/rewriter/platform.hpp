@@ -2,9 +2,21 @@
 #include "guest/rewriter/imports.hpp"
 
 #include <optional>
+#include <time.h>
 
 namespace artlet::guest::a64 {
 int darwin_to_linux_errno(int e);
+// Android and Darwin assign different numeric IDs to the same clocks.
+// Resolution queries and timestamps must agree on the clock's availability.
+inline std::optional<clockid_t> host_clock(int guest_id) {
+    switch (guest_id) {
+        case 0: case 5: return CLOCK_REALTIME;
+        case 1: case 4: case 6: case 7: return CLOCK_MONOTONIC;
+        case 2: return CLOCK_PROCESS_CPUTIME_ID;
+        case 3: return CLOCK_THREAD_CPUTIME_ID;
+        default: return std::nullopt;
+    }
+}
 void set_rewriter_logical_uid(uint32_t uid);
 uint32_t rewriter_logical_uid();
 void install_platform(Rewriter& engine, Imports& imports);

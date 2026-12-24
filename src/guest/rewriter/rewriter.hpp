@@ -51,7 +51,7 @@ using NativeCall = Result (*)(void*, const Arguments&, const uint8_t*);
 
 class Rewriter {
 public:
-    static constexpr uintptr_t kReturn = uintptr_t(-4);
+    static const uintptr_t kReturn;
     Rewriter();
     ~Rewriter();
     Rewriter(const Rewriter&) = delete;

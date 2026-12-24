@@ -376,6 +376,32 @@ void remapped(void* old_address, size_t old_size, void* address, size_t length) 
     regions[next] = std::move(region);
 }
 
+int set_anonymous_name(uintptr_t start, size_t length, const char* name) {
+    const size_t page = guest_page_size();
+    if ((start & (page - 1)) != 0) return -EINVAL;
+    if (length == 0) return 0;
+    if (length > UINTPTR_MAX - start || start + length > UINTPTR_MAX - (page - 1))
+        return -ENOMEM;
+    const uintptr_t end = up(start + length, page);
+    const std::string tag =
+        (name && *name) ? ("[anon:" + std::string(name) + "]") : std::string{};
+    std::lock_guard lock(mu);
+    auto it = regions.lower_bound(start);
+    if (it != regions.begin() && std::prev(it)->second.end > start) --it;
+    for (auto cur = it; cur != regions.end() && cur->first < end; ++cur) {
+        const auto& r = cur->second;
+        if (r.inode != 0 || (!r.path.empty() && !r.path.starts_with("[anon:"))) {
+            return -EINVAL;
+        }
+    }
+    auto first = split(regions, start);
+    auto last = split(regions, end);
+    for (; first != last; ++first) {
+        first->second.path = tag;
+    }
+    return 0;
+}
+
 bool is_maps(std::string_view path) {
     return path == "/proc/self/maps" || path == "/proc/thread-self/maps" ||
         (path.starts_with("/proc/") && path == "/proc/" + std::to_string(getpid()) + "/maps");

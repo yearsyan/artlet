@@ -1,5 +1,7 @@
 #pragma once
 
+#include "platform/guest_session.hpp"
+
 #include <atomic>
 #include <climits>
 #include <memory>
@@ -18,22 +20,23 @@
 #include <cstdlib>
 #include <cstring>
 #include <pthread.h>
+#include <sys/select.h>
 #include <time.h>
 #include <unordered_map>
 #include <mutex>
 
 namespace artlet::guest {
 
-// A guest's indefinite wait is implemented as short host waits so signals
-// can run. A notifier can take the mutex, update the predicate and broadcast
-// after a slice times out but before the waiter reacquires the mutex. Preserve
-// that notification across the gap, just as a single unsliced wait would.
+// The host wait must be able to wake for signals even if the guest mutex
+// owner is suspended. Hold the gate across guest unlock and registration
+// with the host condition so a notifier cannot slip between them.
 struct Arm64Condition {
     pthread_cond_t cv;
-    std::atomic<uint64_t> generation{0};
+    clockid_t clock = CLOCK_REALTIME;
+    std::mutex gate;
 
     int notify(bool all) {
-        generation.fetch_add(1, std::memory_order_release);
+        std::lock_guard lock(gate);
         return all ? pthread_cond_broadcast(&cv) : pthread_cond_signal(&cv);
     }
 };
@@ -153,6 +156,7 @@ class Arm64Signals {
     }
     uintptr_t id = uintptr_t(pthread_self());
     std::atomic<uint64_t> pending{};
+    std::atomic<uint64_t>* dispatch_hint = nullptr;
     std::condition_variable cv;
     uint64_t mask = 0;
     using Dispatch = void (*)(void*, uintptr_t, unsigned, const void*, uint64_t);
@@ -173,10 +177,22 @@ class Arm64Signals {
         r.threads[id] = this;
     }
 
+    // All queue mutations are serialized by Registry::mu. A backend may
+    // share one hint among several threads. Only the inbox owns the signals.
+    void publish_pending(uint64_t bits) {
+        const auto previous = pending.exchange(bits, std::memory_order_release);
+        if (dispatch_hint && (previous == 0) != (bits == 0)) {
+            if (bits) dispatch_hint->fetch_add(1, std::memory_order_release);
+            else dispatch_hint->fetch_sub(1, std::memory_order_release);
+        }
+    }
+
     bool consume(unsigned sig, void* out) {
         std::lock_guard guard(registry().mu);
         const auto bit = uint64_t{1} << (sig - 1);
-        if (!(pending.fetch_and(~bit) & bit)) return false;
+        auto bits = pending.load(std::memory_order_relaxed);
+        if (!(bits & bit)) return false;
+        bits &= ~bit;
         TimerSignalInfo info{};
         info.signo = int(sig);
         for (auto it = timers.begin(); it != timers.end(); ++it) {
@@ -185,12 +201,13 @@ class Arm64Signals {
             it->last_overrun->store(info.overrun);
             timers.erase(it);
             for (const auto& next : timers) {
-                if (next.info.signo == int(sig)) pending.fetch_or(bit);
+                if (next.info.signo == int(sig)) bits |= bit;
             }
             break;
         }
         if (info.code == 0) ordinary &= ~bit;
-        else if (ordinary & bit) pending.fetch_or(bit);
+        else if (ordinary & bit) bits |= bit;
+        publish_pending(bits);
         if (out) std::memcpy(out, &info, sizeof(info));
         return true;
     }
@@ -199,13 +216,22 @@ public:
     ~Arm64Signals() {
         auto& r = registry();
         std::lock_guard guard(r.mu);
+        publish_pending(0);
         r.threads.erase(id);
     }
     static Arm64Signals& current() {
         thread_local Arm64Signals inbox;
         return inbox;
     }
-    void attach(void* ctx, Dispatch fn) { context = ctx; dispatch = fn; }
+    void attach(void* ctx, Dispatch fn, std::atomic<uint64_t>* hint = nullptr) {
+        context = ctx;
+        dispatch = fn;
+        if (hint && !dispatch_hint) {
+            std::lock_guard guard(registry().mu);
+            dispatch_hint = hint;
+            if (pending.load(std::memory_order_relaxed)) hint->fetch_add(1, std::memory_order_release);
+        }
+    }
 
     static uint64_t timer_target(int tid) {
         if (!tid) return current().generation;
@@ -232,7 +258,7 @@ public:
                 return;
             }
             inbox->timers.push_back({info, last_overrun});
-            inbox->pending.fetch_or(1ull << (info.signo - 1));
+            inbox->publish_pending(inbox->pending.load(std::memory_order_relaxed) | (1ull << (info.signo - 1)));
             inbox->cv.notify_one();
             return;
         }
@@ -249,7 +275,7 @@ public:
                 bits |= 1ull << (item.info.signo - 1);
                 return false;
             });
-            inbox->pending.store(bits);
+            inbox->publish_pending(bits);
             return;
         }
     }
@@ -265,10 +291,10 @@ public:
         if (!sig || action.handler == 1) return 0;
         if (!action.handler) return ENOTSUP;
         it->second->ordinary |= 1ull << (sig - 1);
-        it->second->pending.fetch_or(1ull << (sig-1));
+        it->second->publish_pending(it->second->pending.load(std::memory_order_relaxed) | (1ull << (sig-1)));
         it->second->cv.notify_one();
         if (std::getenv("ARTLET_TRACE_SIGNALS"))
-            std::fprintf(stderr, "[signal] queue %x to %lx\n",sig,thread);
+            std::fprintf(stderr, "[signal] queue %x to %lx tid=%d\n", sig, thread, it->second->tid);
         return 0;
     }
 
@@ -285,33 +311,84 @@ public:
         return 0;
     }
 
-    // A signal may wake a pthread condition waiter spuriously. Leave the
-    // mutex unlocked while executing guest code, then return with it held.
-    static int wait(Arm64Condition* condition, pthread_mutex_t* mutex) {
-        const auto observed = condition->generation.load(std::memory_order_acquire);
-        auto* cond = &condition->cv;
+    // A mutex owner can be waiting for a guest signal handler on the
+    // contender, including during pthread_cond_wait's final reacquire.
+    static int lock_mutex(pthread_mutex_t* mutex) {
+        int rc = pthread_mutex_trylock(mutex);
+        if (rc != EBUSY) return rc;
         for (;;) {
 #ifdef __APPLE__
-            const timespec tick{0, 20000000};
-            int rc = pthread_cond_timedwait_relative_np(cond, mutex, &tick);
+            // Darwin has no pthread_mutex_clocklock.
+            const timespec pause{0, 250000};
+            nanosleep(&pause, nullptr);
+            rc = pthread_mutex_trylock(mutex);
+            if (rc != EBUSY) return rc;
 #else
             timespec tick{};
             clock_gettime(CLOCK_MONOTONIC, &tick);
-            tick.tv_nsec += 20000000;
-            if (tick.tv_nsec >= 1000000000) { ++tick.tv_sec; tick.tv_nsec -= 1000000000; }
-            int rc = pthread_cond_clockwait(cond, mutex, CLOCK_MONOTONIC, &tick);
-#endif
+            tick.tv_nsec += 20000000L;
+            if (tick.tv_nsec >= 1000000000L) { ++tick.tv_sec; tick.tv_nsec -= 1000000000L; }
+            rc = pthread_mutex_clocklock(mutex, CLOCK_MONOTONIC, &tick);
             if (rc != ETIMEDOUT) return rc;
-            if (condition->generation.load(std::memory_order_acquire) != observed) return 0;
-            auto& signals = current();
-            if (signals.pending.load() & ~signals.mask) {
-                pthread_mutex_unlock(mutex);
-                signals.poll();
-                return pthread_mutex_lock(mutex);
-            }
+#endif
+            if (current().poll() && std::getenv("ARTLET_TRACE_SIGNALS"))
+                std::fprintf(stderr, "[signal] resumed guest mutex wait after dispatch\n");
         }
     }
 
+    static int wait(Arm64Condition* condition, pthread_mutex_t* mutex) {
+        return wait_slices(condition, mutex, CLOCK_MONOTONIC, nullptr);
+    }
+
+    static int timed_wait(Arm64Condition* condition, pthread_mutex_t* mutex, clockid_t clock,
+                          const timespec* timeout) {
+        if (!timeout || (clock != CLOCK_MONOTONIC && clock != CLOCK_REALTIME)) return EINVAL;
+        const auto deadline = *timeout;
+        if (deadline.tv_nsec < 0 || deadline.tv_nsec >= 1000000000L) return EINVAL;
+        return wait_slices(condition, mutex, clock, &deadline);
+    }
+
+private:
+    // A signal may wake a pthread condition waiter spuriously. Leave the
+    // mutex unlocked while executing guest code, then return with it held.
+    // Keep the original absolute deadline across slices, including when a
+    // guest uses a far-future timeout in place of an indefinite wait.
+    static int wait_slices(Arm64Condition* condition, pthread_mutex_t* mutex, clockid_t clock,
+                           const timespec* deadline) {
+        auto& signals = current();
+        std::unique_lock lock(condition->gate);
+        int rc = pthread_mutex_unlock(mutex);
+        if (rc) return rc;
+        for (;;) {
+            timespec now{};
+            clock_gettime(clock, &now);
+            timespec tick{now.tv_sec, now.tv_nsec + 20000000L};
+            if (tick.tv_nsec >= 1000000000L) { ++tick.tv_sec; tick.tv_nsec -= 1000000000L; }
+            const bool last = deadline && (deadline->tv_sec < tick.tv_sec ||
+                (deadline->tv_sec == tick.tv_sec && deadline->tv_nsec <= tick.tv_nsec));
+            if (last) tick = *deadline;
+#ifdef __APPLE__
+            // Even an expired deadline must release and reacquire the mutex.
+            timespec relative{};
+            if (tick.tv_sec > now.tv_sec || (tick.tv_sec == now.tv_sec && tick.tv_nsec > now.tv_nsec))
+                relative.tv_nsec = (tick.tv_sec - now.tv_sec) * 1000000000L + tick.tv_nsec - now.tv_nsec;
+            rc = pthread_cond_timedwait_relative_np(&condition->cv, condition->gate.native_handle(), &relative);
+#else
+            rc = pthread_cond_clockwait(&condition->cv, condition->gate.native_handle(), clock, &tick);
+#endif
+            if (rc != ETIMEDOUT || last) break;
+            if (signals.pending.load() & ~signals.mask) {
+                rc = 0;
+                break;
+            }
+        }
+        lock.unlock();
+        signals.poll();
+        const int acquired = lock_mutex(mutex);
+        return acquired ? acquired : rc;
+    }
+
+public:
     bool poll() {
         auto ready = pending.load(std::memory_order_acquire) & ~mask;
         if (!ready || !dispatch) return false;
@@ -381,6 +458,96 @@ public:
         }
     }
 };
+
+// Guest signals are queued in userspace and cannot interrupt a host poll.
+// Bound the host wait, but only return EINTR for an actual guest handler.
+inline int arm64_poll(pollfd* fds, nfds_t count, int timeout_ms) {
+    using namespace std::chrono;
+    constexpr int slice_ms = 20;
+    if (timeout_ms == 0) return session::poll(fds, count, 0);
+    const auto end = timeout_ms < 0 ? steady_clock::time_point::max()
+                                    : steady_clock::now() + milliseconds(timeout_ms);
+    auto& signals = Arm64Signals::current();
+    for (;;) {
+        if (signals.poll()) {
+            errno = EINTR;
+            return -1;
+        }
+        const int slice = timeout_ms < 0 || timeout_ms > slice_ms ? slice_ms : timeout_ms;
+        int rc = session::poll(fds, count, slice);
+        if (rc != 0 || slice == timeout_ms) return rc;
+        if (timeout_ms > 0) {
+            auto remaining = ceil<milliseconds>(end - steady_clock::now()).count();
+            if (remaining <= 0) return 0;
+            timeout_ms = static_cast<int>(remaining);
+        }
+    }
+}
+
+// Linux pselect6 passes a pointer/size pair as its sixth argument and updates
+// the timeout. Bionic's pselect takes the signal set directly and preserves
+// the timeout. Neither variant should change the host ART thread's mask.
+inline int arm64_pselect(int nfds, fd_set* reads, fd_set* writes, fd_set* excepts,
+                         const timespec* timeout, const void* mask_arg, bool raw) {
+    auto fail = [](int error) { errno = error; return -1; };
+    if (nfds < 0 || nfds > FD_SETSIZE) return fail(EINVAL);
+    timespec limit{};
+    if (timeout) {
+        if (!session::copy_from_guest(&limit, timeout, sizeof(limit))) return fail(EFAULT);
+        if (limit.tv_sec < 0 || limit.tv_nsec < 0 || limit.tv_nsec >= 1000000000L)
+            return fail(EINVAL);
+    }
+    if (raw && mask_arg) {
+        struct { const uint64_t* bits; size_t size; } pair{};
+        if (!session::copy_from_guest(&pair, mask_arg, sizeof(pair))) return fail(EFAULT);
+        if (pair.bits && pair.size != sizeof(uint64_t)) return fail(EINVAL);
+        mask_arg = pair.bits;
+    }
+    uint64_t mask = 0, previous = 0;
+    if (mask_arg && !session::copy_from_guest(&mask, mask_arg, sizeof(mask))) return fail(EFAULT);
+    // The raw syscall only requires enough whole LP64 words for nfds bits.
+    const size_t bytes = ((nfds + 63) / 64) * sizeof(uint64_t);
+    fd_set* sets[] = {reads, writes, excepts};
+    fd_set input[3]{}, ready[3]{};
+    for (int i = 0; i < 3; ++i) {
+        if (sets[i] && !session::copy_from_guest(&input[i], sets[i], bytes)) return fail(EFAULT);
+    }
+    auto& signals = Arm64Signals::current();
+    if (mask_arg) signals.change_mask(2, &mask, &previous);
+    auto start = std::chrono::steady_clock::now();
+    auto remaining = [&] {
+        using namespace std::chrono;
+        auto elapsed = steady_clock::now() - start;
+        auto secs = duration_cast<seconds>(elapsed);
+        timespec left{limit.tv_sec - secs.count(),
+                      limit.tv_nsec - duration_cast<nanoseconds>(elapsed - secs).count()};
+        if (left.tv_nsec < 0) { --left.tv_sec; left.tv_nsec += 1000000000L; }
+        return left.tv_sec < 0 ? timespec{} : left;
+    };
+    int rc;
+    for (;;) {
+        if (signals.poll()) { rc = fail(EINTR); break; }
+        timespec slice{0, 20000000L};
+        auto left = remaining();
+        bool last = timeout && left.tv_sec == 0 && left.tv_nsec <= slice.tv_nsec;
+        if (last) slice = left;
+        std::memcpy(ready, input, sizeof(input));
+        rc = ::pselect(nfds, reads ? ready : nullptr, writes ? ready + 1 : nullptr,
+                       excepts ? ready + 2 : nullptr, &slice, nullptr);
+        if (rc != 0 || last) break;
+    }
+    if (mask_arg) signals.change_mask(2, &previous, nullptr);
+    if (raw && timeout && (rc >= 0 || errno == EINTR)) {
+        const auto left = remaining();
+        session::copy_to_guest(const_cast<timespec*>(timeout), &left, sizeof(left));
+    }
+    if (rc >= 0) {
+        for (int i = 0; i < 3; ++i) {
+            if (sets[i] && !session::copy_to_guest(sets[i], &ready[i], bytes)) return fail(EFAULT);
+        }
+    }
+    return rc;
+}
 
 // Complete POSIX sigsetops(3) + sigpending/sigwait + Android Bionic 64-bit sigset_t (8-byte bitmask
 // on AArch64) family. Shared by Linux ARM64 Dynarmic and macOS ARM64 Rewriter so no sigset symbol drifts.

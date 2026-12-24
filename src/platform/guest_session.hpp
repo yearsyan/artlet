@@ -35,6 +35,11 @@ int descriptor(int fd);
 int close_fd(int fd);
 int replace_standard(int fd, int target);
 int poll(pollfd* fds, nfds_t count, int timeout);
+// Ask the kernel to validate guest buffers without changing page permissions.
+bool copy_from_guest(void* out, const void* in, size_t bytes);
+bool copy_to_guest(void* out, const void* in, size_t bytes);
+ssize_t read_selfv(pid_t pid, const iovec* local, size_t local_count, const iovec* remote,
+                   size_t remote_count, unsigned long flags);
 ssize_t readv(int fd, const iovec* data, int count);
 ssize_t read(int fd, void* out, size_t size);
 ssize_t write(int fd, const void* in, size_t size);

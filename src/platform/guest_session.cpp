@@ -3,7 +3,9 @@
 #include "platform/resource_limits.hpp"
 #include "platform/virtual_files.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cerrno>
 #include <charconv>
 #include <cstdlib>
@@ -13,6 +15,10 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <vector>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 namespace artlet::session {
 namespace {
@@ -375,6 +381,71 @@ int poll(pollfd* fds, nfds_t count, int timeout) {
         fds[i].revents = fds[i].fd >= 0 && native[i].fd < 0 ? POLLNVAL : native[i].revents;
     return rc + invalid;
 }
+bool copy_from_guest(void* out, const void* in, size_t bytes) {
+    if (!bytes) return true;
+#ifdef __APPLE__
+    mach_vm_size_t copied = 0;
+    return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(in),
+                                  bytes, reinterpret_cast<mach_vm_address_t>(out), &copied)
+               == KERN_SUCCESS && copied == bytes;
+#else
+    iovec src{const_cast<void*>(in), bytes}, dst{out, bytes};
+    return ::process_vm_readv(getpid(), &dst, 1, &src, 1, 0) == static_cast<ssize_t>(bytes);
+#endif
+}
+
+bool copy_to_guest(void* out, const void* in, size_t bytes) {
+#ifdef __APPLE__
+    return copy_from_guest(out, in, bytes);
+#else
+    if (!bytes) return true;
+    iovec src{const_cast<void*>(in), bytes}, dst{out, bytes};
+    return ::process_vm_writev(getpid(), &src, 1, &dst, 1, 0) == static_cast<ssize_t>(bytes);
+#endif
+}
+
+ssize_t read_selfv(pid_t pid, const iovec* local, size_t local_count, const iovec* remote,
+                   size_t remote_count, unsigned long flags) {
+    // The guest has no authority over other host processes, even under the same UID.
+    if (pid != getpid()) return fail(EPERM);
+#ifdef __APPLE__
+    if (flags || local_count > IOV_MAX || remote_count > IOV_MAX) return fail(EINVAL);
+    if (!local_count || !remote_count) return 0;
+    // Snapshot both lists before writing. A destination may overlap the descriptors.
+    std::vector<iovec> dst(local_count), src(remote_count);
+    if (!copy_from_guest(dst.data(), local, local_count * sizeof(iovec)) ||
+        !copy_from_guest(src.data(), remote, remote_count * sizeof(iovec))) return fail(EFAULT);
+    auto valid = [](const std::vector<iovec>& list) {
+        size_t total = 0;
+        for (const auto& v : list) {
+            if (v.iov_len > SSIZE_MAX - total) return false;
+            total += v.iov_len;
+        }
+        return true;
+    };
+    if (!valid(dst) || !valid(src)) return fail(EINVAL);
+    size_t i = 0, j = 0, in = 0, out = 0;
+    ssize_t copied = 0;
+    while (i < local_count && j < remote_count) {
+        if (out == dst[i].iov_len) { ++i; out = 0; continue; }
+        if (in == src[j].iov_len) { ++j; in = 0; continue; }
+        const auto count = std::min(dst[i].iov_len - out, src[j].iov_len - in);
+        const auto from = reinterpret_cast<uintptr_t>(src[j].iov_base);
+        const auto to = reinterpret_cast<uintptr_t>(dst[i].iov_base);
+        if (from > UINTPTR_MAX - src[j].iov_len || to > UINTPTR_MAX - dst[i].iov_len ||
+            !copy_from_guest(reinterpret_cast<void*>(to + out),
+                             reinterpret_cast<const void*>(from + in), count))
+            return copied ? copied : fail(EFAULT);
+        copied += count;
+        in += count;
+        out += count;
+    }
+    return copied;
+#else
+    return ::process_vm_readv(getpid(), local, local_count, remote, remote_count, flags);
+#endif
+}
+
 ssize_t readv(int fd, const iovec* data, int count) {
     return ::readv(descriptor(fd), data, count);
 }

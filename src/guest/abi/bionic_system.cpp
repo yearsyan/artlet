@@ -9,6 +9,7 @@
 #include "platform/resource_limits.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <ctime>
 #include <sched.h>
 #include <unistd.h>
@@ -58,12 +59,59 @@ long system_info(SysInfo* out) {
     return 0;
 }
 
+std::atomic<int> g_dumpable{1};
+std::atomic<int> g_no_new_privs{0};
+std::atomic<int> g_thp_disable{0};
+
+bool valid_vma_anon_name(const char* name) {
+    constexpr size_t kMaxLen = 80;
+    for (size_t i = 0; i < kMaxLen; ++i) {
+        const unsigned char c = static_cast<unsigned char>(name[i]);
+        if (c == '\0') return true;
+        if (c < 0x20 || c > 0x7e || c == '\\' || c == '`' || c == '$' || c == '[' || c == ']')
+            return false;
+    }
+    return false;
+}
+
 // PR_SET_NAME truncates, whereas pthread_setname_np rejects overlong names.
 // Keep both in the guest so a guest cannot rename the hosting worker.
-long thread_name(int op, char* name) {
-    if (op == 15) return -threads::set_thread_name(0, name);
-    if (op == 16) return -read_thread_name(0, name, 16);
-    return -EINVAL;
+long handle_prctl(int op, const uint64_t* args, bool arm64) {
+    auto ptr = [&](unsigned i) {
+        return reinterpret_cast<void*>(data_address(args[i], arm64));
+    };
+    switch (op) {
+        case 3:  // PR_GET_DUMPABLE
+            return g_dumpable.load(std::memory_order_relaxed);
+        case 4:  // PR_SET_DUMPABLE
+            if (args[1] != 0 && args[1] != 1) return -EINVAL;
+            g_dumpable.store(static_cast<int>(args[1]), std::memory_order_relaxed);
+            return 0;
+        case 15:  // PR_SET_NAME
+            return -threads::set_thread_name(0, static_cast<char*>(ptr(1)));
+        case 16:  // PR_GET_NAME
+            return -read_thread_name(0, static_cast<char*>(ptr(1)), 16);
+        case 38:  // PR_SET_NO_NEW_PRIVS
+            if (args[1] != 1) return -EINVAL;
+            g_no_new_privs.store(1, std::memory_order_relaxed);
+            return 0;
+        case 39:  // PR_GET_NO_NEW_PRIVS
+            return g_no_new_privs.load(std::memory_order_relaxed);
+        case 41:  // PR_SET_THP_DISABLE
+            g_thp_disable.store(args[1] != 0 ? 1 : 0, std::memory_order_relaxed);
+            return 0;
+        case 42:  // PR_GET_THP_DISABLE
+            return g_thp_disable.load(std::memory_order_relaxed);
+        case 0x53564d41: {  // PR_SET_VMA
+            if (args[1] != 0) return -EINVAL;  // PR_SET_VMA_ANON_NAME
+            const auto* name = static_cast<const char*>(ptr(4));
+            if (name && !valid_vma_anon_name(name)) return -EINVAL;
+            return procfs::set_anonymous_name(
+                data_address(args[2], arm64), static_cast<size_t>(args[3]), name);
+        }
+        default:
+            return -EINVAL;
+    }
 }
 
 long scheduler(uint64_t op, int tid, int requested, void* out) {
@@ -227,7 +275,7 @@ std::optional<long> dispatch(uint64_t nr, const uint64_t* args, bool arm64) {
             std::strcpy(uts->domainname, domain);
             return 0;
         }
-        case Prctl: return thread_name(first, static_cast<char*>(ptr(1)));
+        case Prctl: return handle_prctl(first, args, arm64);
         case GetPriority: case SetPriority: {
             if (first != 0) return -EINVAL;  // PRIO_PROCESS
             int tid = static_cast<int>(args[1]);

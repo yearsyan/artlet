@@ -64,7 +64,6 @@ template<class T> struct Registry {
 
 struct Cond : Arm64Condition {
     Cond() { pthread_cond_init(&cv, nullptr); }
-    bool monotonic = false;
     ~Cond() { pthread_cond_destroy(&cv); }
 };
 struct Rw {
@@ -315,7 +314,8 @@ void install_threads(Rewriter& engine, Imports& imports) {
     });
     bind("pthread_condattr_destroy", [](Registers& r, std::string&) { r.x[0] = 0; return true; });
     bind("pthread_cond_init", [](Registers& r, std::string&) {
-        conds(r.x[0])->monotonic = r.x[1] && *reinterpret_cast<int*>(r.x[1]) == 1;
+        conds(r.x[0])->clock = r.x[1] && *reinterpret_cast<int*>(r.x[1]) == 1
+                                  ? CLOCK_MONOTONIC : CLOCK_REALTIME;
         r.x[0] = 0; return true;
     });
     bind("pthread_cond_destroy", [](Registers& r, std::string&) {
@@ -331,40 +331,20 @@ void install_threads(Rewriter& engine, Imports& imports) {
         bind(timed ? "pthread_cond_timedwait" : "pthread_cond_wait", [timed](Registers& r, std::string&) {
             auto item = conds(r.x[0]);
             auto mutex = get_or_create_host_mutex(reinterpret_cast<void*>(r.x[1]));
-            int rc;
-            if (!timed) {
-                rc = Arm64Signals::wait(item.get(), &mutex->native);
-            } else {
-                timespec ts = *reinterpret_cast<timespec*>(r.x[2]);
-                if (item->monotonic) {
-                    timespec now;
-                    clock_gettime(CLOCK_MONOTONIC, &now);
-                    ts.tv_sec -= now.tv_sec;
-                    if ((ts.tv_nsec -= now.tv_nsec) < 0) { --ts.tv_sec; ts.tv_nsec += 1000000000; }
-                    if (ts.tv_sec < 0) ts = {};
-                    rc = pthread_cond_timedwait_relative_np(&item->cv, &mutex->native, &ts);
-                } else rc = pthread_cond_timedwait(&item->cv, &mutex->native, &ts);
-            }
+            const int rc = timed
+                ? Arm64Signals::timed_wait(item.get(), &mutex->native, item->clock,
+                                           reinterpret_cast<const timespec*>(r.x[2]))
+                : Arm64Signals::wait(item.get(), &mutex->native);
             r.x[0] = rc == ETIMEDOUT ? 110 : rc;
             return true;
         });
     }
     auto cond_clockwait_impl = [](uint64_t cond_ptr, uint64_t mtx_ptr, int clk_id, const timespec* in_ts) -> int {
-        if (!in_ts || in_ts->tv_nsec < 0 || in_ts->tv_nsec >= 1000000000L) return EINVAL;
         auto item = conds(cond_ptr);
         auto mutex = get_or_create_host_mutex(reinterpret_cast<void*>(mtx_ptr));
-        timespec ts = *in_ts;
-        int rc;
-        if (clk_id == 1 || clk_id == 4 || clk_id == 6 || clk_id == 7) {
-            timespec now{};
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            ts.tv_sec -= now.tv_sec;
-            if ((ts.tv_nsec -= now.tv_nsec) < 0) { --ts.tv_sec; ts.tv_nsec += 1000000000L; }
-            if (ts.tv_sec < 0) ts = {};
-            rc = pthread_cond_timedwait_relative_np(&item->cv, &mutex->native, &ts);
-        } else {
-            rc = pthread_cond_timedwait(&item->cv, &mutex->native, &ts);
-        }
+        const auto clock = (clk_id == 1 || clk_id == 4 || clk_id == 6 || clk_id == 7)
+                               ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+        const int rc = Arm64Signals::timed_wait(item.get(), &mutex->native, clock, in_ts);
         return rc == ETIMEDOUT ? 110 : rc;
     };
     bind("pthread_cond_clockwait", [cond_clockwait_impl](Registers& r, std::string&) {

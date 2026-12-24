@@ -28,6 +28,7 @@ void mapped(void* address, size_t length, int prot, int flags, int fd, off_t off
 void unmapped(void* address, size_t length, size_t page_size = 0);
 void protected_range(void* address, size_t length, int prot, size_t page_size = 0);
 void remapped(void* old_address, size_t old_size, void* address, size_t length);
+int set_anonymous_name(uintptr_t start, size_t length, const char* name);
 void set_anonymous_claimable(uintptr_t start, uintptr_t end, bool claimable);
 void owned_host_span_added(uintptr_t start, uintptr_t end);
 void owned_host_span_removed(uintptr_t start, uintptr_t end);

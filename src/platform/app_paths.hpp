@@ -25,6 +25,8 @@ bool installed();
 // Immutable host-only container paths (never exposed as guest mounts).
 std::string container_root();
 std::string host_secure_dir();
+// The driver consumes this data directly. Keep it outside guest-writable mounts.
+int open_pipeline_cache_dir(bool create);
 // Verify that a regular descriptor refers to a readable mount, by identity.
 std::string readable_file_path(int fd, bool writable = false);
 bool directory(std::string_view path, Node* node = nullptr);

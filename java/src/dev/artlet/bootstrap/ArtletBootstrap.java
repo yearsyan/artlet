@@ -1458,8 +1458,9 @@ public final class ArtletBootstrap {
             if (sStopping.get()) {
                 return;
             }
+            // The watchdog measures the whole process, including GPU allocations.
+            // Let ART schedule managed heap collection off this notification path.
             proc.activityManager.dispatchTrimMemory(level);
-            Runtime.getRuntime().gc();
         });
     }
 

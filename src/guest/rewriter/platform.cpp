@@ -29,7 +29,6 @@
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <dlfcn.h>
-#include <poll.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/resource.h>
@@ -387,7 +386,7 @@ void install_platform(Rewriter& engine, Imports& imports) {
     constexpr const char* compatible[] = {
         "puts", "clock",
         "btowc", "modf", "sqrt", "strlcpy", "gmtime",
-        "atanf", "atof", "atol", "atoll", "clock_getres", "difftime", "flock", "frexp",
+        "atanf", "atof", "atol", "atoll", "difftime", "flock", "frexp",
         "isalnum", "isalpha", "isspace", "ldexp", "log10", "log10f",
         "pthread_equal", "setenv", "strcasecmp", "strcoll",
         "strsep", "strxfrm", "tolower", "unsetenv", "usleep",
@@ -944,50 +943,6 @@ void install_platform(Rewriter& engine, Imports& imports) {
     };
     bind("posix_fallocate", posix_fallocate_fn);
     bind("posix_fallocate64", posix_fallocate_fn);
-    bind("__poll_chk", [](Registers& r, std::string&) {
-        auto* fds = reinterpret_cast<struct pollfd*>(r.x[0]);
-        const nfds_t nfds = static_cast<nfds_t>(r.x[1]);
-        const size_t fds_size = static_cast<size_t>(r.x[3]);
-        if (nfds > fds_size / sizeof(struct pollfd)) fortify_fail();
-        const int rc = session::poll(fds, nfds, static_cast<int>(r.x[2]));
-        if (rc < 0) guest_errno = darwin_to_linux_errno(errno);
-        r.x[0] = static_cast<uint64_t>(static_cast<int64_t>(rc));
-        return true;
-    });
-    auto ppoll_fn = [](Registers& r, std::string&) {
-        auto* fds = reinterpret_cast<struct pollfd*>(r.x[0]);
-        const nfds_t nfds = static_cast<nfds_t>(r.x[1]);
-        const auto* tmo = reinterpret_cast<const timespec*>(r.x[2]);
-        int timeout_ms = -1;
-        if (tmo) {
-            const int64_t ms = static_cast<int64_t>(tmo->tv_sec) * 1000 + (tmo->tv_nsec + 999999) / 1000000;
-            timeout_ms = ms > INT32_MAX ? INT32_MAX : (ms < 0 ? 0 : static_cast<int>(ms));
-        }
-        const int rc = ::poll(fds, nfds, timeout_ms);
-        if (rc < 0) guest_errno = darwin_to_linux_errno(errno);
-        r.x[0] = static_cast<uint64_t>(static_cast<int64_t>(rc));
-        return true;
-    };
-    bind("ppoll", ppoll_fn);
-    bind("ppoll64", ppoll_fn);
-    auto ppoll_chk_fn = [](Registers& r, std::string&) {
-        auto* fds = reinterpret_cast<struct pollfd*>(r.x[0]);
-        const nfds_t nfds = static_cast<nfds_t>(r.x[1]);
-        const auto* tmo = reinterpret_cast<const timespec*>(r.x[2]);
-        const size_t fds_size = static_cast<size_t>(r.x[4]);
-        if (nfds > fds_size / sizeof(struct pollfd)) fortify_fail();
-        int timeout_ms = -1;
-        if (tmo) {
-            const int64_t ms = static_cast<int64_t>(tmo->tv_sec) * 1000 + (tmo->tv_nsec + 999999) / 1000000;
-            timeout_ms = ms > INT32_MAX ? INT32_MAX : (ms < 0 ? 0 : static_cast<int>(ms));
-        }
-        const int rc = ::poll(fds, nfds, timeout_ms);
-        if (rc < 0) guest_errno = darwin_to_linux_errno(errno);
-        r.x[0] = static_cast<uint64_t>(static_cast<int64_t>(rc));
-        return true;
-    };
-    bind("__ppoll_chk", ppoll_chk_fn);
-    bind("__ppoll64_chk", ppoll_chk_fn);
     auto readdir_r_fn = [](Registers& r, std::string&) {
         struct BionicDirent {
             uint64_t d_ino;
