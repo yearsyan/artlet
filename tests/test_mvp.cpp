@@ -1,14 +1,18 @@
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <poll.h>
 #include <string>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/eventfd.h>
@@ -665,6 +669,38 @@ void test_frame_telemetry() {
     ARTLET_CHECK(gen2 == gen1 + 1);
     ARTLET_CHECK(tel.build_stats_json(false).get("vsync").get("lateLatchesTotal").as_int() == 0);
     ARTLET_CHECK(tel.build_stats_json(false).get("frames").get("total").as_int() == 0);
+    // Simulate a retained frame waiting on a fence, followed by a queued read.
+    // The worker must observe cancellation and release both jobs before teardown.
+    auto submit = [&](uint64_t id, artlet::gfx::FrameTelemetry::ReadFingerprint read) {
+        tel.record_frame_commit(id, 1, 0, 0, 0, artlet::gfx::RendererKindTag::Cpu,
+                                t0, 0, 0, 0, 0, t0 + 1, std::move(read));
+    };
+    using namespace std::chrono_literals;
+    std::promise<void> started;
+    bool cancelled = false, queued_ran = false;
+    submit(21, [&](const std::atomic_bool& stop) {
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        started.set_value();
+        while (!stop.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        cancelled = stop.load();
+        return 42;
+    });
+    ARTLET_CHECK(started.get_future().wait_for(3s) == std::future_status::ready);
+    submit(22, [&](const auto&) { queued_ran = true; return 43; });
+    tel.shutdown();
+    tel.shutdown();
+    ARTLET_CHECK(cancelled && !queued_ran && !tel.enabled());
+    auto stopped = tel.build_stats_json(false);
+    ARTLET_CHECK(stopped.get("frames").get("visualPending").as_int() == 0);
+    ARTLET_CHECK(stopped.get("frames").get("visualSkippedTotal").as_int() == 2);
+    ARTLET_CHECK(stopped.get("frames").get("visualChangedTotal").as_int() == 0);
+    tel.set_enabled(true);
+    tel.reset();
+    std::promise<bool> restarted;
+    submit(23, [&](const std::atomic_bool& stop) { restarted.set_value(!stop.load()); return 44; });
+    auto result = restarted.get_future();
+    ARTLET_CHECK(result.wait_for(3s) == std::future_status::ready && result.get());
     tel.set_enabled(false);
     std::cout << "[PASS] test_frame_telemetry\n";
 }
@@ -1339,6 +1375,15 @@ void test_cli_config_and_runtime_pack_locator() {
         return std::nullopt;
     };
 
+    {
+        fs::create_directories(base / "plugins");
+        auto plugins = resolve_webview_plugins("", exe_dir, empty_env);
+        ARTLET_CHECK(plugins.found && plugins.path == fs::canonical(base / "plugins"));
+        fs::create_directories(exe_dir / "plugins");
+        plugins = resolve_webview_plugins("", exe_dir, empty_env);
+        ARTLET_CHECK(plugins.found && plugins.path == fs::canonical(exe_dir / "plugins"));
+    }
+
     // 1. Bundled <exe_dir>/runtime auto-discovery.
     {
         auto r = resolve_runtime_pack("", exe_dir, empty_env);
@@ -1457,9 +1502,37 @@ void test_vfs_container_host_isolation() {
     write_touch_file(container / "artlet-compat.json", "{}");
     write_touch_file(container / "device-env.json", "{\"device\":{\"model\":\"Test\"}}");
 
+    const auto plugins = base / "plugins";
+    const auto provider = plugins / "webview-system";
+    const auto archive = provider / "webview.apk";
+    const auto glue = provider / "lib/arm64-v8a/libwebviewchromium_plat_support.so";
+    write_touch_file(archive, "APK");
+    write_touch_file(glue, "lib");
+    write_touch_file(provider / "private.txt");
+    fs::create_directories(provider / "lib/x86_64");
+    fs::create_symlink(glue, provider / "lib/x86_64" / glue.filename());
     ARTLET_CHECK(paths::install("dev.artlet.isolation", apk.string(), container.string(),
-                                pack.string(), "", "", 10042));
+                                pack.string(), "", plugins.string(), 10042));
     const fs::path canon = fs::canonical(container);
+    const char* guest_apk = "/system/app/WebView/WebView.apk";
+    const char* guest_glue = "/system/app/WebView/lib/arm64-v8a/libwebviewchromium_plat_support.so";
+    ARTLET_CHECK(paths::resolve(AT_FDCWD, guest_apk) == fs::canonical(archive).string());
+    ARTLET_CHECK(paths::resolve(AT_FDCWD, guest_glue) == fs::canonical(glue).string());
+    ARTLET_CHECK(paths::webview_guest_path(fs::canonical(archive).string()) == guest_apk);
+    ARTLET_CHECK(paths::webview_guest_path(fs::canonical(glue).string()) == guest_glue);
+    ARTLET_CHECK(paths::resolve(AT_FDCWD, fs::canonical(archive).c_str()).empty());
+    ARTLET_CHECK(paths::resolve(AT_FDCWD, guest_apk, paths::Intent::Write).empty());
+    ARTLET_CHECK(paths::resolve(AT_FDCWD, guest_glue, paths::Intent::Mutate).empty());
+    ARTLET_CHECK(paths::resolve(AT_FDCWD, "/system/app/WebView/private.txt").empty());
+    ARTLET_CHECK(paths::webview_guest_path(fs::canonical(provider / "private.txt").string()).empty());
+    artlet::vfs::Node lib_dir;
+    ARTLET_CHECK(paths::directory("/system/app/WebView/lib", &lib_dir));
+    ARTLET_CHECK(lib_dir.children.size() == 1 && !paths::directory("/system/app/WebView/lib/x86_64"));
+    const int provider_fd = paths::open_host(AT_FDCWD, guest_apk, O_RDONLY, 0);
+    ARTLET_CHECK(provider_fd >= 0);
+    ARTLET_CHECK(paths::readable_file_path(provider_fd) == fs::canonical(archive).string());
+    ARTLET_CHECK(paths::readable_file_path(provider_fd, true).empty());
+    ::close(provider_fd);
 
     // 1. App internal storage (<container>/app) and standard Android aliases are writable.
     ARTLET_CHECK(paths::resolve(AT_FDCWD, "/data/data/dev.artlet.isolation/files/a.txt",

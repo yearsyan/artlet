@@ -17,6 +17,8 @@ artlet --runtime-pack "$PACK" --apk "$APP_APK" --data-dir "$DATA" \
 
 The build uses the NDK toolchain to produce `libwebviewchromium_plat_support.so` for both supported 64-bit ABIs. The APK must include `lib/<abi>/libwebviewchromium.so` and declare the WebView library in its manifest. Use the appropriate APK on each host.
 
+The launcher publishes the APK as `/system/app/WebView/WebView.apk` and the support library under `/system/app/WebView/lib/<abi>/`. These read-only mounts require regular files with a single link. Copy the files into place without symlinks. The guest package manager, asset manager and process maps use the Android paths. The provider class loader reads the dex entries through the virtual APK.
+
 | Host | Guest ABI tested | Standalone APK in the Android 17 source tree |
 | --- | --- | --- |
 | Linux x86-64 | `x86_64` | `external/chromium-webview/140.0.7339.4/x86_64/webview.apk` |
@@ -40,11 +42,11 @@ The host registers the selected package with PackageManager. On first use, a sep
 
 For GPU drawing, rebuild the NDK library above and use a pack with the [HWUI functor bridge](../runtime/patches/frameworks-base/0014-host-webview-functor.patch). The engine checks both capabilities before enabling hardware drawing. CPU windows, software layers and older single-process packs or drawing libraries use Chromium's bitmap path. Set `ARTLET_WEBVIEW_DRAW=software` to force that path independently of the window renderer.
 
-In GPU windows HWUI retains the functor in the display list. RenderThread calls Chromium through the guest ABI and draws into a clip-sized sRGB GLES target. Skia composites the texture on the GPU. ANGLE Metal shares level-zero RGBA8 textures through native Metal storage. The bridge supports GLES drawing without surface overlays. WebGL, Vulkan functors and accelerated video are separate capabilities.
+In GPU windows HWUI retains the functor in the display list. RenderThread synchronizes Chromium state while the UI thread waits for the display list to be prepared. It then draws through the guest ABI into a clip-sized sRGB GLES target. Skia composites the texture on the GPU. ANGLE Metal shares level-zero RGBA8 textures through native Metal storage. The bridge supports GLES drawing without surface overlays. WebGL, Vulkan functors and accelerated video are separate capabilities.
 
-Chromium applies its own [GPU rules](https://github.com/chromium/chromium/blob/140.0.7339.4/gpu/config/software_rendering_list.json#L369-L388) for WebGL. With the Android GPU service in the app process, Chromium 140 checks the GLES reset notification strategy for WebGL 1. Artlet exposes `EGL_EXT_create_context_robustness` through the host extension or the equivalent EGL 1.5 context attributes. Shared contexts must agree on reset notification behavior. WebGL availability depends on the provider and driver.
+Chromium applies its own [GPU rules](https://github.com/chromium/chromium/blob/140.0.7339.4/gpu/config/software_rendering_list.json#L369-L388) for WebGL. With the Android GPU service in the app process, Chromium 140 checks the GLES reset notification strategy for WebGL 1. Artlet uses the host's `EGL_EXT_create_context_robustness` extension when available. On EGL 1.5 drivers without the extension, Artlet first verifies that a temporary GLES context accepts the core attributes and reports the requested reset strategy. Shared contexts must agree on reset notification behavior. WebGL availability depends on the provider and driver.
 
-Set `ARTLET_TRACE_WEBVIEW=1` to log the selected path, first completed `drawGL` callback and draw count at destruction. Creation alone does not confirm GPU drawing. When the driver exposes a robustness extension, `GL_RESET_NOTIFICATION_STRATEGY=8252` records the driver reporting `GL_LOSE_CONTEXT_ON_RESET` for a context requesting reset notifications.
+Set `ARTLET_TRACE_WEBVIEW=1` to log the selected path, first completed `drawGL` callback and draw and sync counts at destruction. Creation alone does not confirm GPU drawing. When the driver exposes a robustness extension, `GL_RESET_NOTIFICATION_STRATEGY=8252` records the driver reporting `GL_LOSE_CONTEXT_ON_RESET` for a context requesting reset notifications.
 
 To compare frame timings, start with `ARTLET_VSYNC_DIAG=1`, wait for navigation to finish, run `artlet ctl frame-stats --reset`, scroll the page and run `artlet ctl frame-stats --samples`. Use the same data directory for the app and its control commands. See [frame statistics](CLI.md#41-subcommands) for sampling details.
 

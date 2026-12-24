@@ -304,6 +304,7 @@ These variables tune host rendering, framework loading, storage, and guest execu
 | `ARTLET_PARALLEL_DEX` | All | `0` disables | enabled | Disable parallel multi-DEX class loader initialization and fall back to serial libcore loading. |
 | `ARTLET_DISABLE_DRM_VBLANK` | Linux | `1` disables | enabled | Skip `/dev/dri/card*` DRM vblank pacing. Without vblank timestamps, the timer uses the display refresh rate reported by SDL. A software timer can drive a GPU renderer. |
 | `ARTLET_DISABLE_IOSURFACE` | macOS | `1` disables | enabled | Disable zero-copy `IOSurface` Metal frame sharing and fall back to CPU readback. |
+| `ARTLET_WEBVIEW_DRAW` | All | `software` | unset | Force the [system WebView](WEBVIEW.md) to draw into a bitmap. The window renderer is unchanged. |
 | `ARTLET_DISABLE_DMABUF` | Linux | `1` disables | enabled | Disable both Linux GPU presentation paths and use the RGBA callback. |
 | `ARTLET_EGL_PRESENT` | Linux | `0 \| 1` | `1` | Allow [display-local EGLImage presentation](COMPATIBILITY.md#shared-graphics-buffers) when DMA-BUF export is unavailable. Set to `0` to disable this fallback. |
 | `ARTLET_D3D12_SHADOW_FILTER` | Linux | `0 \| 1` | `1` | Use implicit sampling for [level-zero shadow comparisons](COMPATIBILITY.md#guest-gles) on Mesa D3D12. |
@@ -323,6 +324,7 @@ All tracing hooks are zero-overhead when unset and write diagnostic output to `s
 | `ARTLET_TRACE_STARTUP` | All | `=1` | Log monotonic timestamps (`[Artlet][STARTUP]`) for major startup phases, DEX loading, first traversal/draw, and ARM64 block translation timings. |
 | `ARTLET_TRACE_ART_STARTUP` | All | `=1` (requires `ARTLET_TRACE_STARTUP=1`) | Pass `-verbose:startup` to Host ART during VM creation. |
 | `ARTLET_TRACE_FRAME_WORK` | All | `=1` | Log per-frame traversal timing in `HostViewRoot` independently of `--vsync-diag`. |
+| `ARTLET_TRACE_WEBVIEW` | All | `=1` | Log the WebView drawing path, GLES reset strategy where available, first completed GPU draw and functor draw and sync counts at teardown. |
 | `ARTLET_TRACE_AUDIO` | All | Set (any value) | Log audio device period, requested/allocated buffer sizes, effective gain, queued bytes, non-silent counts, and underruns. |
 | `ARTLET_TRACE_MEDIA` | All | Non-empty and `!=0` | Log hardware video backend probing, codec dimensions, timestamps, and `Surface` frame publication. |
 | `ARTLET_SHUTDOWN_DIAG` | All | `=1` | Log live GPU surface count and `DestroyJavaVM` return code during shutdown. |
