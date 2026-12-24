@@ -618,13 +618,9 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
     }
 
     uint64_t display_gen = 1;
-    uint32_t cached_rate_num = 60;
-    uint32_t cached_rate_den = 1;
     auto sync_host_display_rate = [&](bool force_notify_java) {
         if (is_dummy_driver || backend.is_controlled_clock()) return;
         const auto sample = query_sdl_display_timing(window, display_gen++);
-        cached_rate_num = sample.refresh_num;
-        cached_rate_den = sample.refresh_den;
         const bool rate_changed = HostVsyncEngine::instance().update_display_timing(sample);
         if (rate_changed || force_notify_java) {
             backend.notify_display_refresh_rate(
@@ -1342,13 +1338,6 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
             clear_transition_resources();
         }
 
-        auto notify_present_phase = [&]() {
-            if (actual_vsync > 0 && native_vsync_source) {
-                native_vsync_source->on_present_completed(
-                    pal::host_monotonic_ns(), cached_rate_num, cached_rate_den);
-            }
-        };
-
         if (tr.active) {
 #if defined(__APPLE__)
             if (transition_has_metal_snapshot && metal && metal->has_resize_snapshot() &&
@@ -1396,7 +1385,6 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                         hud_dirty = true;
                     }
                     backend.record_present(shared.window_image ? PresentPath::EglImage : PresentPath::DmaBuf);
-                    notify_present_phase();
                     return true;
                 }
             }
@@ -1481,7 +1469,6 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                         if (error) *error = std::string("SDL transition draw failed: ") + SDL_GetError();
                         return false;
                     }
-                    notify_present_phase();
                     return true;
                 }
             }
@@ -1576,7 +1563,6 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
             }
             if (last_frame_id != 0) backend.record_present(upload_path);
         }
-        notify_present_phase();
         return true;
     };
 
@@ -1716,6 +1702,7 @@ bool SdlWindow::run(runtime::IRuntimeBackend& backend,
                             SDL_DisplayID cur_disp = SDL_GetDisplayForWindow(window);
                             if (cur_disp == 0 || ev.display.displayID == cur_disp) {
                                 sync_host_display_rate(/*force_notify_java=*/false);
+                                if (native_vsync_source) native_vsync_source->on_window_changed(window);
                             }
                             break;
                         }
