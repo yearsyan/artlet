@@ -96,6 +96,13 @@ Artlet executes unmodified Android `.so` libraries in-process through an Android
 - **Linux x86_64 native (`GuestLoader`)**: Loads x86_64 Android ELFs directly and rebinds imports to Artlet's Bionic/NDK shims.
 - **Linux ARM64 translation (Dynarmic)**: Optional (`-DARTLET_ENABLE_ARM64_TRANSLATION=ON`) ARM64-to-x86_64 JIT built on patched Dynarmic 6.7.0 with direct host memory access.
 - **macOS ARM64 rewriter (Capstone)**: Built-in ARM64 basic-block binary rewriter for Apple Silicon, handling Darwin ABI transitions, TLS/syscall redirection, and PAC pointer authentication (`x16`, zero, and `SP` modifiers, including `RETAA`/`RETAB`).
+  The rewriter reserves one demand-paged 512 MiB JIT mapping. Each 128 MiB segment holds up to 120 MiB of translated code and 8 MiB of local stubs. Resume and return stubs stay within branch range of their owner. Direct branches that cannot reach another segment use the dispatcher.
+
+For a named JNI method, each backend first checks the library loaded by ART.
+If the `Java_*` export is absent, the loader searches that library's
+`DT_NEEDED` dependencies in breadth-first order. The search stays within
+the handle's load group. Lifecycle callbacks such as `JNI_OnLoad` are resolved
+only on the library itself.
 
 ### `/proc/self/maps` & ELF Alignment
 
@@ -104,6 +111,7 @@ Artlet executes unmodified Android `.so` libraries in-process through an Android
 - The ELF loader publishes `PT_LOAD`, `RELRO`, and `BSS` ranges with guest memory permissions before running constructors, allowing raw ARM64 code pages to stay non-executable on translated hosts.
 - Legacy Android ELFs compiled with 64 KB `PT_LOAD` alignment and 4 KB `RELRO` boundaries are shifted by 4 KB inside an aligned anonymous reservation when needed on 16 KB page hosts (such as Apple Silicon) so `RELRO` does not share a page with writable data.
 - Dynamic guest `mmap`, `mprotect`, and `munmap` calls update the logical map table alongside ART-mapped APKs and boot jars.
+- Each read enumerates current file mappings in the platform layer. macOS first requests file-backed regions from XNU and falls back to a full region walk if that query is unavailable. Only paths with an Android translation appear in the guest view.
 
 ---
 
@@ -179,6 +187,16 @@ the same command list. ARM64 callers receive guest-callable entries for the
 translator or rewriter. The bridge forwards core commands to the host driver and
 owns Android surface and swapchain handles. CMake uses installed Vulkan headers
 or fetches a pinned header archive at configure time.
+
+The instance records the requested API version and enabled instance extensions.
+The device inherits these and caps the version at the physical device's API.
+The extension table distinguishes Android window-system commands, KHR aliases
+implemented with host 1.1 functions and extensions required from the driver.
+Feature and property queries build a temporary chain of supported structures
+and copy results back without relinking guest memory. Device creation rejects
+unsupported feature requests. Only the compositor enables its private image
+export extensions. If that fails, device creation retries with all the
+guest-requested driver extensions intact.
 
 `Window.takeSurface` uses a separate SurfaceView producer with the window's
 normal lifecycle. The surface registry allows one active EGL or Vulkan producer

@@ -353,6 +353,7 @@ add_library(artlet_guest STATIC
     src/guest/ndk/android_gles.cpp
     src/guest/ndk/android_egl.cpp
     src/guest/ndk/android_vulkan.cpp
+    src/guest/ndk/vulkan_extensions.cpp
     src/guest/ndk/vulkan_buffer.cpp
     src/guest/ndk/vulkan_transfer.cpp
     src/guest/ndk/vulkan_wsi.cpp
@@ -515,6 +516,11 @@ if(ARTLET_BUILD_TESTS)
     target_link_libraries(artlet_buffer_gpu_tests PRIVATE artlet_gfx)
     add_test(NAME artlet_buffer_gpu_tests COMMAND artlet_buffer_gpu_tests)
     set_tests_properties(artlet_buffer_gpu_tests PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+    add_executable(artlet_vulkan_tests tests/test_vulkan.cpp)
+    target_link_libraries(artlet_vulkan_tests PRIVATE artlet_guest artlet_core)
+    target_include_directories(artlet_vulkan_tests SYSTEM PRIVATE ${ARTLET_VULKAN_HEADERS})
+    add_test(NAME artlet_vulkan_tests COMMAND artlet_vulkan_tests)
+    set_tests_properties(artlet_vulkan_tests PROPERTIES TIMEOUT 30)
     add_executable(artlet_transaction_tests tests/test_surface_transaction.cpp)
     target_link_libraries(artlet_transaction_tests PRIVATE artlet_gfx)
     add_test(NAME artlet_transaction_tests COMMAND artlet_transaction_tests)

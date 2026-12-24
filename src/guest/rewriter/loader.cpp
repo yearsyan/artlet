@@ -684,7 +684,7 @@ void* Loader::lookup_for_art(const GuestModule& module, const char* name, const 
         shorty = name;
     auto& rt = runtime();
     std::lock_guard lock(rt.mu);
-    auto sym = module.lookup_defined_symbol(name);
+    auto sym = dl::lookup_art_symbol(module, name);
     if (sym.found && sym.sym_type == elf::kSttFunc && shorty)
         return rt.jni.entry(sym.address, shorty, last_error, critical);
     return nullptr;

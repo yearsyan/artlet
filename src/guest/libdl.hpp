@@ -76,6 +76,9 @@ struct Handle {
 
 using Scope = std::vector<const GuestModule*>;
 
+// Resolve a named native method in the ART library handle's local load group.
+SymbolLookupResult lookup_art_symbol(const GuestModule& module, const char* name);
+
 // A thread entry or TLS destructor can outlive the caller's dlopen handle.
 // Persistent JNI and host callback trampolines require a process lifetime pin.
 using Lease = std::shared_ptr<void>;

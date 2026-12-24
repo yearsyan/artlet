@@ -216,7 +216,7 @@ std::shared_ptr<GuestModule> GuestLoader::load_for_art(const char* libpath, int 
 
 void* GuestLoader::lookup_for_art(const GuestModule& module, const char* symbol_name) {
     if (!symbol_name || !*symbol_name) return nullptr;
-    return materialize_symbol_address(module.lookup_defined_symbol(symbol_name));
+    return materialize_symbol_address(dl::lookup_art_symbol(module, symbol_name));
 }
 
 void* GuestLoader::dlopen_guest(const char* filename, int flags, const dl::ExtInfo* ext, uintptr_t caller) {

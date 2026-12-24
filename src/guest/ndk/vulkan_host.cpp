@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdio>
 #include <dlfcn.h>
+#include <string_view>
 #include <vector>
 
 namespace artlet::guest::vk {
@@ -24,12 +25,8 @@ Driver load_driver() {
     }
     if (!lib) return {};
     Driver result;
-#if defined(__linux__)
-    result.image_format = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
-        dlsym(lib, "vkGetPhysicalDeviceImageFormatProperties2"));
-    result.format = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties2>(
-        dlsym(lib, "vkGetPhysicalDeviceFormatProperties2"));
-#endif
+    // Do not make a 1.0 driver unusable when an optional 1.1 export is absent.
+    bool complete11 = true;
 #define ARTLET_VK_Core(name)                                                                       \
     result.name = reinterpret_cast<PFN_##name>(dlsym(lib, #name));                                 \
     if (!result.name) {                                                                            \
@@ -39,12 +36,30 @@ Driver load_driver() {
     }
 #define ARTLET_VK_Bridge(name) ARTLET_VK_Core(name)
 #define ARTLET_VK_Local(name)
-#define ARTLET_VK(scope, kind, name) ARTLET_VK_##kind(name)
+#define ARTLET_VK_Core11(name)                                                                    \
+    result.name = reinterpret_cast<PFN_##name>(dlsym(lib, #name));                                 \
+    complete11 &= result.name != nullptr;
+#define ARTLET_VK_Bridge11(name) ARTLET_VK_Core11(name)
+#define ARTLET_VK_Local11(name)
+#define ARTLET_VK(scope, kind, name)                                                              \
+    if constexpr (std::string_view(#scope).ends_with("11")) {                                     \
+        ARTLET_VK_##kind##11(name)                                                                 \
+    } else {                                                                                       \
+        ARTLET_VK_##kind(name)                                                                     \
+    }
 #include "guest/ndk/vulkan_commands.inc"
 #undef ARTLET_VK
 #undef ARTLET_VK_Core
 #undef ARTLET_VK_Bridge
 #undef ARTLET_VK_Local
+#undef ARTLET_VK_Core11
+#undef ARTLET_VK_Bridge11
+#undef ARTLET_VK_Local11
+    auto version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+        result.vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"));
+    uint32_t supported = 0;
+    if (complete11 && version && version(&supported) == VK_SUCCESS && supported >= VK_API_VERSION_1_1)
+        result.api_version = VK_API_VERSION_1_1;
     result.error = nullptr;
     return result;
 }
@@ -59,12 +74,7 @@ const Driver& driver() {
 VkResult create_host_instance(VkApplicationInfo app, VkInstance* out) {
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pNext = nullptr;
-    app.apiVersion = VK_API_VERSION_1_0;
-    auto version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
-        driver().vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"));
-    uint32_t supported = 0;
-    if (version && version(&supported) == VK_SUCCESS && supported >= VK_API_VERSION_1_1)
-        app.apiVersion = VK_API_VERSION_1_1;
+    app.apiVersion = driver().api_version;
     VkInstanceCreateInfo host{};
     host.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     host.pApplicationInfo = &app;
@@ -146,7 +156,8 @@ gfx::VulkanCapabilities inspect_devices(const Driver& vk, VkInstance instance) {
         best_rank = rank;
         best.device = props.deviceName;
         best.type = device_type(type);
-        best.api_version = VK_API_VERSION_1_0;
+        best.api_version = std::min(vk.api_version, props.apiVersion >= VK_API_VERSION_1_1
+                                                        ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0);
         best.hardware_level = level;
         best.reason = hardware ? (level < 0 ? "missing_etc2" : "")
                                : (type == VK_PHYSICAL_DEVICE_TYPE_CPU ? "software_device"

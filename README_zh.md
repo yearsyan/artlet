@@ -18,7 +18,7 @@ Artlet 不启动虚拟机或容器，也不依赖内核 `/dev/binder` 驱动与�
 | --- | --- | --- |
 | **开源情况** | 开源（MIT + AOSP 补丁与构建配方） | 闭源二进制（Android CLI 实验功能） |
 | **原生库 (`.so`)** | Linux `x86_64` 直跑 + Dynarmic `arm64-v8a` 转译；macOS `arm64-v8a` 指令改写 | 加载宿主同架构 ELF（Linux `x86_64`、macOS `arm64-v8a`） |
-| **图形与多媒体** | Skia CPU、宿主 GPU（EGL/GLES、ANGLE Metal）、应用侧 Vulkan 1.0 与 FIFO 呈现、可选硬件 AVC/HEVC | 宿主窗口 + ANGLE GPU 渲染 |
+| **图形与多媒体** | Skia CPU、宿主 GPU（EGL/GLES、ANGLE Metal）、应用侧 Vulkan 最高支持 1.1 与 FIFO 呈现、可选硬件 AVC/HEVC | 宿主窗口 + ANGLE GPU 渲染 |
 | **WebView 实现** | 可选独立版 Android WebView APK，单进程运行，支持 HWUI GPU 绘制和软件回退 | 内置 Android `webview.apk`，直接加载 `libwebviewchromium.so` 对接 ANGLE |
 | **调试与控制** | 本地 JSON-RPC + 共享内存同帧 UI 树/截图、基础 ADB / `scrcpy`（不支持 `am instrument`） | 内置 `adbd`，直接支持 `adb install` 与 `am instrument` 测试 |
 | **软件兼容性** | 系统服务部分实现，不支持多进程和 DRM，加固壳 APK 易失败 | 较高；官方 AOSP 桩与原生 WebView 更成熟，但 Linux 下需 APK 自带 `x86_64` 库 |

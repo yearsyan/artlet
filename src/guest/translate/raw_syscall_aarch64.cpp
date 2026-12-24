@@ -494,14 +494,45 @@ void handle_aarch64_raw_syscall(GuestThreadContext& ctx) {
             }
             break;
         }
-        case kNrFutex:
-            if ((a1 & FUTEX_CMD_MASK) == FUTEX_WAIT && !a3) {
-                timespec tick{0, 20000000};
-                do {
+        case kNrFutex: {
+            // Use absolute WAIT_BITSET slices to service guest signals even in
+            // long timed waits. Convert a relative WAIT deadline exactly once.
+            const int cmd = int(a1) & FUTEX_CMD_MASK;
+            const bool realtime = a1 & FUTEX_CLOCK_REALTIME;
+            if ((cmd == FUTEX_WAIT && !realtime) || cmd == FUTEX_WAIT_BITSET) {
+                const auto clock = realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+                const int flags = (int(a1) & ~FUTEX_CMD_MASK) | FUTEX_WAIT_BITSET;
+                const uint32_t bits = cmd == FUTEX_WAIT ? FUTEX_BITSET_MATCH_ANY : uint32_t(a5);
+                const auto now = [clock]() {
+                    timespec ts{};
+                    clock_gettime(clock, &ts);
+                    return __int128(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+                };
+                auto start = now();
+                __int128 deadline = 0;
+                if (a3) {
+                    const auto ts = *reinterpret_cast<const timespec*>(strip_a64_tbi(a3));
+                    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) {
+                        ret = -EINVAL;
+                        break;
+                    }
+                    deadline = __int128(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+                    if (cmd == FUTEX_WAIT) deadline += start;
+                }
+                for (;;) {
+                    const auto end = start + 20000000;
+                    const bool last = a3 && end >= deadline;
+                    const auto ns = last ? deadline : end;
+                    timespec tick{time_t(ns / 1000000000), long(ns % 1000000000)};
                     ret = linux_ret(::syscall(SYS_futex, reinterpret_cast<void*>(strip_a64_tbi(a0)),
-                                              int(a1), uint32_t(a2), &tick, nullptr, 0));
-                    if (ret == -ETIMEDOUT && Arm64Signals::current().poll()) ret = -EINTR;
-                } while (ret == -ETIMEDOUT);
+                                              flags, uint32_t(a2), &tick, nullptr, bits));
+                    if (ret != -ETIMEDOUT || last) break;
+                    if (Arm64Signals::current().poll()) {
+                        ret = -EINTR;
+                        break;
+                    }
+                    start = now();
+                }
                 break;
             }
             ret = linux_ret(::syscall(SYS_futex,
@@ -511,6 +542,7 @@ void handle_aarch64_raw_syscall(GuestThreadContext& ctx) {
                                       reinterpret_cast<void*>(strip_a64_tbi(a4)),
                                       static_cast<uint32_t>(a5)));
             break;
+        }
         case kNrClockGettime:
             ret = linux_ret(::clock_gettime(static_cast<clockid_t>(a0),
                                             reinterpret_cast<struct timespec*>(strip_a64_tbi(a1))));

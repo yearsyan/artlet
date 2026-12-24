@@ -71,6 +71,22 @@ static Scope local_group(const GuestModule& module) {
     return queue;
 }
 
+SymbolLookupResult lookup_art_symbol(const GuestModule& module, const char* name) {
+    auto result = module.lookup_defined_symbol(name);
+    // A facade loaded by Java can export its Java_* methods through DT_NEEDED.
+    // Keep lifecycle hooks local so a dependency's JNI_OnLoad is not run again
+    // for each facade. Never search unrelated images or virtual system libs.
+    if (result.found || !name || !std::string_view(name).starts_with("Java_") ||
+        module.dependencies.empty()) return result;
+    for (auto* dependency : local_group(module)) {
+        if (dependency == &module || dependency->state == ModuleState::Failed) continue;
+        auto candidate = dependency->lookup_defined_symbol(name);
+        if (candidate.found && (candidate.sym_type == elf::kSttFunc ||
+                                candidate.sym_type == elf::kSttGnuIfunc)) return candidate;
+    }
+    return {};
+}
+
 void State::expose(const GuestModule& module, int flags, Entry* entry) {
     auto queue = local_group(module);
     for (const auto* m : queue) {

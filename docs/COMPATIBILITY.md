@@ -6,7 +6,7 @@ This document summarizes Artlet's current compatibility across **native librarie
 
 ## 1. Native Libraries (`.so` / NDK ABI)
 
-The matrix covers **26** public `.so` libraries in the Android NDK r28 (API 35) ARM64 sysroot. The static audit (`scripts/audit_ndk_abi.py`) finds the same **2,897** registered symbols on **Linux ARM64 (Dynarmic)** and **macOS ARM64 (Rewriter)**. The GLES libraries dispatch dynamically through `HostGlesDispatch`. Linux x86_64 (`GuestLoader`) shares the same Bionic and NDK adaptation layer.
+The matrix covers **26** public `.so` libraries in the Android NDK r28 (API 35) ARM64 sysroot. The static audit (`scripts/audit_ndk_abi.py`) finds the same **2,997** registered symbols on **Linux ARM64 (Dynarmic)** and **macOS ARM64 (Rewriter)**. The GLES libraries dispatch dynamically through `HostGlesDispatch`. Linux x86_64 (`GuestLoader`) shares the same Bionic and NDK adaptation layer.
 
 Of the 26 public NDK libraries, **11 are complete or symbol-complete**, **5 are functional**, **3 are partial**, **1 is app-bundled**, **1 is unimplemented**, and **5 are out of scope / deprecated**.
 
@@ -28,10 +28,10 @@ Of the 26 public NDK libraries, **11 are complete or symbol-complete**, **5 are 
 | `libEGL.so` | 49 / 73 (67.1%) | Functional | EGL 1.4/1.5 contexts, surfaces, `EGLImageKHR`, and sync fences |
 | `libGLESv2.so` | Dynamic (204 symbols) | Functional | Forwarded by name via `HostGlesDispatch` to host EGL/GLES or ANGLE Metal |
 | `libGLESv3.so` | Dynamic (418 symbols) | Functional | Forwarded by name via `HostGlesDispatch` to host EGL/GLES or ANGLE Metal |
-| `libmediandk.so` | 71 / 304 (23.4%) | Partial | `AMediaFormat` typed accessors and synchronous `AMediaCodec` AVC/HEVC encode/decode + `Surface` output; `AMediaDrm` reports no DRM schemes; omits `AMediaExtractor`/`AMediaMuxer` and async codec callbacks |
+| `libmediandk.so` | 106 / 304 (34.9%) | Partial | Typed `AMediaFormat` accessors and synchronous AVC/HEVC codecs with surface output. `AMediaExtractor` exposes an empty extractor and rejects data sources. DRM schemes, container demuxing, muxing and asynchronous codec callbacks are unavailable. |
 | `libjnigraphics.so` | 6 / 39 (15.4%) | Partial | Full `AndroidBitmap_*` family (6/6, including `getHardwareBuffer` and PNG `compress`); omits `AImageDecoder_*` (33) |
 | `libc++.so` | App-bundled | App-bundled | Linker script (`INPUT(-lc++_shared)`) in the NDK; apps ship `libc++_shared.so` or link statically over Artlet's Bionic/locale/`dl_iterate_phdr` base |
-| `libvulkan.so` | 149 / 233 (63.9%) | Partial | Vulkan 1.0 entry points, instance version query, Android surfaces and FIFO swapchains. See [Guest Vulkan](#guest-vulkan). |
+| `libvulkan.so` | 180 / 233 (77.3%) | Partial | Vulkan 1.0 and 1.1 core entry points, selected KHR aliases, Android surfaces and FIFO swapchains. See [Guest Vulkan](#guest-vulkan). |
 | `libcamera2ndk.so` | 0 / 72 (0.0%) | Unimplemented | NDK Camera2 API |
 | `libGLESv1_CM.so` | 0 / 278 (0.0%) | Out of scope | Legacy fixed-function OpenGL ES 1.x |
 | `libOpenMAXAL.so` | 0 / 44 (0.0%) | Out of scope | Superseded by `libmediandk.so` |
@@ -127,10 +127,24 @@ copy synchronously on the producer.
 
 ### Guest Vulkan
 
-Artlet provides a virtual `libvulkan.so` for APKs. With a working host graphics
-queue it reports Vulkan 1.0 and exposes
-`VK_KHR_surface`, `VK_KHR_android_surface` and `VK_KHR_swapchain`. The NDK count
-measures registered entry points. It does not measure Vulkan conformance.
+Artlet provides a virtual `libvulkan.so` for APKs. The loader supports Vulkan
+1.0 and exposes the 1.1 core commands when the host exports the required entry
+points. Each physical device reports at most the version it supports. The NDK
+count measures symbol coverage. It does not establish Vulkan conformance.
+
+The bridge implements `VK_KHR_surface`, `VK_KHR_android_surface`,
+`VK_KHR_get_surface_capabilities2` and `VK_KHR_swapchain`. Where 1.1 is available,
+1.0 clients can enable selected KHR extensions promoted to 1.1, including
+`VK_KHR_get_physical_device_properties2`, `VK_KHR_get_memory_requirements2` and
+`VK_KHR_bind_memory2`. Device groups contain one GPU and support local present
+only. Swapchain image aliasing is unavailable.
+
+The selected driver determines support for memory budgets, image format lists,
+mirror clamp, driver properties, ASTC HDR and ASTC decode modes, scalar block
+layout, viewport index and layer outputs, 64-bit shader atomics and
+`VK_KHR_shader_float16_int8`. Query arithmetic features independently of 16-bit
+storage. Use the guest extension enumerators for the available names and
+enable the extensions at device creation.
 
 The first Vulkan query checks the host driver. If the loader, instance or
 graphics queue is unavailable, guest instance creation returns
@@ -140,12 +154,18 @@ acceleration. Android `PackageManager` exposes `android.hardware.vulkan.level`
 and `android.hardware.vulkan.version` only when one GPU satisfies the
 [Android hardware level requirements](https://developer.android.com/reference/android/content/pm/PackageManager#FEATURE_VULKAN_HARDWARE_LEVEL).
 Level 0 requires ETC2. Level 1 requires the additional feature set on that same
-device. The advertised version is capped at 1.0. Compute and dEQP levels are
+device. The advertised version is capped at 1.1. Compute and dEQP levels are
 unadvertised.
 
 - Linux loads `libvulkan.so.1`. The selected ICD can be a GPU driver or a software
   implementation such as Mesa lavapipe. Check the device name in the
   `[Artlet][Vulkan]` swapchain log.
+  If character textures appear corrupted on Intel Linux, compare
+  `vulkaninfo` with `vk_require_astc=true vulkaninfo` on the same GPU. On
+  Lunar Lake with Mesa 26.2.4, this switched `textureCompressionASTC_LDR`
+  from false to true and restored the textures. To use the driver's ASTC
+  emulation for one launch, prefix the Artlet command with
+  `vk_require_astc=true`. Artlet leaves the driver setting unchanged.
 - Apple Silicon loads `libMoltenVK.dylib` directly. The Homebrew installation
   (`brew install molten-vk`) is supported. The loader and driver are optional for GLES apps.
 - `--renderer` selects the Android UI renderer. `ARTLET_ANGLE_BACKEND` selects the

@@ -38,7 +38,13 @@
 namespace artlet::guest::a64 {
 namespace {
 
-constexpr size_t kCapacity = 120u << 20; // within a single B immediate range
+// Keep one demand-paged MAP_JIT reservation. AArch64 B has a signed imm26
+// scaled by four, so every instruction can reach its own segment's stubs.
+// Direct links outside branch range retain the original dispatcher exit.
+constexpr size_t kSegmentSize = 128u << 20;
+constexpr size_t kCodePerSegment = 120u << 20;
+constexpr size_t kSegmentCount = 4;
+constexpr size_t kCapacity = kSegmentSize * kSegmentCount;
 
 extern "C" Result artlet_a64_enter(const Arguments*, void*, uintptr_t*);
 extern "C" void artlet_a64_exit_unaligned();
@@ -75,6 +81,8 @@ struct Invocation {
     uint64_t x18 = 0;
     uint64_t saved = 0;
     UnalignedTrap trap{};
+    const Registers* interrupted = nullptr;
+    uintptr_t guest_pc = 0;
 };
 thread_local Invocation* current;
 
@@ -393,6 +401,19 @@ int64_t futex(const uint64_t* args) {
 }
 
 class Arena {
+    struct Pool {
+        size_t next = 0;
+        std::multimap<size_t, uint8_t*> free;
+
+        uint8_t* reuse(size_t size) {
+            auto it = free.find(size);
+            if (it == free.end()) return nullptr;
+            auto* addr = it->second;
+            free.erase(it);
+            return addr;
+        }
+    };
+
 public:
     ~Arena() { if (base_) munmap(base_, kCapacity); }
 
@@ -416,16 +437,17 @@ public:
         }
         const size_t bytes = words.size() * sizeof(uint32_t);
         const size_t size = (bytes + 15) & ~size_t(15);
-        uint8_t* addr;
-        if (auto slot = free_.find(size); slot != free_.end()) {
-            addr = slot->second;
-            free_.erase(slot);
-        } else {
-            if (size > kCapacity - used) {
+        auto* addr = code_.reuse(size);
+        if (!addr) {
+            size_t offset = code_.next;
+            const size_t local = offset % kSegmentSize;
+            if (size > kCodePerSegment - local) offset += kSegmentSize - local;
+            if (offset >= kCapacity || size > kCodePerSegment) {
                 error = "AArch64 code cache full";
                 return nullptr;
             }
-            addr = base_ + used;
+            addr = base_ + offset;
+            code_.next = offset + size;
             used += size;
         }
         if (write_protect_) pthread_jit_write_protect_np(0);
@@ -435,17 +457,23 @@ public:
         return reinterpret_cast<uint32_t*>(addr);
     }
 
-    uint8_t* alloc_aligned(size_t size, std::string& error) {
-        if (auto slot = free_.find(size); slot != free_.end()) {
-            uint8_t* addr = slot->second;
-            free_.erase(slot);
-            return addr;
-        }
-        if (size > kCapacity - used) {
-            error = "AArch64 code cache full";
+    // A resume stub branches to a block. A return stub is reached from an
+    // edge. Both must stay near their owner even after recycling.
+    uint8_t* alloc_stub(const void* owner, size_t size, std::string& error) {
+        const auto offset = reinterpret_cast<uintptr_t>(owner) - reinterpret_cast<uintptr_t>(base_);
+        if (offset >= kCapacity) {
+            error = "AArch64 stub owner outside code cache";
             return nullptr;
         }
-        uint8_t* addr = base_ + used;
+        const size_t segment = offset / kSegmentSize;
+        auto& pool = stubs_[segment];
+        if (auto* addr = pool.reuse(size)) return addr;
+        if (size > kSegmentSize - kCodePerSegment - pool.next) {
+            error = "AArch64 local stub pool full";
+            return nullptr;
+        }
+        uint8_t* addr = base_ + segment * kSegmentSize + kCodePerSegment + pool.next;
+        pool.next += size;
         used += size;
         return addr;
     }
@@ -455,13 +483,13 @@ public:
     uint32_t* publish_unaligned_stub(uint32_t* target_body, unsigned pad, std::string& error) {
         if (!base_ || pad == 0 || pad >= 16) return nullptr;
         constexpr size_t kStubSize = 16;
-        uint8_t* addr = alloc_aligned(kStubSize, error);
+        uint8_t* addr = alloc_stub(target_body, kStubSize, error);
         if (!addr) return nullptr;
         auto* stub = reinterpret_cast<uint32_t*>(addr);
         const auto disp = (reinterpret_cast<intptr_t>(target_body) -
                            reinterpret_cast<intptr_t>(stub + 2)) / 4;
         if (disp < -(1LL << 25) || disp >= (1LL << 25)) {
-            free_.emplace(kStubSize, addr);
+            recycle(stub, kStubSize);
             error = "AArch64 unaligned resume target out of branch range";
             return nullptr;
         }
@@ -484,7 +512,7 @@ public:
                                              unsigned pad, std::string& error) {
         if (!base_ || pad == 0 || pad >= 16 || load_words < 2 || load_words > 5) return nullptr;
         constexpr size_t kStubSize = 32;
-        uint8_t* addr = alloc_aligned(kStubSize, error);
+        uint8_t* addr = alloc_stub(kpush_code, kStubSize, error);
         if (!addr) return nullptr;
         auto* stub = reinterpret_cast<uint32_t*>(addr);
         const uint32_t* resume_pc = kpush_code + load_words + 2;
@@ -492,7 +520,7 @@ public:
         const auto disp = (reinterpret_cast<intptr_t>(resume_pc) -
                            reinterpret_cast<intptr_t>(stub + branch_idx)) / 4;
         if (disp < -(1LL << 25) || disp >= (1LL << 25)) {
-            free_.emplace(kStubSize, addr);
+            recycle(stub, kStubSize);
             error = "AArch64 unaligned literal resume target out of branch range";
             return nullptr;
         }
@@ -516,7 +544,7 @@ public:
                                          unsigned pad, std::string& error) {
         if (!base_ || pad == 0 || pad >= 16) return nullptr;
         constexpr size_t kStubSize = 64;
-        uint8_t* addr = alloc_aligned(kStubSize, error);
+        uint8_t* addr = alloc_stub(edge, kStubSize, error);
         if (!addr) return nullptr;
         uint32_t words[16]{};
         words[0] = 0xd10003ffu | (pad << 10);  // sub sp, sp, #pad
@@ -585,13 +613,17 @@ public:
     }
 
     void recycle(uint32_t* entry, size_t bytes) {
-        free_.emplace((bytes + 15) & ~size_t(15), reinterpret_cast<uint8_t*>(entry));
+        auto* addr = reinterpret_cast<uint8_t*>(entry);
+        const size_t offset = addr - base_;
+        auto& pool = offset % kSegmentSize < kCodePerSegment ? code_ : stubs_[offset / kSegmentSize];
+        pool.free.emplace((bytes + 15) & ~size_t(15), addr);
     }
 
     size_t used = 0;
 private:
     std::vector<uint32_t*> links_;
-    std::multimap<size_t, uint8_t*> free_;
+    Pool code_;
+    std::array<Pool, kSegmentCount> stubs_;
     uint8_t* base_ = nullptr;
     std::atomic<uintptr_t> published_base_{0};
     bool write_protect_ = false;
@@ -1280,7 +1312,10 @@ struct Rewriter::Impl {
                 if (kind == Exit::Call) regs.x[30] = pc + 4;
                 break;
             case Exit::Syscall:
+                inv.interrupted = &regs;
+                inv.guest_pc = pc;
                 regs.x[0] = syscall(regs.x[8], regs.x);
+                inv.interrupted = nullptr;
                 break;
             case Exit::ThreadPointer:
                 if ((op & 31) != 31) {
@@ -1302,8 +1337,12 @@ struct Rewriter::Impl {
             }
         }
         if (const Import* fn = imports.find(target)) {
+            inv.interrupted = &regs;
+            inv.guest_pc = regs.x[30];
             Arm64Signals::current().poll();
-            if (!(*fn)(regs, error)) return nullptr;
+            const bool ok = (*fn)(regs, error);
+            inv.interrupted = nullptr;
+            if (!ok) return nullptr;
             target = regs.x[30];
         }
         if (target == kReturn) return nullptr;
@@ -1708,11 +1747,18 @@ bool Rewriter::invoke(uintptr_t pc, const Arguments& args, Result* result, std::
     Impl::Running running(*impl_);
     uint32_t* entry = impl_->lookup(pc, *running.slot, error);
     if (!entry) return false;
-    Arm64Signals::current().attach(this, [](void* ctx, uintptr_t handler, unsigned sig, const void* info) {
+    Arm64Signals::current().attach(this, [](void* ctx, uintptr_t handler, unsigned sig,
+                                            const void* info, uint64_t mask) {
+        Arm64SignalContext interrupted{};
+        if (info && current && current->interrupted) {
+            const auto& r = *current->interrupted;
+            interrupted.capture(mask, r.x, r.guest_sp(), current->guest_pc, r.nzcv, r.q, r.fpsr, r.fpcr);
+            interrupted.x[18] = current->x18;
+        }
         Arguments a;
         a.x[0] = sig;
         a.x[1] = uintptr_t(info);
-        a.x[2] = 0;
+        a.x[2] = info ? uintptr_t(&interrupted) : 0;
         std::string why;
         if (!static_cast<Rewriter*>(ctx)->invoke(handler,a,nullptr,why))
             std::fprintf(stderr, "[signal] %s\n",why.c_str());

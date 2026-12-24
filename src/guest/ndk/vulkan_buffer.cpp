@@ -27,16 +27,17 @@ bool SwapchainImages::supports_export(VkPhysicalDevice gpu, const VkSwapchainCre
     vk.vkGetPhysicalDeviceFormatProperties(gpu, kExportFormat, &dst);
     return !blit || (dst.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
 #else
-    if (!vk.format || !vk.image_format) return false;
+    if (!vk.vkGetPhysicalDeviceFormatProperties2 || !vk.vkGetPhysicalDeviceImageFormatProperties2)
+        return false;
     VkDrmFormatModifierPropertiesListEXT list{};
     list.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
     VkFormatProperties2 props{};
     props.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
     props.pNext = &list;
-    vk.format(gpu, kExportFormat, &props);
+    vk.vkGetPhysicalDeviceFormatProperties2(gpu, kExportFormat, &props);
     std::vector<VkDrmFormatModifierPropertiesEXT> mods(list.drmFormatModifierCount);
     list.pDrmFormatModifierProperties = mods.data();
-    vk.format(gpu, kExportFormat, &props);
+    vk.vkGetPhysicalDeviceFormatProperties2(gpu, kExportFormat, &props);
     if (std::none_of(mods.begin(), mods.end(), [blit](const auto& m) {
             return m.drmFormatModifier == 0 && m.drmFormatModifierPlaneCount == 1 &&
                    (!blit || (m.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT));
@@ -60,7 +61,7 @@ bool SwapchainImages::supports_export(VkPhysicalDevice gpu, const VkSwapchainCre
     VkImageFormatProperties2 out{};
     out.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
     out.pNext = &memory;
-    return vk.image_format(gpu, &query, &out) == VK_SUCCESS &&
+    return vk.vkGetPhysicalDeviceImageFormatProperties2(gpu, &query, &out) == VK_SUCCESS &&
            out.imageFormatProperties.maxExtent.width >= info.imageExtent.width &&
            out.imageFormatProperties.maxExtent.height >= info.imageExtent.height &&
            (memory.externalMemoryProperties.externalMemoryFeatures &

@@ -322,6 +322,7 @@ All tracing hooks are zero-overhead when unset and write diagnostic output to `s
 | Variable | Platform | Trigger | Output / Purpose |
 | --- | --- | --- | --- |
 | `ARTLET_TRACE_STARTUP` | All | `=1` | Log monotonic timestamps (`[Artlet][STARTUP]`) for major startup phases, DEX loading, first traversal/draw, and ARM64 block translation timings. |
+| `ARTLET_TRACE_VULKAN` | Linux, macOS | `=1` | Log requested and negotiated Vulkan versions, guest-requested driver extensions, device creation results, unavailable extensions and unsupported device feature structures. |
 | `ARTLET_TRACE_ART_STARTUP` | All | `=1` (requires `ARTLET_TRACE_STARTUP=1`) | Pass `-verbose:startup` to Host ART during VM creation. |
 | `ARTLET_TRACE_FRAME_WORK` | All | `=1` | Log per-frame traversal timing in `HostViewRoot` independently of `--vsync-diag`. |
 | `ARTLET_TRACE_WEBVIEW` | All | `=1` | Log the WebView drawing path, GLES reset strategy where available, first completed GPU draw and functor draw and sync counts at teardown. |
