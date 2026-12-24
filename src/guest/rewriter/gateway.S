@@ -156,11 +156,6 @@ Lexit_common:
     stp x26, x27, [sp, #208]
     stp x28, x29, [sp, #224]
     stp x30, xzr, [sp, #240]
-    mrs x9, nzcv
-    mrs x10, fpcr
-    mrs x11, fpsr
-    stp x9, x10, [sp, #256]
-    str x11, [sp, #272]
     stp q0, q1, [sp, #288]
     stp q2, q3, [sp, #320]
     stp q4, q5, [sp, #352]
@@ -177,10 +172,30 @@ Lexit_common:
     stp q26, q27, [sp, #704]
     stp q28, q29, [sp, #736]
     stp q30, q31, [sp, #768]
+    mrs x9, nzcv
+    mrs x10, fpcr
+    mrs x11, fpsr
+    stp x9, x10, [sp, #256]
+    str x11, [sp, #272]
     mov x0, sp
     bl _artlet_a64_resolve
     cbz x0, Lreturn
     mov x16, x0
+    // Most resolutions leave the floating-point environment unchanged.
+    // A host call or a signal handler may change either side of the comparison.
+    ldp x9, x10, [sp, #256]
+    ldr x11, [sp, #272]
+    mrs x12, fpcr
+    mrs x13, fpsr
+    cmp x12, x10
+    b.eq 1f
+    msr fpcr, x10
+1:
+    cmp x13, x11
+    b.eq 2f
+    msr fpsr, x11
+2:
+    msr nzcv, x9
     ldp q0, q1, [sp, #288]
     ldp q2, q3, [sp, #320]
     ldp q4, q5, [sp, #352]
@@ -197,11 +212,6 @@ Lexit_common:
     ldp q26, q27, [sp, #704]
     ldp q28, q29, [sp, #736]
     ldp q30, q31, [sp, #768]
-    ldp x9, x10, [sp, #256]
-    ldr x11, [sp, #272]
-    msr nzcv, x9
-    msr fpcr, x10
-    msr fpsr, x11
     ldp x0, x1, [sp]
     ldp x2, x3, [sp, #16]
     ldp x4, x5, [sp, #32]

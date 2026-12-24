@@ -11,6 +11,7 @@
 #include "guest/abi/bionic_system.hpp"
 
 #include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -92,16 +93,25 @@ struct UnalignedTrap {
 static_assert(offsetof(UnalignedTrap, x16) == 0 && offsetof(UnalignedTrap, x17) == 8 &&
               offsetof(UnalignedTrap, guest_sp) == 16 && offsetof(UnalignedTrap, edge) == 24);
 
+struct Invocation;
+struct ThreadState {
+    uintptr_t guest_tp;
+    Invocation* invocation;
+    uint64_t x18 = 0;
+    uint64_t saved = 0;
+};
+static_assert(offsetof(ThreadState, guest_tp) == 0 && offsetof(ThreadState, x18) == 16 &&
+              offsetof(ThreadState, saved) == 24);
+
 struct Invocation {
     Rewriter::Impl& engine;
     std::string& error;
     uintptr_t host_sp = 0;
     uintptr_t arena_base = 0;
-    uint64_t x18 = 0;
-    uint64_t saved = 0;
     UnalignedTrap trap{};
     const Registers* interrupted = nullptr;
     uintptr_t guest_pc = 0;
+    ThreadState thread{Rewriter::thread_pointer(), this};
 };
 thread_local Invocation* current;
 
@@ -109,6 +119,7 @@ thread_local Invocation* current;
 // for SIGBUS / BUS_ADRALN recovery on unaligned guest SP exits and literal-load spills.
 std::atomic<bool> g_inv_key_ready{false};
 pthread_key_t g_inv_key{};
+unsigned g_thread_slot = UINT32_MAX;
 std::once_flag g_inv_key_once;
 std::once_flag g_sigbus_once;
 struct sigaction g_prev_sigbus{};
@@ -128,6 +139,22 @@ std::atomic<AddSpecialSignalHandlerFnPtr> g_art_sigchain_add{nullptr};
 void init_signal_invocation_key() {
     std::call_once(g_inv_key_once, [] {
         if (pthread_key_create(&g_inv_key, nullptr) == 0) {
+            // Darwin arm64 uses a word-indexed TSD array. Verify our own newly
+            // allocated slot against pthreads before emitting direct loads.
+            // Unknown layouts and keys outside the LDR immediate use resolve().
+            if (g_inv_key < kThreadSlotLimit && pthread_setspecific(g_inv_key, &g_inv_key) == 0) {
+                uintptr_t base;
+                asm("mrs %0, tpidrro_el0" : "=r"(base));
+                const auto address = (base & ~uintptr_t(7)) + sizeof(void*) * g_inv_key;
+                void* value = nullptr;
+                vm_size_t size = 0;
+                if (vm_read_overwrite(mach_task_self(), address, sizeof(value),
+                                      reinterpret_cast<vm_address_t>(&value), &size) == KERN_SUCCESS &&
+                    size == sizeof(value) && value == &g_inv_key) {
+                    g_thread_slot = static_cast<unsigned>(g_inv_key);
+                }
+                pthread_setspecific(g_inv_key, nullptr);
+            }
             g_inv_key_ready.store(true, std::memory_order_release);
         }
     });
@@ -136,7 +163,7 @@ void init_signal_invocation_key() {
 bool set_signal_invocation(Invocation* inv, std::string& error) {
     init_signal_invocation_key();
     if (!g_inv_key_ready.load(std::memory_order_acquire) ||
-        pthread_setspecific(g_inv_key, inv) != 0) {
+        pthread_setspecific(g_inv_key, &inv->thread) != 0) {
         error = "cannot configure thread-local rewriter signal state";
         return false;
     }
@@ -145,13 +172,14 @@ bool set_signal_invocation(Invocation* inv, std::string& error) {
 
 void restore_signal_invocation(Invocation* prev) noexcept {
     if (g_inv_key_ready.load(std::memory_order_acquire)) {
-        pthread_setspecific(g_inv_key, prev);
+        pthread_setspecific(g_inv_key, prev ? &prev->thread : nullptr);
     }
 }
 
 Invocation* get_signal_invocation() noexcept {
     if (!g_inv_key_ready.load(std::memory_order_acquire)) return nullptr;
-    return static_cast<Invocation*>(pthread_getspecific(g_inv_key));
+    auto* state = static_cast<ThreadState*>(pthread_getspecific(g_inv_key));
+    return state ? state->invocation : nullptr;
 }
 
 bool match_spilled_literal_load(const uint32_t* code, size_t max_words, size_t& load_words) noexcept {
@@ -207,6 +235,12 @@ bool handle_unaligned_sp_sigbus(int sig, siginfo_t* info, void* uctx_raw) noexce
         code[2] == 0x580000d1u && code[3] == 0xd61f0220u) {
         // Standard edge() exit stub: kPushIp; adr x16, .+12; ldr x17, .+24; br x17
         edge_or_pc = pc + 16;
+        kind = UnalignedTrap::kEdge;
+    } else if (avail_bytes >= 56 && code[1] == (kReadThreadBase | 16u) &&
+               code[kRegisterEdgeWords - 1] == kSkipRegisterEdge &&
+               (code[kRegisterEdgeWords + 2] == uint32_t(Exit::Borrow) ||
+                code[kRegisterEdgeWords + 2] == uint32_t(Exit::Release))) {
+        edge_or_pc = pc + kRegisterEdgeWords * sizeof(uint32_t);
         kind = UnalignedTrap::kEdge;
     } else if (avail_bytes >= 52 && code[1] == 0x10000090u &&
                code[2] == 0xf9400a11u && code[3] == 0xd61f0220u &&
@@ -1080,7 +1114,8 @@ struct Rewriter::Impl {
                 const bool trace_startup = startup::enabled();
                 const auto begin = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
                 size_t guest_bytes = 0;
-                if (!decoder.translate(pc, bytes, scratch, error, uintptr_t(targets), &guest_bytes)) return nullptr;
+                if (!decoder.translate(pc, bytes, scratch, error, uintptr_t(targets), &guest_bytes,
+                                       g_thread_slot)) return nullptr;
                 const auto decoded = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
                 entry = arena.publish(scratch, error);
                 if (entry) {
@@ -1310,21 +1345,21 @@ struct Rewriter::Impl {
         auto& inv = *current;
         switch (kind) {
             case Exit::Borrow:
-                inv.saved = regs.x[op];
-                regs.x[op] = inv.x18;
+                inv.thread.saved = regs.x[op];
+                regs.x[op] = inv.thread.x18;
                 return reinterpret_cast<uint8_t*>(const_cast<Edge*>(edge) + 1) + sizeof(uintptr_t);
             case Exit::Release:
-                inv.x18 = regs.x[op];
-                regs.x[op] = inv.saved;
+                inv.thread.x18 = regs.x[op];
+                regs.x[op] = inv.thread.saved;
                 break;
             case Exit::Address:
-                std::memcpy(&inv.x18, reinterpret_cast<const uint8_t*>(edge + 1) + sizeof(uintptr_t), 8);
+                std::memcpy(&inv.thread.x18, reinterpret_cast<const uint8_t*>(edge + 1) + sizeof(uintptr_t), 8);
                 break;
             case Exit::Test: {
                 const bool bit = (op & 0x7e000000) == 0x36000000;
                 const unsigned shift = ((op >> 26) & 32) | ((op >> 19) & 31);
-                const auto value = bit ? ((inv.x18 >> shift) & 1) :
-                                   (op >> 31 ? inv.x18 : uint32_t(inv.x18));
+                const auto value = bit ? ((inv.thread.x18 >> shift) & 1) :
+                                   (op >> 31 ? inv.thread.x18 : uint32_t(inv.thread.x18));
                 const unsigned bits = bit ? 14 : 19;
                 if ((value != 0) == bool(op & (1u << 24))) {
                     const auto delta = int32_t(op << (27 - bits)) >> (32 - bits);
@@ -1337,7 +1372,7 @@ struct Rewriter::Impl {
                 break;
             case Exit::Branch:
             case Exit::Call:
-                target = ((op >> 5) & 31) == 18 ? inv.x18 : regs.x[(op >> 5) & 31];
+                target = ((op >> 5) & 31) == 18 ? inv.thread.x18 : regs.x[(op >> 5) & 31];
                 if (kind == Exit::Call) regs.x[30] = pc + 4;
                 break;
             case Exit::Syscall:
@@ -1349,13 +1384,13 @@ struct Rewriter::Impl {
             case Exit::ThreadPointer:
                 if ((op & 31) != 31) {
                     const uintptr_t tp = Rewriter::thread_pointer();
-                    if ((op & 31) == 18) inv.x18 = tp;
+                    if ((op & 31) == 18) inv.thread.x18 = tp;
                     else regs.x[op & 31] = tp;
                 }
                 break;
             case Exit::IcacheInvalidate: {
                 const unsigned rt = op & 31;
-                const uintptr_t va = (rt == 31) ? 0 : (rt == 18 ? inv.x18 : regs.x[rt]);
+                const uintptr_t va = (rt == 31) ? 0 : (rt == 18 ? inv.thread.x18 : regs.x[rt]);
                 // Strip AArch64 TBI top byte and invalidate the 64-byte CTR_EL0.IminLine cache line.
                 const uintptr_t line = translate::strip_a64_tbi(va) & ~uintptr_t(63);
                 if (line <= UINTPTR_MAX - 64) {
@@ -1665,7 +1700,9 @@ void Rewriter::set_art_sigchain_add(void* fn) {
                              std::memory_order_release);
 }
 
-Rewriter::Rewriter() : impl_(std::make_unique<Impl>(*this)) {}
+Rewriter::Rewriter() : impl_(std::make_unique<Impl>(*this)) {
+    init_signal_invocation_key();
+}
 Rewriter::~Rewriter() = default;
 
 uintptr_t Rewriter::thread_pointer() {
@@ -1787,7 +1824,7 @@ bool Rewriter::invoke(uintptr_t pc, const Arguments& args, Result* result, std::
         if (info && current && current->interrupted) {
             const auto& r = *current->interrupted;
             interrupted.capture(mask, r.x, r.guest_sp(), current->guest_pc, r.nzcv, r.q, r.fpsr, r.fpcr);
-            interrupted.x[18] = current->x18;
+            interrupted.x[18] = current->thread.x18;
         }
         Arguments a;
         a.x[0] = sig;

@@ -86,10 +86,42 @@ bool touches_platform_register(const cs_insn& decoded) {
     return false;
 }
 
+// Darwin keeps the invocation in a pthread slot verified during initialization.
+// These instructions do not change flags or touch the floating-point registers.
+void load_thread_state(Code& out, unsigned rt, unsigned slot) {
+    const uint32_t dst = (rt << 5) | rt;
+    out.push_back(kReadThreadBase | rt);
+    out.push_back(0x927df000u | dst); // and Xt, Xt, #-8
+    out.push_back(0xf9400000u | (slot << 10) | dst); // ldr Xt, [Xt, #slot*8]
+}
+
+void swap_platform_register(Code& out, uintptr_t pc, Exit kind, unsigned scratch, unsigned slot) {
+    if (slot >= kThreadSlotLimit) {
+        edge(out, pc, kind, scratch);
+        if (kind == Exit::Borrow) out.push_back(kPopIp);
+        return;
+    }
+    // Keep the IP spill outside the red zone. Restore SP before executing the
+    // rewritten instruction, which may itself use or update SP.
+    if ((out.size() & 1u) == 0) out.push_back(0xd503201f);
+    out.push_back(kPushIp);
+    load_thread_state(out, 16, slot);
+    const bool borrow = kind == Exit::Borrow;
+    out.push_back((borrow ? 0xf9000e00u : 0xf9000a00u) | scratch); // str Xs, [x16, #24/16]
+    out.push_back((borrow ? 0xf9400a00u : 0xf9400e00u) | scratch); // ldr Xs, [x16, #16/24]
+    out.push_back(kSkipRegisterEdge);
+    quad(out, pc);
+    out.push_back(uint32_t(kind));
+    out.push_back(scratch);
+    quad(out, 0); // same resume offset as an unaligned Borrow edge
+    out.push_back(kPopIp);
+}
+
 // Older NDK compilers allocated x18 as a temporary. Borrow a free GPR for
 // one instruction. Decode the candidate again so a field that happens to be
 // 18 in an immediate, shift, or SIMD register is never changed accidentally.
-bool virtualize_x18(csh handle, const cs_insn& original, uintptr_t pc, uint32_t op, Code& out) {
+bool virtualize_x18(csh handle, const cs_insn& original, uintptr_t pc, uint32_t op, Code& out,
+                    unsigned thread_slot) {
     constexpr unsigned fields[] = {0, 5, 10, 16};
     unsigned scratch = 9;
     for (; scratch <= 15; ++scratch) {
@@ -149,10 +181,9 @@ bool virtualize_x18(csh handle, const cs_insn& original, uintptr_t pc, uint32_t 
         const bool valid = matches(*check);
         cs_free(check, 1);
         if (!valid) continue;
-        edge(out, pc, Exit::Borrow, scratch);
-        out.push_back(kPopIp); // resume immediately after Borrow metadata
+        swap_platform_register(out, pc, Exit::Borrow, scratch, thread_slot);
         out.push_back(rewritten);
-        edge(out, pc, Exit::Release, scratch);
+        swap_platform_register(out, pc, Exit::Release, scratch, thread_slot);
         return true;
     }
     return false;
@@ -269,7 +300,7 @@ Decoder::~Decoder() {
 }
 
 bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& error,
-                        uintptr_t targets, size_t* guest_bytes) {
+                        uintptr_t targets, size_t* guest_bytes, unsigned thread_slot) {
     if (!handle_ || !decoded_) {
         error = "arm64 decoder unavailable";
         return false;
@@ -399,6 +430,15 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
         }
         const auto sysreg = op & 0xffffffe0;
         if (sysreg == 0xd53bd040) {
+            // Read this invocation's Bionic TLS, never a translating thread's
+            // address. Only the destination is dead, no SP or flag changes.
+            const unsigned rt = op & 31;
+            if (rt == 31) continue;
+            if (rt != 18 && thread_slot < kThreadSlotLimit) {
+                load_thread_state(out, rt, thread_slot);
+                out.push_back(0xf9400000u | (rt << 5) | rt); // ldr Xt, [Xt] (guest thread pointer)
+                continue;
+            }
             edge(out, pc, Exit::ThreadPointer, op);
             return finish(pc + 4);
         }
@@ -500,8 +540,9 @@ bool Decoder::translate(uintptr_t pc, size_t available, Code& out, std::string& 
             return fail("unsupported system instruction or control transfer");
         }
         if (platform) {
-            if (!virtualize_x18(handle_, *decoded, pc, op, out))
+            if (!virtualize_x18(handle_, *decoded, pc, op, out, thread_slot))
                 return fail("unsupported platform register operation");
+            if (thread_slot < kThreadSlotLimit) continue;
             return finish(pc + 4);
         }
         cached = op;

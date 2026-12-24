@@ -147,13 +147,16 @@ void MemoryWatchdog::trim_loop() {
 void MemoryWatchdog::watchdog_loop() {
     const uint64_t limit = limit_bytes_.load(std::memory_order_acquire);
     const uint64_t soft_limit = (limit / 5ull) * 4ull;
+    // A large GPU working set can stay above the threshold indefinitely.
+    // Notify on entry and significant growth, then rearm below 75%.
+    const uint64_t step = std::max<uint64_t>(limit / 20, 1);
     const uint64_t burst_limit =
         (limit <= std::numeric_limits<uint64_t>::max() - limit / 4ull)
             ? (limit + limit / 4ull)
             : std::numeric_limits<uint64_t>::max();
 
     unsigned consecutive_hard_hits = 0;
-    bool ever_trimmed = false;
+    uint64_t last_trim_bytes = 0;
     auto last_trim = std::chrono::steady_clock::time_point{};
 
     for (;;) {
@@ -191,27 +194,30 @@ void MemoryWatchdog::watchdog_loop() {
             consecutive_hard_hits = 0;
         }
 
-        if (footprint_bytes >= soft_limit) {
-            const auto now = std::chrono::steady_clock::now();
-            if (!ever_trimmed || now - last_trim >= kTrimCooldown) {
-                last_trim = now;
-                ever_trimmed = true;
-                if (request_trim(kTrimMemoryRunningCritical)) {
-                    char msg[256];
-                    const int n = std::snprintf(
-                        msg, sizeof(msg),
-                        "[Artlet][Memory] Soft memory threshold reached "
-                        "(footprint=%llu MiB, rss=%llu MiB, limit=%llu MiB); "
-                        "dispatching trimMemory/lowMemory.\n",
-                        static_cast<unsigned long long>(to_mib(footprint_bytes)),
-                        static_cast<unsigned long long>(to_mib(rss_bytes)),
-                        static_cast<unsigned long long>(to_mib(limit)));
-                    if (n > 0) {
-                        write_stderr_raw(msg,
-                                         std::min<size_t>(static_cast<size_t>(n), sizeof(msg) - 1));
-                    }
-                }
-            }
+        if (footprint_bytes < soft_limit) {
+            if (footprint_bytes && soft_limit - footprint_bytes > step) last_trim_bytes = 0;
+            continue;
+        }
+        if (last_trim_bytes && (footprint_bytes <= last_trim_bytes ||
+                                footprint_bytes - last_trim_bytes < step)) continue;
+        const auto now = std::chrono::steady_clock::now();
+        if (last_trim != std::chrono::steady_clock::time_point{} && now - last_trim < kTrimCooldown)
+            continue;
+        if (!request_trim(kTrimMemoryRunningCritical)) continue;
+        last_trim = now;
+        last_trim_bytes = footprint_bytes;
+        char msg[256];
+        const int n = std::snprintf(
+            msg, sizeof(msg),
+            "[Artlet][Memory] Soft memory threshold reached "
+            "(footprint=%llu MiB, rss=%llu MiB, limit=%llu MiB); "
+            "dispatching trimMemory/lowMemory.\n",
+            static_cast<unsigned long long>(to_mib(footprint_bytes)),
+            static_cast<unsigned long long>(to_mib(rss_bytes)),
+            static_cast<unsigned long long>(to_mib(limit)));
+        if (n > 0) {
+            write_stderr_raw(msg,
+                             std::min<size_t>(static_cast<size_t>(n), sizeof(msg) - 1));
         }
     }
 }

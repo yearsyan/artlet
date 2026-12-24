@@ -1,5 +1,6 @@
 #include "platform/app_paths.hpp"
 #include "platform/obb.hpp"
+#include "platform/private_files.hpp"
 #include "platform/resource_limits.hpp"
 #include "platform/documents.hpp"
 #include <strings.h>
@@ -27,7 +28,7 @@ struct Mount {
 struct View {
     std::string container, container_alias;
     std::string data, data_alias;
-    std::string host_secure;
+    std::string host_secure, app_id;
     std::string image, plugins;
     std::vector<Mount> mounts;
     std::map<std::string, std::vector<Entry>, std::less<>> dirs;
@@ -201,6 +202,18 @@ std::string host_secure_dir() {
     return installed() ? view.host_secure : std::string{};
 }
 
+int open_pipeline_cache_dir(bool create) {
+    if (!installed()) return -1;
+    int fd = ::open(view.container.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    for (auto name : {"host", "pipelines", view.app_id.c_str()}) {
+        if (fd < 0) return -1;
+        const int child = platform::open_private_subdir(fd, name, create, std::strcmp(name, "host") != 0);
+        ::close(fd);
+        fd = child;
+    }
+    return fd;
+}
+
 bool install(std::string pkg, std::string apk, std::string data, std::string pack,
              std::string catalog, std::string plugins, unsigned uid) {
     std::lock_guard lock(install_lock);
@@ -233,7 +246,8 @@ bool install(std::string pkg, std::string apk, std::string data, std::string pac
     if (next.data.empty()) return false;
     next.container_alias = clean(fs::absolute(data));
     next.data_alias = next.container_alias + "/app";
-    next.host_secure = next.container + "/host/secure/" + std::to_string(uid) + "-" + pkg;
+    next.app_id = std::to_string(uid) + "-" + pkg;
+    next.host_secure = next.container + "/host/secure/" + next.app_id;
 
     // Freeze the launcher's choice before guest code can modify system properties.
     // A plugin must never come from app-writable storage.
