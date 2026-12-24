@@ -556,8 +556,8 @@ public final class HostDownloadProvider extends ContentProvider {
             }
         }
         File downloadsDir = (destination == DESTINATION_CACHE_PARTITION_PURGEABLE)
-                ? new File(mState.cacheDir(), "downloads")
-                : mState.sharedStorageDir("Download");
+                ? new File(mState.guestCacheDir(), "downloads")
+                : mState.guestSharedStorageDir("Download");
         downloadsDir.mkdirs();
 
         String baseName = sanitizeFilename(deriveFilename(urlStr, title, mimeType));

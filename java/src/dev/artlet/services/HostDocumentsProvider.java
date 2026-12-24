@@ -113,7 +113,7 @@ public final class HostDocumentsProvider extends ContentProvider {
 
     static File pickerRoot() {
         HostDocumentsProvider provider = sInstance;
-        return provider == null ? null : provider.mState.sharedStorageDir();
+        return provider == null ? null : provider.mState.guestSharedStorageDir();
     }
 
     public static void setNativeDialogHandler(NativeDialogHandler handler) {
@@ -247,7 +247,7 @@ public final class HostDocumentsProvider extends ContentProvider {
             String name = sanitizeFilename(
                     (suggestedTitle != null && !suggestedTitle.trim().isEmpty())
                             ? suggestedTitle : defaultNameForMime(mimeType));
-            File docs = provider.mState.sharedStorageDir("Documents");
+            File docs = provider.mState.guestSharedStorageDir("Documents");
             File target = new File(docs, name);
             chosen = new ArrayList<>();
             chosen.add(target.getAbsolutePath());
@@ -485,7 +485,7 @@ public final class HostDocumentsProvider extends ContentProvider {
     private String registerFileAsDocId(File file) {
         try {
             File canonical = file.getCanonicalFile();
-            File sharedRoot = mState.sharedStorageDir().getCanonicalFile();
+            File sharedRoot = mState.guestSharedStorageDir().getCanonicalFile();
             String rootPath = sharedRoot.getPath();
             String filePath = canonical.getPath();
             if (filePath.equals(rootPath)) {
@@ -513,7 +513,7 @@ public final class HostDocumentsProvider extends ContentProvider {
         if (docId == null) return null;
         if (docId.startsWith("primary:")) {
             String rel = docId.substring("primary:".length());
-            File root = mState.sharedStorageDir();
+            File root = mState.guestSharedStorageDir();
             if (rel.isEmpty()) return root;
             File candidate = new File(root, rel);
             return isWithin(root, candidate) ? candidate : null;

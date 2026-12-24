@@ -100,7 +100,7 @@ jbyteArray real_path(JNIEnv* env, jclass, jlong p) {
         failure(env);
         return nullptr;
     }
-    auto path = *name(p) == '/' ? paths::canonical_name(name(p)) : paths::resolve(AT_FDCWD, name(p));
+    auto path = paths::canonical_name(name(p));
     return bytes(env, path.c_str(), path.size());
 }
 jbyteArray cwd(JNIEnv* env, jclass) {

@@ -21,6 +21,8 @@ bool install(std::string package, std::string apk, std::string data, std::string
 bool discover_webview_plugins(const std::function<void(const std::string&)>& discover);
 // Reverse only files published by the system provider. Never returns a host path.
 std::string_view webview_guest_path(std::string_view path);
+// Reverse host paths backed by mounted APKs (WebView provider or primary base.apk).
+std::string_view guest_asset_path(std::string_view path);
 bool installed();
 // Immutable host-only container paths (never exposed as guest mounts).
 std::string container_root();

@@ -26,6 +26,11 @@ public final class DeviceState {
     public final File hostDir;
     public final String packageName;
     public final String apkPath;
+    /** Guest-visible canonical Android storage and APK paths (valid after HostProcfs.install). */
+    public final File guestDataDir;
+    public final File guestDeviceProtectedDataDir;
+    public final File guestSharedStorageDir;
+    public final String guestApkPath;
     private volatile String mProcessName;
 
     public static final int DEFAULT_WIDTH_PX = 1080;
@@ -60,6 +65,10 @@ public final class DeviceState {
         this.packageName = (packageName != null && !packageName.isEmpty())
                 ? packageName : "dev.artlet.app";
         this.apkPath = apkPath != null ? apkPath : "";
+        this.guestDataDir = new File("/data/user/0/" + this.packageName);
+        this.guestDeviceProtectedDataDir = new File("/data/user_de/0/" + this.packageName);
+        this.guestSharedStorageDir = new File("/storage/emulated/0");
+        this.guestApkPath = "/data/app/" + this.packageName + "/base.apk";
         this.mProcessName = this.packageName;
     }
 
@@ -368,6 +377,68 @@ public final class DeviceState {
     public File customDir(String name) {
         String safe = (name == null || name.isEmpty()) ? "default" : name.replace('/', '_');
         File d = new File(dataDir, "app_" + safe);
+        d.mkdirs();
+        return d;
+    }
+
+    public String guestNativeLibraryDir(String abi) {
+        String arch = "arm64-v8a".equals(abi) ? "arm64" : abi;
+        return "/data/app/" + packageName + "/lib/" + arch;
+    }
+
+    public File guestFilesDir() {
+        File d = new File(guestDataDir, "files");
+        d.mkdirs();
+        return d;
+    }
+
+    public File guestCacheDir() {
+        File d = new File(guestDataDir, "cache");
+        d.mkdirs();
+        return d;
+    }
+
+    public File guestDeviceProtectedDataDir() {
+        guestDeviceProtectedDataDir.mkdirs();
+        return guestDeviceProtectedDataDir;
+    }
+
+    public File guestSharedStorageDir() {
+        guestSharedStorageDir.mkdirs();
+        return guestSharedStorageDir;
+    }
+
+    public File guestSharedStorageDir(String subDir) {
+        File base = guestSharedStorageDir();
+        if (subDir == null || subDir.isEmpty()) {
+            return base;
+        }
+        File d = new File(base, subDir);
+        d.mkdirs();
+        return d;
+    }
+
+    public File guestExternalFilesDir(String type) {
+        File base = new File(guestSharedStorageDir, "Android/data/" + packageName + "/files");
+        File d = (type != null && !type.isEmpty()) ? new File(base, type) : base;
+        d.mkdirs();
+        return d;
+    }
+
+    public File guestExternalCacheDir() {
+        File d = new File(guestSharedStorageDir, "Android/data/" + packageName + "/cache");
+        d.mkdirs();
+        return d;
+    }
+
+    public File guestObbDir() {
+        File d = new File(guestSharedStorageDir, "Android/obb/" + packageName);
+        d.mkdirs();
+        return d;
+    }
+
+    public File guestExternalMediaDir() {
+        File d = new File(guestSharedStorageDir, "Android/media/" + packageName);
         d.mkdirs();
         return d;
     }

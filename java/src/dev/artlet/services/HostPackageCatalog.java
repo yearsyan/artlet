@@ -91,9 +91,12 @@ final class HostPackageCatalog {
     synchronized Permissions permissions() {
         if (permissions != null) return permissions;
         Permissions result = new Permissions();
-        String root = System.getProperty("artlet.runtime_pack", "");
-        File framework = new File(root, "framework/framework-res.apk");
-        if (!root.isEmpty() && framework.isFile()) {
+        File framework = new File("/system/framework/framework-res.apk");
+        if (!framework.isFile()) {
+            String root = System.getProperty("artlet.runtime_pack", "");
+            if (!root.isEmpty()) framework = new File(root, "framework/framework-res.apk");
+        }
+        if (framework.isFile()) {
             try {
                 result.add(parse(framework, 0));
             } catch (PackageParserException | RuntimeException e) {
@@ -174,8 +177,9 @@ final class HostPackageCatalog {
         };
         this.state = state;
         this.primary = primary;
-        File primaryFile = new File(state.apkPath).getAbsoluteFile();
-        add(primaryFile, state.logicalUid, true);
+        File hostPrimaryFile = new File(state.apkPath).getAbsoluteFile();
+        File guestPrimaryFile = new File(state.guestApkPath);
+        add(guestPrimaryFile.isFile() ? guestPrimaryFile : hostPrimaryFile, state.logicalUid, true);
         int uid = 10000;
         if (SystemWebView.configured()) {
             if (uid == state.logicalUid) uid++;
@@ -191,7 +195,7 @@ final class HostPackageCatalog {
         Arrays.sort(files, Comparator.comparing(File::getName));
         for (File file : files) {
             // The primary APK may also be in the supplied catalog directory.
-            if (file.getAbsoluteFile().equals(primaryFile)) continue;
+            if (file.getAbsoluteFile().equals(hostPrimaryFile)) continue;
             if (uid == state.logicalUid) uid++;
             if (uid > 19999) throw new IllegalArgumentException("No free application UIDs");
             if (add(file, uid, false)) uid++;
@@ -421,15 +425,15 @@ final class HostPackageCatalog {
             if ((flags & PackageManager.GET_META_DATA) == 0) app.metaData = null;
             app.flags |= ApplicationInfo.FLAG_INSTALLED;
             if (systemProvider()) app.flags |= ApplicationInfo.FLAG_SYSTEM;
-            app.dataDir = name.equals(state.packageName) ? state.dataDir.getAbsolutePath() : null;
+            app.dataDir = name.equals(state.packageName) ? state.guestDataDir.getAbsolutePath() : null;
             app.deviceProtectedDataDir = name.equals(state.packageName)
-                    ? state.deviceProtectedDataDir().getAbsolutePath() : null;
+                    ? state.guestDeviceProtectedDataDir().getAbsolutePath() : null;
             String abi = android.os.Build.SUPPORTED_64_BIT_ABIS.length > 0
                     ? android.os.Build.SUPPORTED_64_BIT_ABIS[0]
                     : "x86_64";
             if (app.nativeLibraryDir == null || app.nativeLibraryDir.isEmpty()) {
                 app.nativeLibraryDir = name.equals(state.packageName)
-                        ? new File(new File(state.hostCodeDir(), "lib"), abi).getAbsolutePath()
+                        ? state.guestNativeLibraryDir(abi)
                         : (path + "!/lib/" + abi);
             }
             try {

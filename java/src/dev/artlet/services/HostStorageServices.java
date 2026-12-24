@@ -128,7 +128,7 @@ public final class HostStorageServices {
         String name = method.getName();
         switch (name) {
             case "getVolumeList": {
-                File root = state.sharedStorageDir();
+                File root = state.guestSharedStorageDir();
                 Class<?> volumeCls = method.getReturnType().getComponentType();
                 Object primary = createStorageVolume(volumeCls, root);
                 Object result = Array.newInstance(volumeCls, 1);
@@ -137,7 +137,7 @@ public final class HostStorageServices {
             }
             case "getVolumes": {
                 Class<?> volInfoCls = method.getReturnType().getComponentType();
-                Object vol = createPrimaryVolumeInfo(volInfoCls, state.sharedStorageDir());
+                Object vol = createPrimaryVolumeInfo(volInfoCls, state.guestSharedStorageDir());
                 Object result = Array.newInstance(volInfoCls, vol != null ? 1 : 0);
                 if (vol != null) {
                     Array.set(result, 0, vol);
@@ -177,6 +177,12 @@ public final class HostStorageServices {
                     File target = new File(path);
                     String canonicalTarget = target.getCanonicalPath();
                     File[] allowedRoots = new File[]{
+                            state.guestDataDir,
+                            state.guestDeviceProtectedDataDir,
+                            state.guestSharedStorageDir,
+                            state.guestExternalFilesDir(null),
+                            state.guestExternalCacheDir(),
+                            state.guestObbDir(),
                             state.dataDir,
                             state.deviceProtectedDataDir(),
                             state.sharedStorageDir(),

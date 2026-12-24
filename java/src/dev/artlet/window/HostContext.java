@@ -235,7 +235,7 @@ public final class HostContext extends ContextWrapper {
                        int themeResId) {
         super(allocateBaseContextImpl(state, null));
         mState = state;
-        mStorageRoot = state.dataDir;
+        mStorageRoot = state.guestDataDir;
         mDeviceProtectedStorage = false;
         mPackageNameOverride = null;
         mResources = resources;
@@ -765,12 +765,12 @@ public final class HostContext extends ContextWrapper {
 
     @Override
     public String getPackageResourcePath() {
-        return mState.apkPath;
+        return mState.guestApkPath;
     }
 
     @Override
     public String getPackageCodePath() {
-        return mState.apkPath;
+        return mState.guestApkPath;
     }
 
     @Override
@@ -1274,12 +1274,12 @@ public final class HostContext extends ContextWrapper {
             return this;
         }
         if ("android".equals(packageName)) {
-            File sysRoot = new File(mState.dataDir,
+            File sysRoot = new File(mState.guestDataDir,
                     mDeviceProtectedStorage ? ".system_android_ctx_de" : ".system_android_ctx");
             sysRoot.mkdirs();
             ApplicationInfo sysInfo = mPackageManager.getApplicationInfo("android", 0);
             sysInfo.dataDir = sysRoot.getAbsolutePath();
-            sysInfo.deviceProtectedDataDir = new File(mState.dataDir, ".system_android_ctx_de").getAbsolutePath();
+            sysInfo.deviceProtectedDataDir = new File(mState.guestDataDir, ".system_android_ctx_de").getAbsolutePath();
             return new HostContext(this, sysRoot, mDeviceProtectedStorage,
                     "android", Resources.getSystem(), sysInfo, /*isolateAppContext=*/true);
         }
@@ -1290,11 +1290,11 @@ public final class HostContext extends ContextWrapper {
     public Context createDeviceProtectedStorageContext() {
         if (mDeviceProtectedStorage) return this;
         if ("android".equals(mPackageNameOverride)) {
-            File sysDe = new File(mState.dataDir, ".system_android_ctx_de");
+            File sysDe = new File(mState.guestDataDir, ".system_android_ctx_de");
             sysDe.mkdirs();
             return new HostContext(this, sysDe, true, "android", mResources, mAppInfo, true);
         }
-        return new HostContext(this, mState.deviceProtectedDataDir(), true,
+        return new HostContext(this, mState.guestDeviceProtectedDataDir(), true,
                 mPackageNameOverride, null, null, false);
     }
 
@@ -1302,11 +1302,11 @@ public final class HostContext extends ContextWrapper {
     public Context createCredentialProtectedStorageContext() {
         if (!mDeviceProtectedStorage) return this;
         if ("android".equals(mPackageNameOverride)) {
-            File sysCe = new File(mState.dataDir, ".system_android_ctx");
+            File sysCe = new File(mState.guestDataDir, ".system_android_ctx");
             sysCe.mkdirs();
             return new HostContext(this, sysCe, false, "android", mResources, mAppInfo, true);
         }
-        return new HostContext(this, mState.dataDir, false,
+        return new HostContext(this, mState.guestDataDir, false,
                 mPackageNameOverride, null, null, false);
     }
 
@@ -1359,37 +1359,37 @@ public final class HostContext extends ContextWrapper {
 
     @Override
     public File getExternalFilesDir(String type) {
-        return mState.externalFilesDir(type);
+        return mState.guestExternalFilesDir(type);
     }
 
     @Override
     public File[] getExternalFilesDirs(String type) {
-        return new File[]{mState.externalFilesDir(type)};
+        return new File[]{mState.guestExternalFilesDir(type)};
     }
 
     @Override
     public File getExternalCacheDir() {
-        return mState.externalCacheDir();
+        return mState.guestExternalCacheDir();
     }
 
     @Override
     public File[] getExternalCacheDirs() {
-        return new File[]{mState.externalCacheDir()};
+        return new File[]{mState.guestExternalCacheDir()};
     }
 
     @Override
     public File getObbDir() {
-        return mState.obbDir();
+        return mState.guestObbDir();
     }
 
     @Override
     public File[] getObbDirs() {
-        return new File[]{mState.obbDir()};
+        return new File[]{mState.guestObbDir()};
     }
 
     @SuppressWarnings("deprecation")
     @Override
     public File[] getExternalMediaDirs() {
-        return new File[]{mState.externalMediaDir()};
+        return new File[]{mState.guestExternalMediaDir()};
     }
 }

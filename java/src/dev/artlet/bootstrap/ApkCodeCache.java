@@ -93,6 +93,26 @@ final class ApkCodeCache {
         }
     }
 
+    String guestLibrarySearchPath(String guestApk, String guestLibDir) throws InterruptedException {
+        String host = librarySearchPath();
+        String hostApkLib = apkLibraryPath();
+        String guestApkLib = guestApk + "!/lib/" + abi;
+        String hostLibDir = new File(new File(new File(new File(data, "host"), "code"), "lib"), abi)
+                .getAbsolutePath();
+        String[] parts = host.split(java.util.regex.Pattern.quote(File.pathSeparator));
+        StringBuilder out = new StringBuilder();
+        for (String part : parts) {
+            if (part.isEmpty()) continue;
+            String mapped;
+            if (part.equals(hostApkLib)) mapped = guestApkLib;
+            else if (part.equals(hostLibDir)) mapped = guestLibDir;
+            else mapped = part;
+            if (out.length() > 0) out.append(File.pathSeparatorChar);
+            out.append(mapped);
+        }
+        return out.length() > 0 ? out.toString() : guestApkLib;
+    }
+
     static final class DexFiles {
         final List<File> files = new ArrayList<>();
         final int workers;
