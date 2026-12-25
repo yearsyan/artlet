@@ -34,10 +34,24 @@ struct Arm64Condition {
     pthread_cond_t cv;
     clockid_t clock = CLOCK_REALTIME;
     std::mutex gate;
+    // Track broadcasts and pending single-waiter signals under `gate` so a
+    // notify arriving while a waiter exits a 20ms timeout slice cannot be lost.
+    uint64_t broadcasts = 0;
+    size_t pending_signals = 0;
+    size_t waiters = 0;
 
     int notify(bool all) {
         std::lock_guard lock(gate);
-        return all ? pthread_cond_broadcast(&cv) : pthread_cond_signal(&cv);
+        const int rc = all ? pthread_cond_broadcast(&cv) : pthread_cond_signal(&cv);
+        if (rc == 0 && waiters > 0) {
+            if (all) {
+                ++broadcasts;
+                pending_signals = 0;
+            } else if (pending_signals < waiters) {
+                ++pending_signals;
+            }
+        }
+        return rc;
     }
 };
 
@@ -359,6 +373,8 @@ private:
         std::unique_lock lock(condition->gate);
         int rc = pthread_mutex_unlock(mutex);
         if (rc) return rc;
+        const uint64_t start_broadcasts = condition->broadcasts;
+        ++condition->waiters;
         for (;;) {
             timespec now{};
             clock_gettime(clock, &now);
@@ -376,11 +392,24 @@ private:
 #else
             rc = pthread_cond_clockwait(&condition->cv, condition->gate.native_handle(), clock, &tick);
 #endif
+            if (condition->broadcasts != start_broadcasts) {
+                rc = 0;
+                break;
+            }
+            if (condition->pending_signals > 0) {
+                --condition->pending_signals;
+                rc = 0;
+                break;
+            }
             if (rc != ETIMEDOUT || last) break;
             if (signals.pending.load() & ~signals.mask) {
                 rc = 0;
                 break;
             }
+        }
+        --condition->waiters;
+        if (condition->pending_signals > condition->waiters) {
+            condition->pending_signals = condition->waiters;
         }
         lock.unlock();
         signals.poll();
