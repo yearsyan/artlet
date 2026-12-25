@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <vector>
 #ifdef __APPLE__
+#include "guest/proc_maps.hpp"
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #endif
@@ -381,13 +382,28 @@ int poll(pollfd* fds, nfds_t count, int timeout) {
         fds[i].revents = fds[i].fd >= 0 && native[i].fd < 0 ? POLLNVAL : native[i].revents;
     return rc + invalid;
 }
-bool copy_from_guest(void* out, const void* in, size_t bytes) {
-    if (!bytes) return true;
 #ifdef __APPLE__
+namespace {
+bool mach_copy_checked(void* out, const void* in, size_t bytes, bool check_in, bool check_out) {
+    if (!bytes) return true;
+    // Hold mapping_mutex across both the logical 4 KiB permission check and the
+    // Mach copy so a concurrent guest mprotect/munmap cannot race on a widened
+    // 16 KiB host page.
+    std::lock_guard vm_lock(guest::procfs::mapping_mutex());
+    if (check_in && !guest::procfs::allows_access(in, bytes, /*write=*/false)) return false;
+    if (check_out && !guest::procfs::allows_access(out, bytes, /*write=*/true)) return false;
     mach_vm_size_t copied = 0;
     return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(in),
                                   bytes, reinterpret_cast<mach_vm_address_t>(out), &copied)
                == KERN_SUCCESS && copied == bytes;
+}
+}  // namespace
+#endif
+
+bool copy_from_guest(void* out, const void* in, size_t bytes) {
+    if (!bytes) return true;
+#ifdef __APPLE__
+    return mach_copy_checked(out, in, bytes, /*check_in=*/true, /*check_out=*/false);
 #else
     iovec src{const_cast<void*>(in), bytes}, dst{out, bytes};
     return ::process_vm_readv(getpid(), &dst, 1, &src, 1, 0) == static_cast<ssize_t>(bytes);
@@ -395,10 +411,10 @@ bool copy_from_guest(void* out, const void* in, size_t bytes) {
 }
 
 bool copy_to_guest(void* out, const void* in, size_t bytes) {
-#ifdef __APPLE__
-    return copy_from_guest(out, in, bytes);
-#else
     if (!bytes) return true;
+#ifdef __APPLE__
+    return mach_copy_checked(out, in, bytes, /*check_in=*/false, /*check_out=*/true);
+#else
     iovec src{const_cast<void*>(in), bytes}, dst{out, bytes};
     return ::process_vm_writev(getpid(), &src, 1, &dst, 1, 0) == static_cast<ssize_t>(bytes);
 #endif
@@ -433,8 +449,9 @@ ssize_t read_selfv(pid_t pid, const iovec* local, size_t local_count, const iove
         const auto from = reinterpret_cast<uintptr_t>(src[j].iov_base);
         const auto to = reinterpret_cast<uintptr_t>(dst[i].iov_base);
         if (from > UINTPTR_MAX - src[j].iov_len || to > UINTPTR_MAX - dst[i].iov_len ||
-            !copy_from_guest(reinterpret_cast<void*>(to + out),
-                             reinterpret_cast<const void*>(from + in), count))
+            !mach_copy_checked(reinterpret_cast<void*>(to + out),
+                               reinterpret_cast<const void*>(from + in), count,
+                               /*check_in=*/true, /*check_out=*/true))
             return copied ? copied : fail(EFAULT);
         copied += count;
         in += count;

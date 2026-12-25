@@ -37,6 +37,7 @@ void owned_host_span_removed(uintptr_t start, uintptr_t end);
 // claimed by the linker is no longer available to guest mmap/munmap.
 std::recursive_mutex& mapping_mutex();
 bool mutable_range(void* address, size_t length);
+bool allows_access(const void* address, size_t length, bool write);
 bool claim_reservation(void* address, size_t length);
 void restore_reservation(void* address, size_t length);
 

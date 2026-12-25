@@ -38,6 +38,7 @@ struct Paths {
 std::recursive_mutex mu;
 std::map<uintptr_t, uintptr_t> reservations;
 std::map<uintptr_t, uintptr_t> physical_spans;
+std::map<uintptr_t, uintptr_t> image_spans;
 std::atomic<bool> compat_4k_enabled{false};
 std::atomic<bool> compat_4k_frozen{false};
 Paths paths{"/data/app", {}, {}, {}, {}};
@@ -255,6 +256,9 @@ void publish(const std::shared_ptr<GuestModule>& mod, std::string_view abi) {
         auto start = mod->load_bias + mod->relro_vaddr;
         protect(down(start, page), up(start + mod->relro_memsz, page), PROT_READ);
     }
+    if (mod->map_start < mod->map_end) {
+        insert_span(image_spans, mod->map_start, mod->map_end);
+    }
 }
 
 void mapped(void* address, size_t length, int prot, int flags, int fd, off_t offset,
@@ -297,6 +301,55 @@ bool mutable_range(void* address, size_t length) {
     return true;
 }
 
+bool allows_access(const void* address, size_t length, bool write) {
+    if (length == 0) return true;
+    const auto start = reinterpret_cast<uintptr_t>(address);
+    if (!start || length > UINTPTR_MAX - start) return false;
+    const uintptr_t end = start + length;
+    const int required = write ? PROT_WRITE : PROT_READ;
+
+    std::lock_guard lock(mu);
+
+    // Every byte overlapping a tracked guest region must hold the required
+    // logical permission, even if a 16 KiB host page was widened to preserve a
+    // sibling 4 KiB slice under --compat-4k-pages or on a 4 KiB-aligned ELF.
+    auto it = regions.lower_bound(start);
+    if (it != regions.begin() && std::prev(it)->second.end > start) --it;
+    for (auto cur = it; cur != regions.end() && cur->first < end; ++cur) {
+        if ((cur->second.prot & required) != required) {
+            return false;
+        }
+    }
+
+    // Any byte inside a guest-owned physical host span (dynamic mmap or mapped
+    // ELF reservation) that is not covered by a live logical region is an
+    // unmapped 4 KiB hole or padding slice.
+    auto check_spans_covered = [&](const std::map<uintptr_t, uintptr_t>& spans) -> bool {
+        auto sp = spans.lower_bound(start);
+        if (sp != spans.begin() && std::prev(sp)->second > start) --sp;
+        for (; sp != spans.end() && sp->first < end; ++sp) {
+            uintptr_t cursor = std::max(start, sp->first);
+            const uintptr_t stop = std::min(end, sp->second);
+            auto r = regions.lower_bound(cursor);
+            if (r != regions.begin() && std::prev(r)->second.end > cursor) --r;
+            while (cursor < stop) {
+                if (r == regions.end() || r->first > cursor) {
+                    return false;
+                }
+                if (r->second.end <= cursor) {
+                    ++r;
+                    continue;
+                }
+                cursor = std::min(stop, r->second.end);
+                ++r;
+            }
+        }
+        return true;
+    };
+
+    return check_spans_covered(physical_spans) && check_spans_covered(image_spans);
+}
+
 bool claim_reservation(void* address, size_t length) {
     const auto start = uintptr_t(address);
     const auto page = getpagesize();
@@ -330,9 +383,13 @@ void restore_reservation(void* address, size_t length) {
 }
 
 void unmapped(void* address, size_t length, size_t page_size) {
+    if (!length) return;
     std::lock_guard lock(mu);
     const size_t gran = page_size ? page_size : static_cast<size_t>(getpagesize());
-    erase(regions, uintptr_t(address), up(uintptr_t(address) + length, gran));
+    const uintptr_t start = uintptr_t(address);
+    const uintptr_t end = up(start + length, gran);
+    erase(regions, start, end);
+    erase_span(image_spans, start, end);
 }
 
 void set_anonymous_claimable(uintptr_t start, uintptr_t end, bool claimable) {
