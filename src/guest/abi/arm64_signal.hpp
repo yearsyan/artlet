@@ -35,23 +35,15 @@ struct Arm64Condition {
     pthread_cond_t cv;
     clockid_t clock = CLOCK_REALTIME;
     std::mutex gate;
-    // An inbox wake can broadcast to several waiters. Distinguish a real
-    // guest notification from a wake intended for another thread.
-    uint64_t broadcasts = 0;
-    size_t pending_signals = 0;
-    size_t waiters = 0;
+    // The host condition selects the waiter for a real signal. Only use
+    // this sequence to filter inbox broadcasts. A new waiter must never
+    // consume a notification already sent to an older waiter.
+    uint64_t notifications = 0;
 
     int notify(bool all) {
         std::lock_guard lock(gate);
         const int rc = all ? pthread_cond_broadcast(&cv) : pthread_cond_signal(&cv);
-        if (rc == 0 && waiters > 0) {
-            if (all) {
-                ++broadcasts;
-                pending_signals = 0;
-            } else if (pending_signals < waiters) {
-                ++pending_signals;
-            }
-        }
+        if (rc == 0) ++notifications;
         return rc;
     }
 };
@@ -417,11 +409,10 @@ private:
 
     static int wait_for_notification(Arm64Condition* condition, const ConditionWait& site,
                                      clockid_t clock, const timespec* deadline) {
-        int rc = 0;
-        const uint64_t start_broadcasts = condition->broadcasts;
-        ++condition->waiters;
         auto gate = condition->gate.native_handle();
         while (!site.interrupted()) {
+            int rc;
+            const uint64_t start = condition->notifications;
             if (!deadline) {
                 rc = pthread_cond_wait(&condition->cv, gate);
             } else {
@@ -438,27 +429,16 @@ private:
                     if (relative.tv_nsec < 0) { --relative.tv_sec; relative.tv_nsec += 1000000000L; }
                 }
                 rc = pthread_cond_timedwait_relative_np(&condition->cv, gate, &relative);
-                if (rc == ETIMEDOUT && deadline->tv_sec > now.tv_sec + limit) rc = 0;
+                if (rc == ETIMEDOUT && deadline->tv_sec > now.tv_sec + limit) continue;
 #else
                 rc = pthread_cond_clockwait(&condition->cv, gate, clock, deadline);
 #endif
             }
-            if (condition->broadcasts != start_broadcasts) {
-                rc = 0;
-                break;
-            }
-            if (condition->pending_signals > 0) {
-                --condition->pending_signals;
-                rc = 0;
-                break;
-            }
-            if (rc != 0) break;
+            // A real timeout is not a notification, even if another
+            // waiter was signalled while this thread was asleep.
+            if (rc != 0 || condition->notifications != start) return rc;
         }
-        --condition->waiters;
-        if (condition->pending_signals > condition->waiters) {
-            condition->pending_signals = condition->waiters;
-        }
-        return rc;
+        return 0;
     }
 
 public:
