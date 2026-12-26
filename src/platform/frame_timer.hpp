@@ -32,14 +32,17 @@ inline int create_frame_timer() {
     return fd;
 }
 
-inline void arm_frame_timer(int fd, int64_t target_ns) {
-    constexpr int64_t kNanosPerSec = 1'000'000'000LL;
-    if (target_ns <= 0 || fd < 0) return;
+inline bool arm_frame_timer(int fd, int64_t target_ns) {
+    if (target_ns <= 0 || fd < 0) return false;
+    int result;
 #if defined(__linux__)
+    constexpr int64_t kNanosPerSec = 1'000'000'000LL;
     struct itimerspec its {};
     its.it_value.tv_sec = static_cast<time_t>(target_ns / kNanosPerSec);
     its.it_value.tv_nsec = static_cast<long>(target_ns % kNanosPerSec);
-    while (::timerfd_settime(fd, TFD_TIMER_ABSTIME, &its, nullptr) < 0 && errno == EINTR) {}
+    do {
+        result = ::timerfd_settime(fd, TFD_TIMER_ABSTIME, &its, nullptr);
+    } while (result < 0 && errno == EINTR);
 #else
     // Replacing this single one-shot also cancels a previous target. Keep the
     // timeline in CLOCK_MONOTONIC, independent of the Mach uptime epoch.
@@ -47,8 +50,11 @@ inline void arm_frame_timer(int fd, int64_t target_ns) {
     struct kevent event {};
     EV_SET(&event, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, delay,
            nullptr);
-    while (::kevent(fd, &event, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {}
+    do {
+        result = ::kevent(fd, &event, 1, nullptr, 0, nullptr);
+    } while (result < 0 && errno == EINTR);
 #endif
+    return result == 0;
 }
 
 inline void drain_frame_timer(int fd) {

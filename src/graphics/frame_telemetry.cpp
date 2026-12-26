@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
@@ -242,6 +243,17 @@ void FrameTelemetry::set_sdl_info(const std::string& video_driver,
 void FrameTelemetry::record_vsync(const VsyncSample& sample) {
     if (!enabled()) return;
     std::lock_guard<std::mutex> lock(mu_);
+    // A late traversal can join a pulse already sent to the render Looper.
+    // Preserve the original dispatch time and count the display pulse once.
+    if (sample.vsync_id && vsync_ring_.count) {
+        auto& last = vsync_ring_.at_chronological(vsync_ring_.count - 1);
+        if (last.vsync_id == sample.vsync_id && last.generation == sample.generation &&
+            last.scheduled_ns == sample.scheduled_ns) {
+            last.receiver_count += sample.receiver_count;
+            ++vsync_late_latches_total_;
+            return;
+        }
+    }
     vsync_ring_.push(sample);
     if (!(sample.flags & kVsyncFlagPumpedSync) && sample.scheduled_ns > 0 &&
         sample.request_ns >= sample.scheduled_ns) {
@@ -415,11 +427,21 @@ void FrameTelemetry::record_sdl_wakeup(SdlWakeReason reason) {
     }
 }
 
+void FrameTelemetry::trace_gap(const char* phase, int64_t start_ns, int64_t end_ns) const {
+    if (start_ns <= 0 || end_ns - start_ns < 50'000'000 || !enabled()) return;
+    std::fprintf(stderr, "[Artlet][Frame] %s gap_us=%lld end_ns=%lld\n", phase,
+                 static_cast<long long>((end_ns - start_ns) / 1000), static_cast<long long>(end_ns));
+}
+
 void FrameTelemetry::record_sdl_present(const SdlPresentSample& in_sample) {
     if (!enabled()) return;
     std::lock_guard<std::mutex> lock(mu_);
 
     SdlPresentSample sample = in_sample;
+    if (sdl_ring_.count) {
+        const auto& prev = sdl_ring_.at_chronological(sdl_ring_.count - 1);
+        trace_gap("sdl-present", prev.present_return_ns, sample.present_return_ns);
+    }
     if (sample.frame_id > 0 && frame_ring_.count > 0) {
         const size_t lookback = std::min<size_t>(frame_ring_.count, 64);
         for (size_t k = 0; k < lookback; ++k) {

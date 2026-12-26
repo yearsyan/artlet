@@ -69,7 +69,9 @@ When stopping an APK, the CLI first closes the control socket, then posts Activi
 
 During host-to-Java calls, `BootstrapCall` holds a shared lock until the calling thread detaches from the VM. On shutdown, the VM thread acquires the exclusive lock, releases global class references, and invokes `DestroyJavaVM` while keeping NativeBridge available to report late background exceptions. Shared libraries are closed only after the VM thread exits.
 
-The standalone CLI enforces a 3-second shutdown watchdog and exits with code `124` if `DestroyJavaVM` stalls, bypassing destructors that would race a live VM. It also runs a process memory watchdog (`--max-memory <size|off>` / `ARTLET_MAX_MEMORY`, defaulting to `clamp(host_ram / 2, 1 GiB, 4 GiB)`) that dispatches Android `onTrimMemory`/`onLowMemory` at 80% of the limit and terminates the process with exit code `137` if physical memory footprint (`phys_footprint` on macOS, `VmRSS + VmSwap` on Linux) sustains above the hard limit. After a notification, the watchdog waits at least five seconds and requires either another 5% of the limit in growth or a drop below 75% before a new crossing. ART schedules garbage collection independently of these notifications. When embedding `ArtRuntimeBackend` directly as a library, `stop()` blocks until the VM thread finishes.
+The standalone CLI allows up to three seconds for application and graphics teardown, including up to one second for `DestroyJavaVM` within that deadline. It can exit with the app status if only VM shutdown remains. A lifecycle timeout or the four-second outer watchdog exits with code `124`. On macOS, the CLI enables immediate process termination with the guest status for Bionic `_exit` and `_Exit`. The embedded backend leaves these imports disabled.
+
+The CLI also runs a process memory watchdog (`--max-memory <size|off>` / `ARTLET_MAX_MEMORY`, defaulting to `clamp(host_ram / 2, 1 GiB, 4 GiB)`) that dispatches Android `onTrimMemory`/`onLowMemory` at 80% of the limit and terminates the process with exit code `137` if physical memory footprint (`phys_footprint` on macOS, `VmRSS + VmSwap` on Linux) sustains above the hard limit. After a notification, the watchdog waits at least five seconds and requires either another 5% of the limit in growth or a drop below 75% before a new crossing. ART schedules garbage collection independently of these notifications. When embedding `ArtRuntimeBackend` directly as a library, `stop()` blocks until the VM thread finishes.
 
 ---
 
@@ -98,6 +100,15 @@ Artlet executes unmodified Android `.so` libraries in-process through an Android
 - **macOS ARM64 rewriter (Capstone)**: Built-in ARM64 basic-block binary rewriter for Apple Silicon, handling Darwin ABI transitions, TLS/syscall redirection, and PAC pointer authentication (`x16`, zero, and `SP` modifiers, including `RETAA`/`RETAB`).
   The rewriter reserves one demand-paged 512 MiB JIT mapping. Each 128 MiB segment holds up to 120 MiB of translated code and 8 MiB of local stubs. Resume and return stubs stay within branch range of their owner. Direct branches link to nearby blocks with a single instruction. For distant blocks the rewriter updates the aligned gateway address and enters through the register restore prefix. Invalidation clears both forms of link before recycling translated code.
   Returns and indirect branches share a block index with the C++ resolver. The assembly gateways compare the full guest address before entering a published block. Misses, host imports and branches through the virtual x18 register use the full resolver.
+
+Both ARM64 backends queue guest signals in per-thread inboxes. A signal can
+wake a translated sleep or pthread condition wait. The Darwin rewriter also
+registers private futex and semaphore waits. The recipient releases the wait
+gate before running a guest handler. An untimed futex wait rechecks the
+guest word after a handler with `SA_RESTART`. A caught signal interrupts a
+timed futex wait with `EINTR`. Relative sleeps report the time left at
+interruption, excluding any time spent in the handler. Host `poll` calls still
+check for guest signals in slices of up to 20 ms.
 
 For a named JNI method, each backend first checks the library loaded by ART.
 If the `Java_*` export is absent, the loader searches that library's
@@ -141,6 +152,14 @@ request must fall within half a period of the boundary, the preceding
 pulse must have been delivered in real time, and at least half
 of a period must have elapsed since that wake. The original display
 timestamps and deadlines stay on the same refresh grid.
+
+On macOS, a Vulkan buffer can wake the main Looper through a file
+descriptor without entering Java on the presentation thread. A render
+Looper may already have received the current pulse when the buffer
+arrives. A traversal requested by this wake can join that pulse within
+the first quarter of the period if its receiver last ran on the preceding
+real-time pulse. The receiver still goes through Choreographer. Telemetry
+counts one display pulse and includes both receivers.
 
 Ordinary requests target the next future pulse. Idle gaps, synchronous
 pumps, pause and refresh rate changes do not trigger catch-up delivery.

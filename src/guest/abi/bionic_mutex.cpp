@@ -1,6 +1,7 @@
 #include "guest/abi/bionic_mutex.hpp"
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -20,8 +21,23 @@ constexpr size_t kMutexShards = 64;
 struct alignas(64) MutexShard {
     std::mutex mu;
     std::unordered_map<const void*, std::shared_ptr<HostMutex>> reg;
+    std::atomic<uint64_t> generation{1};
 };
 std::array<MutexShard, kMutexShards> g_mutex_shards;
+
+// A weak reference never prolongs the lifetime of a destroyed mutex. A
+// generation is still needed if another caller pins the old object while
+// the guest reuses its address. Late pthread destructors bypass this cache.
+struct MutexEntry {
+    const void* address = nullptr;
+    uint64_t generation = 0;
+    std::weak_ptr<HostMutex> mutex;
+};
+thread_local bool cache_destroyed = false;
+struct MutexCache {
+    std::array<MutexEntry, kMutexShards> entries;
+    ~MutexCache() { cache_destroyed = true; }
+};
 
 MutexShard& mutex_shard(const void* guest_mutex) {
     uint64_t h = reinterpret_cast<uintptr_t>(guest_mutex) >> 2;
@@ -35,9 +51,19 @@ MutexShard& mutex_shard(const void* guest_mutex) {
 
 std::shared_ptr<HostMutex> get_or_create_host_mutex(void* guest_mutex) {
     MutexShard& shard = mutex_shard(guest_mutex);
+    MutexEntry* entry = nullptr;
+    if (!cache_destroyed) {
+        static thread_local MutexCache cache;
+        entry = &cache.entries[&shard - g_mutex_shards.data()];
+        if (entry->address == guest_mutex &&
+            entry->generation == shard.generation.load(std::memory_order_acquire)) {
+            if (auto hm = entry->mutex.lock()) return hm;
+        }
+    }
     std::lock_guard<std::mutex> lock(shard.mu);
     auto it = shard.reg.find(guest_mutex);
     if (it != shard.reg.end()) {
+        if (entry) *entry = {guest_mutex, shard.generation.load(std::memory_order_relaxed), it->second};
         return it->second;
     }
 
@@ -122,6 +148,7 @@ extern "C" int bionic_pthread_mutex_init(void* guest_mutex, const long* attr) {
         MutexShard& shard = mutex_shard(guest_mutex);
         std::lock_guard<std::mutex> lock(shard.mu);
         shard.reg[guest_mutex] = std::move(hm);
+        shard.generation.fetch_add(1, std::memory_order_release);
     }
     return rc;
 }
@@ -138,6 +165,7 @@ extern "C" int bionic_pthread_mutex_destroy(void* guest_mutex) {
         }
         hm = std::move(it->second);
         shard.reg.erase(it);
+        shard.generation.fetch_add(1, std::memory_order_release);
     }
     // HostMutex destructor destroys native mutex once all concurrent references drop.
     return 0;

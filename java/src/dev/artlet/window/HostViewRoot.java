@@ -197,11 +197,15 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
 
     private final Runnable mChildSurfaceDirtyRunnable = () -> {
         mChildSurfaceDirtyPosted.set(false);
+        scheduleChildFrame();
+    };
+
+    private void scheduleChildFrame() {
         if (mAttached && mVisible) {
             mChildFramePending = true;
             scheduleTraversals();
         }
-    };
+    }
 
     private final dev.artlet.services.VirtualDeviceConfig.ReloadListener mDeviceConfigListener =
             this::onDeviceConfigReloaded;
@@ -780,16 +784,24 @@ public final class HostViewRoot implements ViewParent, HostWindowManager.Overlay
         }
     }
 
+    private static HostViewRoot childFrameTarget(long rootScId) {
+        HostViewRoot target = (rootScId > 0L) ? sRootsBySurfaceControlId.get(rootScId) : null;
+        return target != null ? target : sActiveRoot;
+    }
+
+    // The native wake descriptor is drained on the main Looper.
+    static void onVulkanFrame(long rootScId) {
+        HostViewRoot target = childFrameTarget(rootScId);
+        if (target != null) target.scheduleChildFrame();
+    }
+
     /**
      * Called from C++ HostSurfaceRegistry when a child SurfaceView/BLASTBufferQueue publishes a
      * new RGBA frame (e.g. from GLSurfaceView GLThread or Flutter Raster thread) or applies a
      * SurfaceControl transaction. Coalesces a single redraw onto the Android main Looper.
      */
     public static void onNativeChildSurfaceUpdated(long rootScId, long surfaceId) {
-        HostViewRoot target = (rootScId > 0L) ? sRootsBySurfaceControlId.get(rootScId) : null;
-        if (target == null) {
-            target = sActiveRoot;
-        }
+        HostViewRoot target = childFrameTarget(rootScId);
         if (target != null && target.mVisible && target.mAttached && target.mMainHandler != null) {
             if (target.mChildSurfaceDirtyPosted.compareAndSet(false, true)) {
                 target.mMainHandler.post(target.mChildSurfaceDirtyRunnable);

@@ -168,6 +168,39 @@ unadvertised.
   `vk_require_astc=true`. Artlet leaves the driver setting unchanged.
 - Apple Silicon loads `libMoltenVK.dylib` directly. The Homebrew installation
   (`brew install molten-vk`) is supported. The loader and driver are optional for GLES apps.
+  With `VK_EXT_layer_settings`, Artlet requests concurrent Metal compilation and
+  LZ4 compression of retained MSL for its own instances. Explicit
+  `MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION` and
+  `MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM` values take precedence.
+  A serialized MoltenVK cache can require Metal library compilation on import.
+  Pipeline creation remains synchronous.
+- Guest cache imports are synchronous by default. On macOS,
+  `ARTLET_VULKAN_ASYNC_CACHE=1` allows one ordinary cache per device larger
+  than 32 MiB and up to 512 MiB to import in the background. The header must
+  match the GPU and driver UUID. Artlet copies the input before returning
+  and uses a live driver cache while loading a second cache. The driver
+  merges the latter into the live cache under exclusive access. Export,
+  explicit merge and teardown wait for completion. If the background import
+  or merge fails, pipeline creation can still use the live cache. Subsequent
+  exports and explicit merges involving that cache report an error until
+  the guest destroys it. A cold import can increase peak memory and cause
+  additional compilation on first use. Check
+  `ARTLET_TRACE_VULKAN=1` for import, merge and export timings.
+- `ARTLET_VULKAN_ASYNC_CACHE=snapshot` uses the same background import.
+  When a guest queries the cache during import, Artlet keeps the original
+  serialized data available for repeated queries. An undersized buffer
+  receives zero bytes and `VK_INCOMPLETE`, matching MoltenVK. After the
+  import completes, the next pipeline creation or merge into that cache
+  switches exports to the live driver cache. Until then, the input copy
+  stays in memory and exports omit entries compiled during this launch.
+  Explicit merges and destruction still wait for the worker. This mode
+  can reduce startup delays for apps that export their cache during loading.
+  It does not shorten Metal compilation.
+- Vulkan surface capabilities use the dimensions set by
+  `ANativeWindow_setBuffersGeometry` when both are positive. The compositor
+  scales the buffer to the layer bounds. Resetting both dimensions to zero
+  restores the consumer default. The swapchain resolution may therefore
+  differ from the display size passed to `--size`.
 - `--renderer` selects the Android UI renderer. `ARTLET_ANGLE_BACKEND` selects the
   macOS guest GLES backend. Neither setting forces an APK to use Vulkan.
 - FIFO swapchains support 2–4 single-layer RGBA8 or BGRA8 images. The GPU

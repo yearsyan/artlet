@@ -7,6 +7,7 @@
 #include "guest/translate/aapcs64.hpp"
 #include "guest/abi/arm64_signal.hpp"
 #include "guest/abi/guest_process.hpp"
+#include "platform/pal.hpp"
 #include "platform/startup_trace.hpp"
 #include "guest/abi/bionic_system.hpp"
 
@@ -34,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -363,7 +365,7 @@ static_assert(offsetof(BionicThread, tid) == 16 && offsetof(BionicThread, cached
 thread_local BionicThread guest_thread{};
 
 // Android's process-private WAIT / WAKE and their bitset variants. Test and enqueue under
-// the same address-sharded lock. A timeout slice is also a safe point for guest signals.
+// the same address-sharded lock. A targeted signal wakes the receiving waiter.
 int64_t futex(const uint64_t* args) {
     struct Waiter {
         uint32_t mask;
@@ -373,7 +375,7 @@ int64_t futex(const uint64_t* args) {
     constexpr size_t kFutexShards = 128;
     struct alignas(64) FutexShard {
         std::mutex mu;
-        std::unordered_map<uint64_t, std::list<Waiter>> queues;
+        std::unordered_map<uint64_t, std::list<Waiter*>> queues;
     };
     // Guest waiters can still be waking during host exit handlers. Their mutexes
     // and condition variables must remain valid for the lifetime of the process.
@@ -393,59 +395,71 @@ int64_t futex(const uint64_t* args) {
     h ^= h >> 33;
     FutexShard& shard = shards[h & (kFutexShards - 1)];
 
-    std::unique_lock lock(shard.mu);
     switch (op) {
         case 0: case 9: {
-            if (__atomic_load_n(reinterpret_cast<uint32_t*>(addr), __ATOMIC_SEQ_CST) != uint32_t(args[2]))
-                return -11;
             using namespace std::chrono;
-            auto deadline = steady_clock::time_point::max();
-            if (args[3]) {
-                auto ts = *reinterpret_cast<const timespec*>(args[3]);
-                if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) return -EINVAL;
-                // WAIT_BITSET takes an absolute Linux clock time. Darwin's
-                // steady_clock epoch need not equal CLOCK_MONOTONIC.
-                auto now = steady_clock::now();
-                timespec base{};
-                if (op == 9) clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &base);
-                __int128 delta = (__int128(ts.tv_sec) - base.tv_sec) * 1000000000 +
-                                 ts.tv_nsec - base.tv_nsec;
-                if (delta <= 0) return -110;
-                if (delta < duration_cast<nanoseconds>(deadline - now).count())
-                    deadline = now + nanoseconds(int64_t(delta));
+            const uint32_t expected = uint32_t(args[2]);
+            const bool timed = args[3] != 0;
+            const auto now = [realtime]() {
+                timespec ts{};
+                clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &ts);
+                return __int128(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+            };
+            __int128 deadline = 0;
+            if (timed) {
+                timespec ts{};
+                if (!session::copy_from_guest(&ts, reinterpret_cast<const void*>(args[3]), sizeof(ts)))
+                    return -EFAULT;
+                if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1'000'000'000) return -EINVAL;
+                deadline = __int128(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+                if (op == 0) deadline += now();  // Only FUTEX_WAIT is relative.
             }
-            auto& queue = shard.queues[addr];
-            auto it = queue.emplace(queue.end());
-            it->mask = mask;
-            int status = 0;
-            while (!it->ready) {
-                auto now = steady_clock::now();
-                if (now >= deadline) { status = -110; break; }
-                it->cv.wait_until(lock, std::min(deadline, now + milliseconds(20)));
-                if (it->ready) break;
-                lock.unlock();
-                bool interrupted = Arm64Signals::current().poll();
-                lock.lock();
-                if (interrupted && !it->ready) { status = -EINTR; break; }
-            }
-            // Re-lookup map entry after unlock/relock in case rehashing occurred.
-            auto qit = shard.queues.find(addr);
-            if (qit != shard.queues.end()) {
-                qit->second.erase(it);
-                if (qit->second.empty()) shard.queues.erase(qit);
-            }
-            return status;
+            Waiter waiter{mask, {}};
+            do {
+                Arm64Signals::ConditionWait site(shard.mu, waiter.cv.native_handle());
+                std::unique_lock lock(shard.mu);
+                if (__atomic_load_n(reinterpret_cast<uint32_t*>(addr), __ATOMIC_SEQ_CST) != expected)
+                    return -11;
+                auto& queue = shard.queues[addr];
+                auto it = queue.insert(queue.end(), &waiter);
+                auto ready = [&] { return waiter.ready || site.interrupted(); };
+                bool expired = false;
+                if (!timed) {
+                    waiter.cv.wait(lock, ready);
+                } else {
+                    // Stay queued across clock rechecks. A cancelled timer or
+                    // a restarted wait must never extend the original deadline.
+                    const int64_t limit = (realtime ? 1LL : 3600LL) * 1'000'000'000;
+                    while (!ready()) {
+                        const auto left = deadline - now();
+                        if (left <= 0) {
+                            expired = true;
+                            break;
+                        }
+                        waiter.cv.wait_for(lock, nanoseconds(left > limit ? limit : int64_t(left)));
+                    }
+                }
+                // Rehashing does not invalidate references to mapped lists.
+                queue.erase(it);
+                if (queue.empty()) shard.queues.erase(addr);
+                if (waiter.ready) return 0;
+                if (expired) return -110;
+                // Unpublish the stack waiter and release the shard before
+                // running a handler, which can itself wait on this address.
+            } while (!Arm64Signals::current().interrupt_futex(timed));
+            return -EINTR;
         }
         case 1: case 10: {
+            std::lock_guard lock(shard.mu);
             auto qit = shard.queues.find(addr);
             if (qit == shard.queues.end()) return 0;
             int count = 0;
-            for (auto& waiter : qit->second) {
+            for (auto* waiter : qit->second) {
                 if (count >= int(args[2])) break;
-                if (waiter.ready || !(waiter.mask & mask)) continue;
+                if (waiter->ready || !(waiter->mask & mask)) continue;
                 ++count;
-                waiter.ready = true;
-                waiter.cv.notify_one();
+                waiter->ready = true;
+                waiter->cv.notify_one();
             }
             return count;
         }
@@ -767,6 +781,10 @@ struct alignas(128) ReaderSlot {
     std::atomic<bool> alive{true};
     uint64_t seen_code_gen = 0;  // Owned exclusively by this thread
     uint32_t depth = 0;          // Owned exclusively by this thread
+    // Capstone mutates its handle and instruction buffer. Allocate them only
+    // for threads that miss the shared branch index.
+    std::unique_ptr<Decoder> decoder;
+    Code scratch;
 };
 
 struct ThreadSlotCache {
@@ -803,7 +821,10 @@ std::atomic<uint64_t> g_next_engine_id{1};
 struct Rewriter::Impl {
     Rewriter& owner;
     const uint64_t engine_id;
-    mutable std::mutex mu;  // Code-cache writer mutex (compilation, arena, ranges, retirement)
+    // Pin the guest instruction bytes through publication. Writers take
+    // ranges_mu before mu, even for an invalidation that removes no blocks.
+    mutable std::shared_mutex ranges_mu;
+    mutable std::mutex mu;  // Arena, block publication, linking and retirement
     std::map<uintptr_t, uintptr_t> ranges;
     // Live host block intervals [start, end) inside arena, maintained under mu for stale-edge checks.
     std::map<uintptr_t, uintptr_t> live_host_blocks;
@@ -893,8 +914,6 @@ struct Rewriter::Impl {
 
     ImportTable imports;
     Arena arena;
-    Decoder decoder;
-    Code scratch;  // Scratch storage. Serialized by mu.
     Statistics counters{};
     struct Callback {
         Rewriter* engine;
@@ -1094,50 +1113,54 @@ struct Rewriter::Impl {
             ensure_icache_sync(slot);
             return hit->entry;
         }
+        if (!slot.decoder) slot.decoder = std::make_unique<Decoder>();
+        std::shared_lock pin(ranges_mu);
+        const auto bytes = available(pc);
+        if ((pc & 3) || bytes < 4) {
+            char addr[64];
+            std::snprintf(addr, sizeof(addr), "0x%llx", uint64_t(pc));
+            error = std::string("AArch64 branch target outside registered executable guest segments: ") + addr;
+            return nullptr;
+        }
+        auto& scratch = slot.scratch;
+        scratch.clear();
+        const bool trace_startup = startup::enabled();
+        const auto begin = trace_startup ? pal::host_monotonic_ns() : 0;
+        size_t guest_bytes = 0;
+        if (!slot.decoder->translate(pc, bytes, scratch, error, uintptr_t(targets), &guest_bytes,
+                                     g_thread_slot)) return nullptr;
+        const auto decoded = trace_startup ? pal::host_monotonic_ns() : 0;
         uint32_t* entry = nullptr;
         {
             std::lock_guard lock(mu);
             if (pending.load(std::memory_order_relaxed)) collect_locked();
-            auto it = blocks.find(pc);
-            if (it != blocks.end()) {
+            // Another reader may have won the race. Publish at most once,
+            // including the arena allocation and instruction-cache flush.
+            if (Block* hit = find_published(pc)) {
                 slot.hits.fetch_add(1, std::memory_order_relaxed);
-                entry = it->second->entry;
+                entry = hit->entry;
             } else {
-                const auto bytes = available(pc);
-                if ((pc & 3) || bytes < 4) {
-                    char addr[64];
-                    std::snprintf(addr, sizeof(addr), "0x%llx", uint64_t(pc));
-                    error = std::string("AArch64 branch target outside registered executable guest segments: ") + addr;
-                    return nullptr;
-                }
-                scratch.clear();
-                const bool trace_startup = startup::enabled();
-                const auto begin = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
-                size_t guest_bytes = 0;
-                if (!decoder.translate(pc, bytes, scratch, error, uintptr_t(targets), &guest_bytes,
-                                       g_thread_slot)) return nullptr;
-                const auto decoded = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+                // Keep publication timing comparable with serialized lookup.
+                // Time spent waiting to enter the writer is not arena work.
+                const auto publishing = trace_startup ? pal::host_monotonic_ns() : 0;
                 entry = arena.publish(scratch, error);
-                if (entry) {
-                    const size_t host_bytes = scratch.size() * sizeof(uint32_t);
-                    auto& head = bucket(pc);
-                    auto& node = blocks[pc];
-                    node.reset(new Block{pc, entry, head.load(std::memory_order_relaxed),
-                                         host_bytes, guest_bytes});
-                    if (guest_bytes > max_block_guest_bytes) {
-                        max_block_guest_bytes = guest_bytes;
-                    }
-                    const auto host_start = reinterpret_cast<uintptr_t>(entry);
-                    live_host_blocks[host_start] = host_start + host_bytes;
-                    // Publish new instruction generation before exposing the block to readers.
-                    code_gen.fetch_add(1, std::memory_order_release);
-                    head.store(node.get(), std::memory_order_release);
-                    if (trace_startup) {
-                        startup::record_block(pc, decoded - begin, clock_gettime_nsec_np(CLOCK_MONOTONIC) - decoded);
-                    }
-                    static const bool trace = std::getenv("ARTLET_TRACE_BLOCKS") != nullptr;
-                    if (trace) std::fprintf(stderr, "[block] %p %llx %zu\n", static_cast<void*>(entry), uint64_t(pc), scratch.size());
+                if (!entry) return nullptr;
+                const size_t host_bytes = scratch.size() * sizeof(uint32_t);
+                auto& head = bucket(pc);
+                auto& node = blocks[pc];
+                node.reset(new Block{pc, entry, head.load(std::memory_order_relaxed),
+                                     host_bytes, guest_bytes});
+                max_block_guest_bytes = std::max(max_block_guest_bytes, guest_bytes);
+                const auto host_start = reinterpret_cast<uintptr_t>(entry);
+                live_host_blocks[host_start] = host_start + host_bytes;
+                // Publish new instruction generation before exposing the block to readers.
+                code_gen.fetch_add(1, std::memory_order_release);
+                head.store(node.get(), std::memory_order_release);
+                if (trace_startup) {
+                    startup::record_block(pc, decoded - begin, pal::host_monotonic_ns() - publishing);
                 }
+                static const bool trace = std::getenv("ARTLET_TRACE_BLOCKS") != nullptr;
+                if (trace) std::fprintf(stderr, "[block] %p %llx %zu\n", static_cast<void*>(entry), uint64_t(pc), scratch.size());
             }
         }
         if (entry) ensure_icache_sync(slot);
@@ -1174,13 +1197,10 @@ struct Rewriter::Impl {
             case 99: // __NR_set_robust_list
                 if (!args) return uint64_t(-EFAULT);
                 return args[1] == 24 ? 0 : uint64_t(-EINVAL);
-            case 101: { // __NR_nanosleep
-                if (!args || !args[0]) return uint64_t(-EFAULT);
-                const auto* req = reinterpret_cast<const timespec*>(args[0]);
-                auto* rem = reinterpret_cast<timespec*>(args[1]);
-                const int rc = nanosleep(req, rem);
-                return rc < 0 ? uint64_t(-darwin_to_linux_errno(errno)) : 0;
-            }
+            case 101: // __NR_nanosleep
+                if (!args) return uint64_t(-EFAULT);
+                return uint64_t(-arm64_clock_nanosleep(1, 0, reinterpret_cast<const timespec*>(args[0]),
+                                                       reinterpret_cast<timespec*>(args[1])));
             case 113: case 114: { // __NR_clock_gettime / __NR_clock_getres
                 if (!args) return uint64_t(-EFAULT);
                 const auto id = host_clock(static_cast<int>(args[0]));
@@ -1191,39 +1211,11 @@ struct Rewriter::Impl {
                 const int rc = nr == 113 ? clock_gettime(*id, ts) : clock_getres(*id, ts ? ts : &ignored);
                 return rc < 0 ? uint64_t(-darwin_to_linux_errno(errno)) : 0;
             }
-            case 115: { // __NR_clock_nanosleep
-                if (!args || !args[2]) return uint64_t(-EFAULT);
-                clockid_t id = CLOCK_REALTIME;
-                switch (static_cast<int>(args[0])) {
-                    case 0: break;
-                    case 1: case 7: id = CLOCK_MONOTONIC; break;
-                    default: return uint64_t(-EINVAL);
-                }
-                const int flags = static_cast<int>(args[1]);
-                if (flags & ~1) return uint64_t(-EINVAL);
-                const auto* req = reinterpret_cast<const timespec*>(args[2]);
-                auto* rem = reinterpret_cast<timespec*>(args[3]);
-                if (req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L) {
-                    return uint64_t(-EINVAL);
-                }
-                timespec rel = *req;
-                if (flags & 1) {  // TIMER_ABSTIME
-                    timespec now{};
-                    clock_gettime(id, &now);
-                    if (req->tv_sec < now.tv_sec ||
-                        (req->tv_sec == now.tv_sec && req->tv_nsec <= now.tv_nsec)) {
-                        return 0;
-                    }
-                    rel.tv_sec = req->tv_sec - now.tv_sec;
-                    rel.tv_nsec = req->tv_nsec - now.tv_nsec;
-                    if (rel.tv_nsec < 0) {
-                        --rel.tv_sec;
-                        rel.tv_nsec += 1000000000L;
-                    }
-                }
-                const int rc = nanosleep(&rel, (flags & 1) ? nullptr : rem);
-                return rc < 0 ? uint64_t(-darwin_to_linux_errno(errno)) : 0;
-            }
+            case 115: // __NR_clock_nanosleep
+                if (!args) return uint64_t(-EFAULT);
+                return uint64_t(-arm64_clock_nanosleep(int(args[0]), int(args[1]),
+                                                       reinterpret_cast<const timespec*>(args[2]),
+                                                       reinterpret_cast<timespec*>(args[3])));
             case 130: case 131: { // __NR_tkill / __NR_tgkill
                 if (!args) return uint64_t(-EFAULT);
                 const unsigned sig = static_cast<unsigned>(nr == 130 ? args[1] : args[2]);
@@ -1394,6 +1386,7 @@ struct Rewriter::Impl {
                 // Strip AArch64 TBI top byte and invalidate the 64-byte CTR_EL0.IminLine cache line.
                 const uintptr_t line = translate::strip_a64_tbi(va) & ~uintptr_t(63);
                 if (line <= UINTPTR_MAX - 64) {
+                    std::lock_guard pin(ranges_mu);
                     std::lock_guard lock(mu);
                     retire_blocks_locked(line, line + 64);
                 }
@@ -1724,7 +1717,7 @@ bool Rewriter::add_code(std::span<const std::byte> code, std::string& error) {
 }
 
 bool Rewriter::add_code_batch(std::span<const std::span<const std::byte>> code, std::string& error) {
-    std::lock_guard lock(impl_->mu);
+    std::lock_guard lock(impl_->ranges_mu);
     for (size_t i = 0; i < code.size(); ++i) {
         const auto start = reinterpret_cast<uintptr_t>(code[i].data());
         const auto end = start + code[i].size();
@@ -1745,6 +1738,7 @@ bool Rewriter::add_code_batch(std::span<const std::span<const std::byte>> code, 
 
 void Rewriter::remove_code(uintptr_t start, uintptr_t end) {
     if (start >= end) return;
+    std::lock_guard pin(impl_->ranges_mu);
     std::lock_guard lock(impl_->mu);
     auto& ranges = impl_->ranges;
     auto it = ranges.lower_bound(start);
@@ -1768,12 +1762,13 @@ void Rewriter::remove_code(uintptr_t start, uintptr_t end) {
 
 void Rewriter::invalidate_code(uintptr_t start, uintptr_t end) {
     if (start >= end) return;
+    std::lock_guard pin(impl_->ranges_mu);
     std::lock_guard lock(impl_->mu);
     impl_->retire_blocks_locked(start, end);
 }
 
 bool Rewriter::contains(uintptr_t pc) const {
-    std::lock_guard lock(impl_->mu);
+    std::shared_lock lock(impl_->ranges_mu);
     return impl_->available(pc) >= 4;
 }
 
@@ -1793,6 +1788,7 @@ bool Rewriter::invoke(uintptr_t pc, const Arguments& args, Result* result, std::
         error = "invalid AArch64 argument frame";
         return false;
     }
+    Arm64Signals::GuestEntry signal_entry;
     // A TLS destructor or other callback can itself be an imported
     // function pointer. Import tokens have no corresponding ELF code.
     if (const Import* fn = impl_->imports.find(pc)) {

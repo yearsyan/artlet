@@ -152,6 +152,14 @@ Explicit CLI or environment paths are **fail-fast**: Artlet does not silently fa
 
 With `--vsync-diag`, frame timing runs independently of view-tree inspection. Tree timings are zero on frames without an inspection. Metal pixel sampling runs asynchronously. The `frames.visualPending` counter includes queued and active samples. `frames.visualSkippedTotal` counts failed or skipped samples since reset. A frame with `visualSampled=false` and `fingerprintNs=-1` has no pixel result yet or was skipped. Its `visualChanged=false` does not establish that the image was unchanged. On Metal, `fingerprintMs` includes waiting for the texture on the worker and can overlap the next frame.
 
+To measure visible stalls during motion, start a window with `artlet ctl frame-stats --reset`.
+Use `artlet ctl frame-stats --samples` and subtract consecutive `commitDoneNs` values
+among frames with `visualChanged=true`. Keep long intervals in the distribution.
+A repeated SDL presentation can display the same image. At 50 ms and above,
+`--vsync-diag` logs gaps between host display callbacks and SDL presentations,
+and time spent in Metal `nextDrawable`. The `end_ns` timestamps use the same
+host monotonic clock as the frame samples.
+
 `sdl.presentIntervalMs` measures the time between returns from presentation calls for new frames. It does not measure physical display scanout.
 
 ### 4.2 Unified Node Selector Flags
@@ -298,6 +306,7 @@ These variables tune host rendering, framework loading, storage, and guest execu
 | `ARTLET_ANGLE_BACKEND` | macOS | `vulkan \| metal` | `metal` (auto-switches to `vulkan` for GLES 3.1+ requests) | Override guest ANGLE backend selection on macOS (`vulkan` uses MoltenVK via `VK_DRIVER_FILES` / `VK_ICD_FILENAMES`, falling back to Homebrew's `MoltenVK_icd.json`). Listed by `artlet doctor`. |
 | `ARTLET_GLES_SHARING` | Linux, macOS | `0 \| 1` | unset | Share eligible [GLES SurfaceView frames](COMPATIBILITY.md#guest-gles) with HWUI by default. Set to `0` to force pixel readback, or `1` to opt out of the Mesa D3D12 23.2 shadow rendering workaround. |
 | `ARTLET_VULKAN_SHARING` | Linux, macOS | `0 \| 1` | `1` | Allow Vulkan SurfaceView frames to use the HWUI buffer drawable. Set to `0` to force pixel readback and Bitmap composition. |
+| `ARTLET_VULKAN_ASYNC_CACHE` | macOS | `0 \| 1 \| snapshot` | `0` | Import one large guest pipeline cache per device in the background. With `1`, export waits for the driver. With `snapshot`, early exports return the original input without newly compiled entries. Both modes can increase first-use compilation. See [Vulkan compatibility](COMPATIBILITY.md). |
 | `ARTLET_RESIZE_BLUR` | All (SDL) | `1\|true\|on` / `0\|false\|off` | `1` (interactive), `0` (test/dummy driver) | Enable or disable the blurred cross-fade transition during live `freeform` window resizing. Listed by `artlet doctor`. |
 | `ARTLET_ANIMATOR_DURATION_SCALE` | All | Non-negative float (e.g. `1.0`) | `0.0` | Set Android `Settings.Global.ANIMATOR_DURATION_SCALE`. Defaults to `0.0` for deterministic UI/CI runs; set `1.0` to observe real `ValueAnimator` / ripple animations. |
 | `ARTLET_APK_PREPARE` | All | `0` disables | enabled | Disable background DEX/native-library extraction during early VM startup. |
@@ -317,12 +326,13 @@ These variables tune host rendering, framework loading, storage, and guest execu
 
 ### 6.3 Diagnostic & Tracing Variables
 
-All tracing hooks are zero-overhead when unset and write diagnostic output to `stderr` (except `ARTLET_DUMP_JNI`, which writes to the specified file path).
+Tracing hooks write diagnostic output to `stderr` (except `ARTLET_DUMP_JNI`, which writes to the specified file path).
 
 | Variable | Platform | Trigger | Output / Purpose |
 | --- | --- | --- | --- |
-| `ARTLET_TRACE_STARTUP` | All | `=1` | Log monotonic timestamps (`[Artlet][STARTUP]`) for major startup phases, DEX loading, first traversal/draw, and ARM64 block translation timings. |
-| `ARTLET_TRACE_VULKAN` | Linux, macOS | `=1` | Log Vulkan version and extension negotiation, device creation results and unsupported feature structures. Every 240 asynchronous presents per swapchain, report the peak number of pending copies and mean worker completion time in microseconds, including fence wait and export cleanup. |
+| `ARTLET_TRACE_STARTUP` | All | `=1` | Log monotonic timestamps (`[Artlet][STARTUP]`) for major startup phases, DEX loading, first traversal/draw, and ARM64 block translation timings. On macOS, querying `ctl status` logs cumulative translated blocks, decode time and publication time in nanoseconds. |
+| `ARTLET_TRACE_VULKAN` | Linux, macOS | `=1` | Log Vulkan version and extension negotiation, device creation results, cache imports and individual pipeline creation calls. Log presentation gaps and waits of at least 50 ms. Every 240 asynchronous presents per swapchain, report the peak number of pending copies and mean worker completion time in microseconds, including fence wait and export cleanup. |
+| `ARTLET_TRACE_IO` | macOS | `=1` | Log guest `open`, `openat`, `read`, `pread`, `write`, `pwrite` and `fsync` imports taking at least 50 ms, with duration and monotonic end time. |
 | `ARTLET_TRACE_ART_STARTUP` | All | `=1` (requires `ARTLET_TRACE_STARTUP=1`) | Pass `-verbose:startup` to Host ART during VM creation. |
 | `ARTLET_TRACE_FRAME_WORK` | All | `=1` | Log per-frame traversal timing in `HostViewRoot` independently of `--vsync-diag`. |
 | `ARTLET_TRACE_WEBVIEW` | All | `=1` | Log the WebView drawing path, GLES reset strategy where available, first completed GPU draw and functor draw and sync counts at teardown. |
@@ -335,7 +345,7 @@ All tracing hooks are zero-overhead when unset and write diagnostic output to `s
 | `ARTLET_TRACE_JNI` | macOS | Set (any value) | Trace guest ARM64-to-ART JNI call slot dispatch. |
 | `ARTLET_TRACE_SYSCALLS` | macOS | Set (any value) | Trace guest Linux syscall calls that return a negative error code. |
 | `ARTLET_TRACE_BLOCKS` | macOS | Set (any value) | Trace every newly rewritten ARM64 basic block (`host addr`, `guest PC`, instruction count). |
-| `ARTLET_TRACE_SIGNALS` | All | Set (any value) | Trace queued guest signal deliveries across threads. |
+| `ARTLET_TRACE_SIGNALS` | All | Set (any value) | Trace guest signal queue and delivery events with the target thread ID and host monotonic timestamp in nanoseconds. Standard signals can coalesce before delivery. |
 
 ### 6.4 Standard Host & Installer Variables
 

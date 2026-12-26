@@ -27,6 +27,8 @@ APKs using Vulkan need a Vulkan loader and driver on Linux, or MoltenVK on Apple
 
 Run `artlet doctor` to check the guest Vulkan version, device type and Android hardware level. Artlet uses the installed Vulkan driver and ships no software Vulkan implementation. During an APK run, `artlet ctl status` reports the guest rendering and window presentation paths separately.
 
+To investigate frame stalls, enable `--vsync-diag` and inspect `artlet ctl frame-stats --samples`. The [CLI reference](docs/CLI.md) describes Vulkan and macOS I/O tracing.
+
 ## Quick Start
 
 Install the latest prebuilt CLI, matching Runtime Pack, and Android System WebView provider from GitHub Releases (CLI and Runtime Pack versions sharing the same `major.minor` `x.y.*` series are mutually compatible):

@@ -701,6 +701,10 @@ public final class HostActivityManager implements HostServiceRegistry.ActivityMa
             ActivityRecord r = snapshot.get(i);
             try {
                 if (r.activity != null && r.state != ActivityRecord.State.DESTROYED) {
+                    // A final pause must expose isFinishing() before callbacks
+                    // decide whether the Activity can resume.
+                    r.finishing = true;
+                    setFieldIfPresent(Activity.class, r.activity, "mFinished", Boolean.TRUE);
                     if (r.state == ActivityRecord.State.RESUMED) {
                         performPause(r.activity);
                         r.state = ActivityRecord.State.PAUSED;

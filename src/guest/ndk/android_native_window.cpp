@@ -154,13 +154,18 @@ int32_t bionic_ANativeWindow_setBuffersGeometry(void* window,
                                                 int32_t height,
                                                 int32_t format) {
     if (width < 0 || height < 0 || (width == 0) != (height == 0)) return -EINVAL;
-    if (!width) {
-        gfx::HostSurfaceRegistry::instance().get_consumer_size(window, &width, &height);
-    }
+    auto& registry = gfx::HostSurfaceRegistry::instance();
+    const auto id = registry.find_surface_id_by_window(window);
+    // The Runtime Pack applies concrete producer dimensions. Preserve the
+    // distinction between an explicit size and a reset to the consumer size.
+    const bool reset = !width;
+    if (reset) registry.get_consumer_size(window, &width, &height);
     using Fn = int32_t (*)(void*, int32_t, int32_t, int32_t);
     static std::atomic<void*> slot{nullptr};
     auto fn = resolve_rt_sym<Fn>(slot, "artlet_ANativeWindow_setBuffersGeometry");
-    return fn ? fn(window, width, height, format) : -EINVAL;
+    const int rc = fn ? fn(window, width, height, format) : -EINVAL;
+    if (!rc && id) registry.set_user_dimensions(id, reset ? 0 : width, reset ? 0 : height);
+    return rc;
 }
 
 int32_t bionic_ANativeWindow_lock(void* window,

@@ -529,7 +529,7 @@ void handle_aarch64_raw_syscall(GuestThreadContext& ctx) {
                     ret = linux_ret(::syscall(SYS_futex, reinterpret_cast<void*>(strip_a64_tbi(a0)),
                                               flags, uint32_t(a2), &tick, nullptr, bits));
                     if (ret != -ETIMEDOUT || last) break;
-                    if (Arm64Signals::current().poll()) {
+                    if (Arm64Signals::current().interrupt_futex(a3 != 0)) {
                         ret = -EINTR;
                         break;
                     }
@@ -558,8 +558,8 @@ void handle_aarch64_raw_syscall(GuestThreadContext& ctx) {
                                            reinterpret_cast<struct timezone*>(strip_a64_tbi(a1))));
             break;
         case kNrNanosleep:
-            ret = linux_ret(::nanosleep(reinterpret_cast<const struct timespec*>(strip_a64_tbi(a0)),
-                                        reinterpret_cast<struct timespec*>(strip_a64_tbi(a1))));
+            ret = -arm64_clock_nanosleep(1, 0, reinterpret_cast<const timespec*>(strip_a64_tbi(a0)),
+                                         reinterpret_cast<timespec*>(strip_a64_tbi(a1)));
             break;
         case kNrMmap: {
             void* p = Arm64Engine::instance().guest_mmap(
@@ -817,7 +817,7 @@ void handle_aarch64_raw_syscall(GuestThreadContext& ctx) {
             ret = a1 == 24 ? 0 : -EINVAL;
             break;
         case kNrClockNanosleep: {
-            const int rc = ::clock_nanosleep(
+            const int rc = arm64_clock_nanosleep(
                 static_cast<clockid_t>(a0), static_cast<int>(a1),
                 reinterpret_cast<const struct timespec*>(strip_a64_tbi(a2)),
                 reinterpret_cast<struct timespec*>(strip_a64_tbi(a3)));

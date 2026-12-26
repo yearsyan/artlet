@@ -14,6 +14,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -39,6 +40,10 @@ public final class HostVsyncScheduler {
 
     // Shared reusable buffer for main-Looper FD wakeup / sync pump consumption (zero hot alloc).
     private static final long[] sMainPulseBuf = new long[PULSE_BUF_LEN];
+    // Main Looper only. Capture the receiver requested by a Vulkan traversal,
+    // never an application's unrelated request for the next display pulse.
+    private static boolean sSchedulingVulkan;
+    private static ReceiverEntry sVulkanReceiver;
 
     private static volatile Looper sMainLooper;
     private static volatile Handler sMainHandler;
@@ -51,6 +56,7 @@ public final class HostVsyncScheduler {
     private static volatile long sClockOffsetNs = 0L;
 
     private static FileDescriptor sWakeFdObj;
+    private static FileDescriptor sVulkanWakeFd;
     private static MessageQueue sWakeQueue;
 
     // Active pulse metadata exposed to HostViewRoot & HostHardwareRenderer for the current frame.
@@ -102,6 +108,7 @@ public final class HostVsyncScheduler {
         boolean pending = false;
         boolean disposed = false;
         int frameCounter = 0;
+        long lastRealtimeNs = 0L;
 
         ReceiverEntry(long handle, WeakReference<?> receiverRef, WeakReference<?> vsyncDataRef) {
             this.handle = handle;
@@ -278,6 +285,7 @@ public final class HostVsyncScheduler {
 
     public static void shutdown() {
         FileDescriptor wakeFd;
+        FileDescriptor vulkanWakeFd;
         MessageQueue wakeQueue;
         boolean wasNative;
         Handler asyncH;
@@ -291,6 +299,8 @@ public final class HostVsyncScheduler {
             }
             sReceivers.clear();
             wakeFd = sWakeFdObj;
+            vulkanWakeFd = sVulkanWakeFd;
+            sVulkanWakeFd = null;
             wakeQueue = sWakeQueue;
             sWakeFdObj = null;
             sWakeQueue = null;
@@ -304,6 +314,16 @@ public final class HostVsyncScheduler {
             asyncH.removeCallbacksAndMessages(FALLBACK_MSG_TOKEN);
         }
         // Remove the FD listener from MessageQueue BEFORE closing the native FD in C++.
+        if (wakeQueue != null && vulkanWakeFd != null) {
+            try {
+                wakeQueue.removeOnFileDescriptorEventListener(vulkanWakeFd);
+            } catch (RuntimeException ignored) {
+                // The Looper may already have quit.
+            } finally {
+                clearRawFd(vulkanWakeFd);
+                NativeBridge.nativeVulkanWakeFd(false);
+            }
+        }
         if (wakeQueue != null && wakeFd != null) {
             try {
                 wakeQueue.removeOnFileDescriptorEventListener(wakeFd);
@@ -368,6 +388,9 @@ public final class HostVsyncScheduler {
             }
             entry.pending = true;
             if (!sControlledClock && !sPaused) {
+                if (Looper.myLooper() == sMainLooper && sSchedulingVulkan) {
+                    sVulkanReceiver = entry;
+                }
                 armTimerLocked();
             }
         }
@@ -560,6 +583,7 @@ public final class HostVsyncScheduler {
                 populateVsyncEventData(vsyncData, vsyncId, frameIntervalNs, deadlineNs, presentationNs);
             }
             int frame = ++entry.frameCounter;
+            entry.lastRealtimeNs = pumpedSync ? 0L : intendedNs;
             try {
                 sDeliveredCount.incrementAndGet();
                 deliveredReceivers++;
@@ -677,6 +701,7 @@ public final class HostVsyncScheduler {
                 sWakeFdObj = fdObj;
                 sWakeQueue = queue;
                 sNativeEngineAttached = true;
+                if (!controlled && !sShutdown) attachVulkanWakeFd(queue);
                 if (!sShutdown && !sControlledClock && !sPaused && hasAnyPendingLocked()) {
                     armTimerLocked();
                 }
@@ -689,6 +714,57 @@ public final class HostVsyncScheduler {
                 // Best-effort cleanup.
             }
         }
+    }
+
+    private static void attachVulkanWakeFd(MessageQueue queue) {
+        int fd = -1;
+        FileDescriptor wake = null;
+        try {
+            fd = NativeBridge.nativeVulkanWakeFd(true);
+            if (fd < 0) return;
+            wake = wrapRawFd(fd);
+            queue.addOnFileDescriptorEventListener(wake,
+                    MessageQueue.OnFileDescriptorEventListener.EVENT_INPUT, (f, events) -> {
+                        if (sShutdown) return 0;
+                        long root = NativeBridge.nativeConsumeVulkanFrame();
+                        if (root >= 0) scheduleVulkanFrame(root);
+                        return MessageQueue.OnFileDescriptorEventListener.EVENT_INPUT;
+                    });
+            sVulkanWakeFd = wake;
+        } catch (Exception | LinkageError e) {
+            // Older CLIs and Loopers without FD support use the JNI callback.
+            if (wake != null) clearRawFd(wake);
+            if (fd >= 0) NativeBridge.nativeVulkanWakeFd(false);
+        }
+    }
+
+    private static void scheduleVulkanFrame(long root) {
+        // The render Looper may already have received this pulse while the
+        // main Looper was waiting for the GPU. Let a newly requested traversal
+        // join it only if it ran on the preceding pulse and has most of this
+        // period left. Never advance another receiver or deliver a pulse twice.
+        sSchedulingVulkan = true;
+        ReceiverEntry entry;
+        try {
+            HostViewRoot.onVulkanFrame(root);
+        } finally {
+            sSchedulingVulkan = false;
+            entry = sVulkanReceiver;
+            sVulkanReceiver = null;
+        }
+        if (entry == null || sActiveDispatchCause != NativeBridge.FRAME_CAUSE_REALTIME_VSYNC ||
+                sMainPulseBuf[2] != sActiveVsyncId || entry.lastRealtimeNs == 0L ||
+                Math.abs(sActiveIntendedVsyncNs - entry.lastRealtimeNs - sActiveFrameIntervalNs) > 1L) {
+            return;
+        }
+        long age = System.nanoTime() - sActiveIntendedVsyncNs;
+        if (age < 0L || age > sActiveFrameIntervalNs / 4) return;
+        synchronized (LOCK) {
+            if (!entry.pending || entry.disposed || sShutdown || sControlledClock || sPaused) return;
+            entry.pending = false;
+            if (!hasAnyPendingLocked()) cancelTimerLocked();
+        }
+        deliverToSnapshot(Collections.singletonList(entry), sMainPulseBuf, false);
     }
 
     private static void calibrateClockOffset() {

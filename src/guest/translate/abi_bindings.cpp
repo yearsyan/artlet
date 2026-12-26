@@ -85,6 +85,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -338,7 +339,10 @@ struct A64PthreadAttr {
 
 std::mutex g_pt_mu;
 std::unordered_map<uintptr_t, pthread_mutex_t*> g_mutexes;
-std::unordered_map<uintptr_t, Arm64Condition*> g_conds;
+// A signal sender can still be completing a wake after pthread_cond_wait
+// returns. Keep the host condition alive through wait-site unregistration.
+using CondRef = std::shared_ptr<Arm64Condition>;
+std::unordered_map<uintptr_t, CondRef> g_conds;
 std::unordered_map<uintptr_t, pthread_rwlock_t*> g_rwlocks;
 std::unordered_map<uintptr_t, pthread_mutexattr_t*> g_mutexattrs;
 std::unordered_map<uintptr_t, A64PthreadAttr*> g_attrs;
@@ -410,13 +414,19 @@ pthread_mutex_t* get_or_init_mutex(uintptr_t guest_addr) {
     return m;
 }
 
-Arm64Condition* get_or_init_cond(uintptr_t guest_addr) {
+CondRef retain_condition(Arm64Condition* condition) {
+    return CondRef(condition, [](Arm64Condition* c) {
+        ::pthread_cond_destroy(&c->cv);
+        delete c;
+    });
+}
+
+CondRef get_or_init_cond(uintptr_t guest_addr) {
     std::lock_guard<std::mutex> lock(g_pt_mu);
     if (auto it = g_conds.find(guest_addr); it != g_conds.end()) return it->second;
     auto* c = new Arm64Condition;
     ::pthread_cond_init(&c->cv, nullptr);
-    g_conds.emplace(guest_addr, c);
-    return c;
+    return g_conds.emplace(guest_addr, retain_condition(c)).first->second;
 }
 
 pthread_rwlock_t* get_or_init_rwlock(uintptr_t guest_addr) {
@@ -1248,7 +1258,7 @@ void AArch64AbiRegistry::register_all() {
         add_c("fgetc", &wrap_getc);
         add_c("putchar", &::putchar);
         add_c("setvbuf", +[](FILE* f, char* b, int m, size_t n) { return ::setvbuf(host_file(f), b, m, n); });
-        add_c("clock_nanosleep", &::clock_nanosleep);
+        add_c("clock_nanosleep", &arm64_clock_nanosleep);
         add_c("fnmatch", &::fnmatch);
         add_c("getpeername", &::getpeername);
         add_c("getsockname", &::getsockname);
@@ -1303,7 +1313,10 @@ void AArch64AbiRegistry::register_all() {
                     }
                     rc = timed(sem, &until);
                     if (!rc || errno != ETIMEDOUT) break;
-                    Arm64Signals::current().poll();
+                    if (Arm64Signals::current().interrupt_futex(false)) {
+                        errno = EINTR;
+                        break;
+                    }
                 }
                 ctx.set_reg(0, rc);
             });
@@ -2421,9 +2434,10 @@ void AArch64AbiRegistry::register_all() {
         add_c("clock_gettime", &::clock_gettime);
         add_c("gettimeofday", &::gettimeofday);
         add_c("time", &::time);
-        add_c("nanosleep", &::nanosleep);
-        add_c("usleep", &::usleep);
-        add_c("sleep", &::sleep);
+        using Sleep = Arm64Sleep<[](int code) { errno = code; }>;
+        add_c("nanosleep", &Sleep::nanosleep);
+        add_c("usleep", &Sleep::usleep);
+        add_c("sleep", &Sleep::sleep);
         add_c("getenv", &std::getenv);
 
         // ---- pthread (AArch64 translated thread entrypoints, once, keys, sync primitives) ----
@@ -2602,46 +2616,40 @@ void AArch64AbiRegistry::register_all() {
             if (attr) ::pthread_condattr_getclock(attr, &c->clock);
             {
                 std::lock_guard<std::mutex> lock(g_pt_mu);
-                g_conds[c_addr] = c;
+                g_conds[c_addr] = retain_condition(c);
             }
             ctx.set_reg(0, static_cast<uint64_t>(static_cast<int64_t>(rc)));
         });
         add_func("pthread_cond_destroy", [](GuestThreadContext& ctx) {
             uintptr_t c_addr = strip_a64_tbi(ctx.reg(0));
-            Arm64Condition* c = nullptr;
             {
                 std::lock_guard<std::mutex> lock(g_pt_mu);
-                if (auto it = g_conds.find(c_addr); it != g_conds.end()) {
-                    c = it->second;
-                    g_conds.erase(it);
-                }
+                g_conds.erase(c_addr);
             }
-            int rc = c ? ::pthread_cond_destroy(&c->cv) : 0;
-            delete c;
-            ctx.set_reg(0, static_cast<uint64_t>(static_cast<int64_t>(rc)));
+            ctx.set_reg(0, 0);
         });
         add_func("pthread_cond_wait", [](GuestThreadContext& ctx) {
-            int rc = Arm64Signals::wait(get_or_init_cond(strip_a64_tbi(ctx.reg(0))),
+            int rc = Arm64Signals::wait(get_or_init_cond(strip_a64_tbi(ctx.reg(0))).get(),
                                          get_or_init_mutex(strip_a64_tbi(ctx.reg(1))));
             ctx.set_reg(0, static_cast<uint64_t>(static_cast<int64_t>(rc)));
         });
         add_func("pthread_cond_timedwait", [](GuestThreadContext& ctx) {
             const auto* ts = reinterpret_cast<const struct timespec*>(strip_a64_tbi(ctx.reg(2)));
-            auto* cond = get_or_init_cond(strip_a64_tbi(ctx.reg(0)));
-            int rc = Arm64Signals::timed_wait(cond, get_or_init_mutex(strip_a64_tbi(ctx.reg(1))),
+            auto cond = get_or_init_cond(strip_a64_tbi(ctx.reg(0)));
+            int rc = Arm64Signals::timed_wait(cond.get(), get_or_init_mutex(strip_a64_tbi(ctx.reg(1))),
                                               cond->clock, ts);
             ctx.set_reg(0, static_cast<uint64_t>(static_cast<int64_t>(rc)));
         });
         add_func("pthread_cond_clockwait", [](GuestThreadContext& ctx) {
             const auto clk = static_cast<clockid_t>(ctx.reg(2));
             const auto* ts = reinterpret_cast<const struct timespec*>(strip_a64_tbi(ctx.reg(3)));
-            int rc = Arm64Signals::timed_wait(get_or_init_cond(strip_a64_tbi(ctx.reg(0))),
+            int rc = Arm64Signals::timed_wait(get_or_init_cond(strip_a64_tbi(ctx.reg(0))).get(),
                                               get_or_init_mutex(strip_a64_tbi(ctx.reg(1))), clk, ts);
             ctx.set_reg(0, static_cast<uint64_t>(static_cast<int64_t>(rc)));
         });
         add_func("pthread_cond_timedwait_monotonic_np", [](GuestThreadContext& ctx) {
             const auto* ts = reinterpret_cast<const struct timespec*>(strip_a64_tbi(ctx.reg(2)));
-            int rc = Arm64Signals::timed_wait(get_or_init_cond(strip_a64_tbi(ctx.reg(0))),
+            int rc = Arm64Signals::timed_wait(get_or_init_cond(strip_a64_tbi(ctx.reg(0))).get(),
                                               get_or_init_mutex(strip_a64_tbi(ctx.reg(1))),
                                               CLOCK_MONOTONIC, ts);
             ctx.set_reg(0, static_cast<uint64_t>(static_cast<int64_t>(rc)));

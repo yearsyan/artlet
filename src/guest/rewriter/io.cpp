@@ -9,6 +9,7 @@
 #include "guest/abi/bionic_pipe.hpp"
 #include "platform/resource_limits.hpp"
 #include "platform/guest_session.hpp"
+#include "platform/pal.hpp"
 #include "guest/rewriter/platform.hpp"
 #include "guest/shell_hooks.hpp"
 
@@ -33,9 +34,11 @@
 #include <memory>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -1059,7 +1062,28 @@ void set_io_root(const std::string& lib64) {
 }
 
 void install_io(Rewriter& engine, Imports& imports) {
-    auto bind = [&](const char* name, Import fn) { imports[name] = engine.add_import(std::move(fn)); };
+    const char* trace = std::getenv("ARTLET_TRACE_IO");
+    const bool timing = trace && std::string_view(trace) == "1";
+    auto bind = [&](const char* name, Import fn) {
+        // Time only the selected calls. The normal dispatch has no extra
+        // branches, and diagnostics never include paths or buffer contents.
+        const std::string_view op(name);
+        if (timing && (op == "read" || op == "__read_chk" || op == "pread" ||
+                       op == "open" || op == "openat" || op == "write" || op == "pwrite" ||
+                       op == "fsync")) {
+            fn = [call = std::move(fn), label = std::string(name)](Registers& r, std::string& error) {
+                const auto start = pal::host_monotonic_ns();
+                const bool ok = call(r, error);
+                const auto end = pal::host_monotonic_ns();
+                if (end - start >= 50'000'000) {
+                    std::fprintf(stderr, "[Artlet][IO] %s gap_us=%lld end_ns=%lld\n", label.c_str(),
+                                 static_cast<long long>((end - start) / 1000), static_cast<long long>(end));
+                }
+                return ok;
+            };
+        }
+        imports[name] = engine.add_import(std::move(fn));
+    };
     bind("epoll_create1", [](Registers& r, std::string&) {
         int fd = kqueue();
         if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);

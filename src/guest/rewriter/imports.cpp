@@ -2832,29 +2832,6 @@ void add_bionic_imports(Rewriter& engine, Imports& imports) {
         r.x[0] = 0;
         return true;
     });
-    bind("clock_nanosleep", [](Registers& r, std::string&) {
-        const int clk = static_cast<int>(r.x[0]);
-        const int flags = static_cast<int>(r.x[1]);
-        const auto* req = reinterpret_cast<const timespec*>(r.x[2]);
-        auto* rem = reinterpret_cast<timespec*>(r.x[3]);
-        if (!req || req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L) {
-            r.x[0] = EINVAL;
-            return true;
-        }
-        timespec rel = *req;
-        if (flags & 1) { // TIMER_ABSTIME
-            clockid_t id = (clk == 0 || clk == 5) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
-            timespec now{};
-            clock_gettime(id, &now);
-            rel.tv_sec -= now.tv_sec;
-            rel.tv_nsec -= now.tv_nsec;
-            if (rel.tv_nsec < 0) { --rel.tv_sec; rel.tv_nsec += 1000000000L; }
-            if (rel.tv_sec < 0) { r.x[0] = 0; return true; }
-        }
-        const int rc = nanosleep(&rel, (flags & 1) ? nullptr : rem);
-        r.x[0] = rc == 0 ? 0 : darwin_to_linux_errno(errno);
-        return true;
-    });
     bind("strlcat", [](Registers& r, std::string&) {
         r.x[0] = strlcat(reinterpret_cast<char*>(r.x[0]),
                          reinterpret_cast<const char*>(r.x[1]), r.x[2]);

@@ -27,6 +27,8 @@ Artlet 不启动虚拟机或容器，也不依赖内核 `/dev/binder` 驱动与�
 
 用 `artlet doctor` 查看应用可用的 Vulkan 版本、设备类型和 Android 硬件等级。Artlet 使用宿主已安装的驱动，发行包不包含软件 Vulkan 实现。应用运行时，`artlet ctl status` 会分别显示应用渲染和窗口呈现路径。
 
+排查画面卡顿时，可启用 `--vsync-diag`，再用 `artlet ctl frame-stats --samples` 查看逐帧数据。Vulkan 和 macOS I/O 跟踪选项见 [CLI 参考](docs/CLI.md)。
+
 ## 基本用法
 
 通过安装脚本从 GitHub Releases 自动下载最新的 CLI、兼容的 Runtime Pack 以及预编译的 Android System WebView 组件（版本号 `x.y.z` 前两位 `x.y` 相同的 CLI 与 Runtime Pack 互相兼容）：

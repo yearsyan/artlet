@@ -5,6 +5,7 @@
 
 #include "graphics/host_egl.hpp"
 #include "graphics/host_surface_registry.hpp"
+#include "platform/pal.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -22,6 +23,12 @@ extern "C" void bionic_ANativeWindow_release(void*);
 namespace artlet::guest::vk {
 namespace {
 
+void trace_gap(const char* phase, int64_t start, int64_t end) {
+    if (start > 0 && end - start >= 50'000'000)
+        std::fprintf(stderr, "[Artlet][Vulkan] %s gap_us=%lld end_ns=%lld\n", phase,
+                     static_cast<long long>((end - start) / 1000), static_cast<long long>(end));
+}
+
 struct Surface {
     uint64_t id;
     ANativeWindow* window;
@@ -34,7 +41,7 @@ struct Surface {
         auto& registry = gfx::HostSurfaceRegistry::instance();
         int32_t w = 0, h = 0;
         if (!registry.is_surface_valid(id) ||
-            (!registry.get_consumer_size(window, &w, &h) &&
+            (!registry.get_default_buffer_size(id, w, h) &&
              !registry.get_surface_size(id, &w, &h)) ||
             w <= 0 || h <= 0)
             return false;
@@ -89,6 +96,7 @@ struct Chain {
     std::thread worker;
     bool inline_only = false;
     std::mutex transfer;
+    int64_t last_present_ns = 0;  // Protected by transfer.
     std::shared_ptr<gfx::HostEglLayer::SwapState> pacing =
         std::make_shared<gfx::HostEglLayer::SwapState>();
 
@@ -178,6 +186,11 @@ VkResult Chain::publish(SwapchainImages::Frame frame, const char* fallback) {
 
 VkResult Chain::present(const Queue& q, uint32_t index, uint32_t count, const VkSemaphore* waits) {
     std::lock_guard submit(transfer);
+    if (trace_vulkan()) {
+        const auto now = pal::host_monotonic_ns();
+        trace_gap("queue-present", last_present_ns, now);
+        last_present_ns = now;
+    }
     VkResult previous;
     {
         std::lock_guard lock(mutex);
@@ -228,17 +241,16 @@ VkResult Chain::present(const Queue& q, uint32_t index, uint32_t count, const Vk
 }
 
 void Chain::run() {
-    // The SurfaceView invalidation hook calls into ART on every frame.
+    // Attach once for synchronous fallback when no Looper wake FD is available.
     auto* vm = static_cast<JavaVM*>(ndk_host_java_vm());
     JNIEnv* env = nullptr;
     char name[] = "VulkanPresent";
     JavaVMAttachArgs args{JNI_VERSION_1_6, name, nullptr};
     const bool attached = vm &&
         vm->AttachCurrentThreadAsDaemon(reinterpret_cast<void**>(&env), &args) == JNI_OK;
-    using Clock = std::chrono::steady_clock;
     const bool trace = trace_vulkan();
     uint64_t peak = 0;
-    std::chrono::nanoseconds elapsed{};
+    int64_t elapsed = 0;
     for (;;) {
         Present* task;
         VkResult status;
@@ -251,20 +263,23 @@ void Chain::run() {
             task = &fifo[completed % fifo.size()];
             status = error;
         }
-        const auto start = trace ? Clock::now() : Clock::time_point{};
+        const auto start = trace ? pal::host_monotonic_ns() : 0;
         auto result = images.complete(task->index, true, task->frame);
-        if (trace) elapsed += Clock::now() - start;
+        const auto ready = trace ? pal::host_monotonic_ns() : 0;
         if (result == VK_SUCCESS && status == VK_SUCCESS)
             result = publish(std::move(task->frame), nullptr);
         task->frame.reset();
         auto depth = release(task->index, result, true);
         if (!trace) continue;
+        elapsed += ready - start;
+        trace_gap("gpu-completion", start, ready);
+        trace_gap("surface-publish", ready, pal::host_monotonic_ns());
         peak = std::max(peak, depth);
         if (completed % 240 == 0) {
             std::fprintf(stderr, "[Artlet][Vulkan] async frames=%llu peak=%llu completion_us=%lld\n",
                          static_cast<unsigned long long>(completed),
                          static_cast<unsigned long long>(peak),
-                         static_cast<long long>(elapsed.count() / 240000));
+                         static_cast<long long>(elapsed / 240000));
             peak = 0;
             elapsed = {};
         }
@@ -301,8 +316,12 @@ std::shared_ptr<Surface> surface_for(VkSurfaceKHR handle) {
 std::shared_ptr<Chain> chain_for(VkSwapchainKHR handle) {
     return objects().get(objects().chains, handle);
 }
-std::shared_ptr<Device> device_for(VkDevice handle) {
-    return objects().get(objects().devices, handle);
+std::shared_ptr<Device> device_for(VkDevice handle, bool require_running = false) {
+    auto& registry = objects();
+    std::lock_guard lock(registry.mutex);
+    if (require_running && registry.stopping) return nullptr;
+    auto it = registry.devices.find(handle);
+    return it == registry.devices.end() ? nullptr : it->second;
 }
 std::shared_ptr<Queue> queue_for(VkQueue handle) {
     return objects().get(objects().queues, handle);
@@ -405,12 +424,21 @@ Enabled device_enabled(VkDevice device) {
 
 VkResult vkCreatePipelineCache(VkDevice device, const VkPipelineCacheCreateInfo* info,
                                const VkAllocationCallbacks*, VkPipelineCache* out) {
-    auto result = driver().vkCreatePipelineCache(device, info, nullptr, out);
-    if (result == VK_SUCCESS && !info->flags && !info->pNext && !info->initialDataSize) {
-        if (auto state = device_for(device)) state->pipelines.track(*out);
-    }
-    if (trace_vulkan() && result == VK_SUCCESS && info->initialDataSize)
-        std::fprintf(stderr, "[Artlet][Vulkan] guest pipeline cache initial=%zu\n", info->initialDataSize);
+    const auto start = trace_vulkan() ? pal::host_monotonic_ns() : 0;
+    bool staged = false;
+    // Devices registered after the shutdown snapshot must not start work.
+    const auto state = device_for(device, true);
+#if defined(__APPLE__)
+    if (state && info->initialDataSize)
+        staged = state->pipelines.start_import(state->gpu, device, *info, out);
+#endif
+    auto result = staged ? VK_SUCCESS : driver().vkCreatePipelineCache(device, info, nullptr, out);
+    if (state && result == VK_SUCCESS && !info->flags && !info->pNext && !info->initialDataSize)
+        state->pipelines.track(*out);
+    if (trace_vulkan())
+        std::fprintf(stderr, "[Artlet][Vulkan] guest pipeline cache initial=%zu time_us=%lld status=%d async=%d\n",
+                     info->initialDataSize, static_cast<long long>((pal::host_monotonic_ns() - start) / 1000),
+                     result, staged);
     return result;
 }
 
@@ -420,16 +448,26 @@ void vkDestroyPipelineCache(VkDevice device, VkPipelineCache cache, const VkAllo
 }
 
 VkResult vkGetPipelineCacheData(VkDevice device, VkPipelineCache cache, size_t* size, void* data) {
-    if (auto state = device_for(device)) state->pipelines.forget(cache);
-    return driver().vkGetPipelineCacheData(device, cache, size, data);
+    const auto start = trace_vulkan() ? pal::host_monotonic_ns() : 0;
+    auto state = device_for(device);
+    VkResult status = VK_SUCCESS;
+    const bool snapshot = state && state->pipelines.read_snapshot(cache, size, data, status);
+    if (!snapshot) {
+        if (state) status = state->pipelines.forget(cache);
+        if (status == VK_SUCCESS)
+            status = driver().vkGetPipelineCacheData(device, cache, size, data);
+    }
+    if (start)
+        std::fprintf(stderr, "[Artlet][Vulkan] cache %s size=%zu time_us=%lld status=%d snapshot=%d\n",
+                     data ? "export" : "query", status == VK_SUCCESS || status == VK_INCOMPLETE ? *size : 0,
+                     static_cast<long long>((pal::host_monotonic_ns() - start) / 1000), status, snapshot);
+    return status;
 }
 
 VkResult vkMergePipelineCaches(VkDevice device, VkPipelineCache dst, uint32_t count,
                                const VkPipelineCache* src) {
-    if (auto state = device_for(device)) {
-        state->pipelines.forget(dst);
-        for (uint32_t i = 0; i < count; ++i) state->pipelines.forget(src[i]);
-    }
+    if (auto state = device_for(device))
+        return state->pipelines.merge(device, dst, count, src);
     return driver().vkMergePipelineCaches(device, dst, count, src);
 }
 
@@ -438,17 +476,18 @@ template<class Info, class Create>
 VkResult create_pipelines(Create create, VkDevice device, VkPipelineCache cache,
                           uint32_t count, const Info* infos, VkPipeline* out) {
     const bool guest = cache != VK_NULL_HANDLE;
-    if (auto state = device_for(device)) cache = state->pipelines.get(state->gpu, device, cache);
+    const auto start = trace_vulkan() ? pal::host_monotonic_ns() : 0;
+    const auto state = device_for(device);
+    std::shared_lock<std::shared_mutex> use;
+    if (state) cache = state->pipelines.get(state->gpu, device, cache, use);
     if (!trace_vulkan()) return create(device, cache, count, infos, nullptr, out);
-    const auto start = std::chrono::steady_clock::now();
     const auto result = create(device, cache, count, infos, nullptr, out);
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
-    if (us >= 5000 || result != VK_SUCCESS)
-        std::fprintf(stderr, "[Artlet][Vulkan] %s pipelines=%u cache=%s time_us=%lld status=%d\n",
-                     std::is_same_v<Info, VkGraphicsPipelineCreateInfo> ? "graphics" : "compute",
-                     count, guest ? "guest" : cache ? "host" : "none",
-                     static_cast<long long>(us), result);
+    const auto end = pal::host_monotonic_ns();
+    const auto us = (end - start) / 1000;
+    std::fprintf(stderr, "[Artlet][Vulkan] %s pipelines=%u cache=%s time_us=%lld status=%d end_ns=%lld\n",
+                 std::is_same_v<Info, VkGraphicsPipelineCreateInfo> ? "graphics" : "compute",
+                 count, guest ? "guest" : cache ? "host" : "none",
+                 static_cast<long long>(us), result, static_cast<long long>(end));
     return result;
 }
 }  // namespace
@@ -466,10 +505,13 @@ VkResult vkCreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32
 }
 
 VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    const auto start = trace_vulkan() ? pal::host_monotonic_ns() : 0;
     auto q = queue_for(queue);
     if (!q) return VK_ERROR_DEVICE_LOST;
     std::lock_guard lock(q->mutex);
-    return driver().vkQueueSubmit(queue, count, submits, fence);
+    auto status = driver().vkQueueSubmit(queue, count, submits, fence);
+    if (start) trace_gap("queue-submit", start, pal::host_monotonic_ns());
+    return status;
 }
 
 VkResult
@@ -481,6 +523,7 @@ vkQueueBindSparse(VkQueue queue, uint32_t count, const VkBindSparseInfo* binds, 
 }
 
 VkResult vkQueueWaitIdle(VkQueue queue) {
+    const auto start = trace_vulkan() ? pal::host_monotonic_ns() : 0;
     auto q = queue_for(queue);
     if (!q) return VK_ERROR_DEVICE_LOST;
     VkResult status;
@@ -490,10 +533,12 @@ VkResult vkQueueWaitIdle(VkQueue queue) {
     }
     if (status == VK_SUCCESS)
         for (const auto& chain : chains_for(q->device)) chain->drain(queue);
+    if (start) trace_gap("queue-idle", start, pal::host_monotonic_ns());
     return status;
 }
 
 VkResult vkDeviceWaitIdle(VkDevice device) {
+    const auto start = trace_vulkan() ? pal::host_monotonic_ns() : 0;
     auto state = device_for(device);
     if (!state) return VK_ERROR_DEVICE_LOST;
     std::unique_lock<std::mutex> lock;
@@ -502,6 +547,7 @@ VkResult vkDeviceWaitIdle(VkDevice device) {
     if (lock.owns_lock()) lock.unlock();
     if (status == VK_SUCCESS)
         for (const auto& chain : chains_for(device)) chain->drain();
+    if (start) trace_gap("device-idle", start, pal::host_monotonic_ns());
     return status;
 }
 
@@ -684,6 +730,15 @@ VkResult vkCreateSwapchainKHR(VkDevice device,
     std::fprintf(stderr, "[Artlet][Vulkan] %s: %ux%u, %u images, FIFO, surface=%llu\n",
                  props.deviceName, extent.width, extent.height, info->minImageCount,
                  static_cast<unsigned long long>(surface->id));
+    if (trace_vulkan()) {
+        auto& registry = gfx::HostSurfaceRegistry::instance();
+        int32_t width = 0, height = 0, cw = 0, ch = 0;
+        registry.get_surface_size(surface->id, &width, &height);
+        registry.get_consumer_size(surface->window, &cw, &ch);
+        std::fprintf(stderr, "[Artlet][Vulkan] window=%dx%d consumer=%dx%d swapchain=%ux%u "
+                     "currentExtent=%ux%u\n", width, height, cw, ch, extent.width, extent.height,
+                     caps.currentExtent.width, caps.currentExtent.height);
+    }
     return VK_SUCCESS;
 }
 
@@ -724,12 +779,14 @@ VkResult vkAcquireNextImageKHR(VkDevice device,
     };
     if (!ready()) {
         if (!timeout) return VK_NOT_READY;
+        const auto start = trace_vulkan() ? pal::host_monotonic_ns() : 0;
         if (timeout == UINT64_MAX)
             chain->available.wait(lock, ready);
         else if (!chain->available.wait_for(
                      lock, std::chrono::nanoseconds(std::min<uint64_t>(timeout, INT64_MAX / 2)),
                      ready))
             return VK_TIMEOUT;
+        if (start) trace_gap("image-acquire", start, pal::host_monotonic_ns());
     }
     if (chain->retired) return VK_ERROR_OUT_OF_DATE_KHR;
     if (chain->error != VK_SUCCESS) return chain->error;
@@ -789,7 +846,11 @@ VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
             status != VK_ERROR_OUT_OF_DATE_KHR) return status;
         if (status == VK_ERROR_SURFACE_LOST_KHR || result == VK_SUCCESS) result = status;
     }
-    if (pacing) gfx::HostEglLayer::instance().pace_swap(*pacing, 1);
+    if (pacing) {
+        const auto start = trace_vulkan() ? pal::host_monotonic_ns() : 0;
+        gfx::HostEglLayer::instance().pace_swap(*pacing, 1);
+        if (start) trace_gap("swap-pacing", start, pal::host_monotonic_ns());
+    }
     return result;
 }
 

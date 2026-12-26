@@ -1,5 +1,6 @@
 #include "platform/app_paths.hpp"
 #include "platform/documents.hpp"
+#include "platform/frame_timer.hpp"
 #include "platform/startup_trace.hpp"
 #include "platform/system_properties.hpp"
 #include "platform/thread_scheduling.hpp"
@@ -38,6 +39,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #if defined(__linux__)
 #include <fcntl.h>
@@ -756,6 +758,8 @@ std::unordered_map<uint64_t, std::shared_ptr<GpuSurfaceFrameCapture>> g_gpu_surf
 
 // Child SurfaceView/BLAST invalidation hook forwarding into HostViewRoot on main Looper.
 struct ChildSceneBindings {
+    int wake_fd = -1;
+    jlong pending_root = -1;
     JavaVM* vm = nullptr;
     jclass view_root_cls = nullptr;
     jmethodID on_child_updated_mid = nullptr;
@@ -765,6 +769,33 @@ struct ChildSceneBindings {
 
 std::mutex g_child_scene_mu;
 ChildSceneBindings g_child_scene;
+
+// Keep the realtime Vulkan producer out of the ART mutator lock. A single
+// outstanding wakeup covers all frames of a root until the Looper latches
+// its latest buffer. Never coalesce a different root or a transaction.
+jint native_vulkan_wake_fd(JNIEnv*, jclass, jboolean enable) {
+    std::lock_guard lock(g_child_scene_mu);
+    auto& scene = g_child_scene;
+    if (!enable) {
+        if (scene.wake_fd >= 0) ::close(scene.wake_fd);
+        scene.wake_fd = -1;
+        scene.pending_root = -1;
+    }
+#if defined(__APPLE__)
+    else if (scene.wake_fd < 0) {
+        scene.wake_fd = pal::create_frame_timer();
+        if (scene.wake_fd >= 0 && gfx::FrameTelemetry::instance().enabled())
+            std::fprintf(stderr, "[Artlet][Frame] Vulkan SurfaceView wake FD enabled\n");
+    }
+#endif
+    return scene.wake_fd;
+}
+
+jlong native_consume_vulkan_frame(JNIEnv*, jclass) {
+    std::lock_guard lock(g_child_scene_mu);
+    pal::drain_frame_timer(g_child_scene.wake_fd);
+    return std::exchange(g_child_scene.pending_root, -1);
+}
 
 void on_native_child_scene_invalidated(uint64_t root_sc_id, uint64_t surface_id, void* /*ud*/) {
     JavaVM* vm = nullptr;
@@ -798,6 +829,24 @@ void on_native_child_scene_invalidated(uint64_t root_sc_id, uint64_t surface_id,
     if (attached) {
         vm->DetachCurrentThread();
     }
+}
+
+void on_vulkan_frame(uint64_t root, uint64_t surface, void* userdata) {
+#if defined(__APPLE__)
+    {
+        std::lock_guard lock(g_child_scene_mu);
+        auto& scene = g_child_scene;
+        const bool queued = scene.pending_root == static_cast<jlong>(root);
+        const bool wake = scene.wake_fd >= 0 && scene.pending_root < 0 &&
+                          pal::arm_frame_timer(scene.wake_fd, pal::host_monotonic_ns());
+        if (queued || wake) {
+            scene.pending_root = static_cast<jlong>(root);
+            gfx::HostVsyncEngine::instance().note_child_update();
+            return;
+        }
+    }
+#endif
+    on_native_child_scene_invalidated(root, surface, userdata);
 }
 
 jobjectArray native_bridge_snapshot_composited_layers(JNIEnv* env, jclass, jlong root_sc_id) {
@@ -2465,15 +2514,17 @@ bool register_native_bridge(JNIEnv* env, ArtRuntimeBackend* backend, std::string
         return false;
     }
 
-    // Register optional desktop app icon hooks individually so older framework JARs within the
+    // Register optional desktop hooks individually so older framework JARs within the
     // same 0.1.* series remain compatible when staged via ARTLET_FRAMEWORK_JAR or Runtime Pack.
-    const JNINativeMethod kOptionalIconMethods[] = {
+    const JNINativeMethod kOptionalMethods[] = {
+        make_jni_method("nativeVulkanWakeFd", "(Z)I", reinterpret_cast<void*>(&native_vulkan_wake_fd)),
+        make_jni_method("nativeConsumeVulkanFrame", "()J", reinterpret_cast<void*>(&native_consume_vulkan_frame)),
         make_jni_method("nativeWantsAppIcon", "()Z",
                         reinterpret_cast<void*>(&native_bridge_wants_app_icon)),
         make_jni_method("nativeSetAppIcon", "(II[B)V",
                         reinterpret_cast<void*>(&native_bridge_set_app_icon)),
     };
-    for (const auto& method : kOptionalIconMethods) {
+    for (const auto& method : kOptionalMethods) {
         if (env->GetStaticMethodID(cls, method.name, method.signature) != nullptr) {
             if (env->RegisterNatives(cls, &method, 1) != JNI_OK && env->ExceptionCheck()) {
                 env->ExceptionClear();
@@ -2520,7 +2571,7 @@ bool register_native_bridge(JNIEnv* env, ArtRuntimeBackend* backend, std::string
         if (env->ExceptionCheck()) env->ExceptionClear();
     }
     artlet::gfx::HostSurfaceRegistry::instance().set_scene_invalidation_hook(
-        &on_native_child_scene_invalidated, nullptr);
+        &on_native_child_scene_invalidated, nullptr, &on_vulkan_frame);
 
     g_active_backend.store(backend, std::memory_order_release);
     return true;
@@ -2548,6 +2599,7 @@ jint destroy_vm(JavaVM* vm) {
                 if (g_child_scene.view_root_cls) env->DeleteGlobalRef(g_child_scene.view_root_cls);
                 if (g_child_scene.child_layer_cls) env->DeleteGlobalRef(g_child_scene.child_layer_cls);
             }
+            if (g_child_scene.wake_fd >= 0) ::close(g_child_scene.wake_fd);
             g_child_scene = {};
         }
     }

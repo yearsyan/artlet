@@ -135,6 +135,10 @@ public final class NativeBridge {
 
     public static native int nativeVsyncInit(boolean controlled);
 
+    public static native int nativeVulkanWakeFd(boolean enable);
+
+    public static native long nativeConsumeVulkanFrame();
+
     public static native void nativeVsyncShutdown();
 
     public static native void nativeVsyncSchedule();
