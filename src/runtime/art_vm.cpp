@@ -454,6 +454,10 @@ bool ArtRuntimeBackend::init_vm_and_host_runtime(const std::filesystem::path& fr
         }
         install(check_handle);
 #if defined(__APPLE__) && defined(__aarch64__)
+        if (auto set_standalone = reinterpret_cast<void (*)(bool)>(
+                libartlet_nb_.symbol("artlet_nb_set_standalone_process", nullptr))) {
+            set_standalone(is_standalone_process());
+        }
         if (auto set_sigchain = reinterpret_cast<void (*)(void*)>(
                 libartlet_nb_.symbol("artlet_nb_set_art_sigchain_add", nullptr))) {
             set_sigchain(libart_.symbol("AddSpecialSignalHandlerFn", nullptr));

@@ -2033,6 +2033,9 @@ public final class ArtletBootstrap {
             handler.post(() -> {
                 try {
                     flushPendingScroll();
+                    // A render Looper may already be waiting for this pulse
+                    // while onPause waits for the renderer to acknowledge it.
+                    HostVsyncScheduler.pumpPendingVsync();
                     // Detach MessageQueue FD listener on the main Looper BEFORE looper.quit()
                     // so legacy MessageQueue never dereferences a disposed native mPtr.
                     HostVsyncScheduler.shutdown();

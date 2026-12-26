@@ -40,11 +40,14 @@
 #include <ctime>
 #include <xlocale.h>
 #include <unistd.h>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 
 namespace artlet::guest::a64 {
 namespace {
+std::atomic<bool> standalone_process{false};
+
 // FILE is opaque to the guest, but bionic exports __sF[3] with a 152 byte stride.
 alignas(16) std::byte streams[3 * 152];
 FILE* stream(uint64_t pointer) {
@@ -249,6 +252,10 @@ void install_android_imports(Rewriter& engine, Imports& imports) {
     register_ndk_icu_symbols([&](const char* name, void* fn) {
         if (!imports.contains(name)) imports.emplace(name, fixed(engine, fn, name));
     });
+}
+
+extern "C" __attribute__((visibility("default"))) void artlet_nb_set_standalone_process(bool standalone) {
+    standalone_process.store(standalone);
 }
 
 void install_platform(Rewriter& engine, Imports& imports) {
@@ -1026,6 +1033,10 @@ void install_platform(Rewriter& engine, Imports& imports) {
     });
     for (auto name : {"abort", "exit", "_exit", "_Exit", "__assert", "__assert2", "android_set_abort_message"}) {
         bind(name, [name](Registers& r, std::string& err) {
+            // Only a standalone CLI owns the process. _exit must not unwind
+            // through JNI or run host destructors alongside live ART threads.
+            if ((!std::strcmp(name, "_exit") || !std::strcmp(name, "_Exit")) && standalone_process.load())
+                std::_Exit(static_cast<int>(r.x[0]));
             err = std::string("guest called ") + name;
             if (!std::strcmp(name, "abort") || !std::strncmp(name, "__assert", 8)) {
                 void* frames[32];
