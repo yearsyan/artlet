@@ -183,6 +183,21 @@ unadvertised.
   explicit merge and teardown wait for completion. A cold import can increase
   peak memory and cause additional compilation on first use. Check
   `ARTLET_TRACE_VULKAN=1` for import, merge and export timings.
+- `ARTLET_VULKAN_ASYNC_CACHE=snapshot` uses the same background import.
+  When a guest queries the cache during import, Artlet keeps the original
+  serialized data available for repeated queries. An undersized buffer
+  receives zero bytes and `VK_INCOMPLETE`, matching MoltenVK. After the
+  import completes, the next pipeline creation or merge into that cache
+  switches exports to the live driver cache. Until then, the input copy
+  stays in memory and exports omit entries compiled during this launch.
+  Explicit merges and destruction still wait for the worker. This mode
+  can reduce startup delays for apps that export their cache during loading.
+  It does not shorten Metal compilation.
+- Vulkan surface capabilities use the dimensions set by
+  `ANativeWindow_setBuffersGeometry` when both are positive. The compositor
+  scales the buffer to the layer bounds. Resetting both dimensions to zero
+  restores the consumer default. The swapchain resolution may therefore
+  differ from the display size passed to `--size`.
 - `--renderer` selects the Android UI renderer. `ARTLET_ANGLE_BACKEND` selects the
   macOS guest GLES backend. Neither setting forces an APK to use Vulkan.
 - FIFO swapchains support 2–4 single-layer RGBA8 or BGRA8 images. The GPU

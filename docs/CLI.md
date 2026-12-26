@@ -306,7 +306,7 @@ These variables tune host rendering, framework loading, storage, and guest execu
 | `ARTLET_ANGLE_BACKEND` | macOS | `vulkan \| metal` | `metal` (auto-switches to `vulkan` for GLES 3.1+ requests) | Override guest ANGLE backend selection on macOS (`vulkan` uses MoltenVK via `VK_DRIVER_FILES` / `VK_ICD_FILENAMES`, falling back to Homebrew's `MoltenVK_icd.json`). Listed by `artlet doctor`. |
 | `ARTLET_GLES_SHARING` | Linux, macOS | `0 \| 1` | unset | Share eligible [GLES SurfaceView frames](COMPATIBILITY.md#guest-gles) with HWUI by default. Set to `0` to force pixel readback, or `1` to opt out of the Mesa D3D12 23.2 shadow rendering workaround. |
 | `ARTLET_VULKAN_SHARING` | Linux, macOS | `0 \| 1` | `1` | Allow Vulkan SurfaceView frames to use the HWUI buffer drawable. Set to `0` to force pixel readback and Bitmap composition. |
-| `ARTLET_VULKAN_ASYNC_CACHE` | macOS | `0 \| 1` | `0` | Import one large guest pipeline cache per device in the background. This may increase first-use compilation. A cache query, merge or teardown can still wait for import. See [Vulkan compatibility](COMPATIBILITY.md). |
+| `ARTLET_VULKAN_ASYNC_CACHE` | macOS | `0 \| 1 \| snapshot` | `0` | Import one large guest pipeline cache per device in the background. With `1`, export waits for the driver. With `snapshot`, early exports return the original input without newly compiled entries. Both modes can increase first-use compilation. See [Vulkan compatibility](COMPATIBILITY.md). |
 | `ARTLET_RESIZE_BLUR` | All (SDL) | `1\|true\|on` / `0\|false\|off` | `1` (interactive), `0` (test/dummy driver) | Enable or disable the blurred cross-fade transition during live `freeform` window resizing. Listed by `artlet doctor`. |
 | `ARTLET_ANIMATOR_DURATION_SCALE` | All | Non-negative float (e.g. `1.0`) | `0.0` | Set Android `Settings.Global.ANIMATOR_DURATION_SCALE`. Defaults to `0.0` for deterministic UI/CI runs; set `1.0` to observe real `ValueAnimator` / ripple animations. |
 | `ARTLET_APK_PREPARE` | All | `0` disables | enabled | Disable background DEX/native-library extraction during early VM startup. |
@@ -345,7 +345,7 @@ Tracing hooks write diagnostic output to `stderr` (except `ARTLET_DUMP_JNI`, whi
 | `ARTLET_TRACE_JNI` | macOS | Set (any value) | Trace guest ARM64-to-ART JNI call slot dispatch. |
 | `ARTLET_TRACE_SYSCALLS` | macOS | Set (any value) | Trace guest Linux syscall calls that return a negative error code. |
 | `ARTLET_TRACE_BLOCKS` | macOS | Set (any value) | Trace every newly rewritten ARM64 basic block (`host addr`, `guest PC`, instruction count). |
-| `ARTLET_TRACE_SIGNALS` | All | Set (any value) | Trace queued guest signal deliveries across threads. |
+| `ARTLET_TRACE_SIGNALS` | All | Set (any value) | Trace guest signal queue and delivery events with the target thread ID and host monotonic timestamp in nanoseconds. Standard signals can coalesce before delivery. |
 
 ### 6.4 Standard Host & Installer Variables
 

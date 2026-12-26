@@ -4,6 +4,7 @@
 #include "platform/pal.hpp"
 #include "platform/private_files.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -80,7 +81,9 @@ bool PipelineCache::start_import(VkPhysicalDevice gpu, VkDevice device,
     // MoltenVK compiles each cached MSL library while reading the archive.
     // Limit the extra copy to one per device and never retain guest pointers.
     const char* option = std::getenv("ARTLET_VULKAN_ASYNC_CACHE");
-    if (!option || std::strcmp(option, "1") || info.sType != VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO ||
+    const bool snapshot = option && !std::strcmp(option, "snapshot");
+    if (!option || (!snapshot && std::strcmp(option, "1")) ||
+        info.sType != VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO ||
         info.flags || info.pNext || !info.pInitialData ||
         info.initialDataSize <= max_bytes || info.initialDataSize > (512u << 20)) return false;
     VkPhysicalDeviceProperties props{};
@@ -97,8 +100,9 @@ bool PipelineCache::start_import(VkPhysicalDevice gpu, VkDevice device,
     VkPipelineCache dst{};
     if (driver().vkCreatePipelineCache(device, &empty, nullptr, &dst) != VK_SUCCESS) return false;
     try {
+        std::shared_ptr<const uint8_t[]> input(std::move(bytes));
         import_ = std::async(std::launch::async,
-            [this, device, dst, size = info.initialDataSize, data = std::move(bytes)]() mutable {
+            [this, device, dst, size = info.initialDataSize, data = input]() mutable {
                 const auto start = pal::host_monotonic_ns();
                 VkPipelineCacheCreateInfo initial{};
                 initial.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
@@ -123,6 +127,7 @@ bool PipelineCache::start_import(VkPhysicalDevice gpu, VkDevice device,
                                  static_cast<long long>((ready - start) / 1000),
                                  static_cast<long long>((pal::host_monotonic_ns() - ready) / 1000), status);
             }).share();
+        if (snapshot) snapshot_ = {std::move(input), info.initialDataSize, false};
     } catch (const std::exception&) {
         driver().vkDestroyPipelineCache(device, dst, nullptr);
         return false;
@@ -132,7 +137,39 @@ bool PipelineCache::start_import(VkPhysicalDevice gpu, VkDevice device,
     return true;
 }
 
-void PipelineCache::finish_import(VkPipelineCache cache) {
+// During a cold import the only complete serialized cache available is the
+// original input. Never concatenate opaque blobs or return a truncated prefix.
+// Pin that version across repeated calls, including a size query followed by
+// an export on the other side of the worker's merge.
+bool PipelineCache::read_snapshot(VkPipelineCache cache, size_t* size, void* data, VkResult& result) {
+    Snapshot view;
+    {
+        std::lock_guard lock(mutex_);
+        if (cache != importing_ || !snapshot_.bytes || !size) return false;
+        if (!snapshot_.visible && import_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            return false;
+        snapshot_.visible = true;
+        view = snapshot_;
+    }
+    // Match MoltenVK's all-or-nothing serialization for undersized buffers.
+    if (data && *size < view.size) {
+        *size = 0;
+        result = VK_INCOMPLETE;
+    } else {
+        if (data) std::memcpy(data, view.bytes.get(), view.size);
+        *size = view.size;
+        result = VK_SUCCESS;
+    }
+    return true;
+}
+
+void PipelineCache::clear_import_locked() {
+    importing_ = VK_NULL_HANDLE;
+    import_ = {};
+    snapshot_ = {};
+}
+
+void PipelineCache::finish_import(VkPipelineCache cache, bool merge_source) {
     std::shared_future<void> pending;
     {
         std::lock_guard lock(mutex_);
@@ -143,10 +180,8 @@ void PipelineCache::finish_import(VkPipelineCache cache) {
     // Never hold the device cache mutex while waiting for the compiler.
     pending.wait();
     std::lock_guard lock(mutex_);
-    if (importing_ == cache) {
-        importing_ = VK_NULL_HANDLE;
-        import_ = {};
-    }
+    // A merge reads its sources. Only the destination can change versions.
+    if (importing_ == cache && !(merge_source && snapshot_.visible)) clear_import_locked();
 }
 
 void PipelineCache::track(VkPipelineCache cache) {
@@ -154,8 +189,8 @@ void PipelineCache::track(VkPipelineCache cache) {
     if (!transient_) transient_ = cache;
 }
 
-void PipelineCache::forget(VkPipelineCache cache) {
-    finish_import(cache);
+void PipelineCache::forget(VkPipelineCache cache, bool merge_source) {
+    finish_import(cache, merge_source);
     std::lock_guard lock(mutex_);
     if (transient_ != cache) return;
     transient_ = VK_NULL_HANDLE;
@@ -175,7 +210,14 @@ void PipelineCache::release(VkDevice device, VkPipelineCache cache) {
 VkPipelineCache PipelineCache::get(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache guest,
                                    std::shared_lock<std::shared_mutex>& use) {
     std::lock_guard lock(mutex_);
-    if (guest && guest == importing_) use = std::shared_lock(import_access_);
+    if (guest && guest == importing_) {
+        // Pipeline creation is a guest cache mutation. Once the worker is
+        // finished the live cache can supply all subsequent exports.
+        if (import_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            clear_import_locked();
+        else
+            use = std::shared_lock(import_access_);
+    }
     if (guest && (guest != transient_ || populated_)) return guest;
     if (!guest) {
         dirty_ = true;

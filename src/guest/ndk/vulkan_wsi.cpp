@@ -446,12 +446,17 @@ void vkDestroyPipelineCache(VkDevice device, VkPipelineCache cache, const VkAllo
 
 VkResult vkGetPipelineCacheData(VkDevice device, VkPipelineCache cache, size_t* size, void* data) {
     const auto start = trace_vulkan() ? pal::host_monotonic_ns() : 0;
-    if (auto state = device_for(device)) state->pipelines.forget(cache);
-    const auto status = driver().vkGetPipelineCacheData(device, cache, size, data);
+    auto state = device_for(device);
+    VkResult status;
+    const bool snapshot = state && state->pipelines.read_snapshot(cache, size, data, status);
+    if (!snapshot) {
+        if (state) state->pipelines.forget(cache);
+        status = driver().vkGetPipelineCacheData(device, cache, size, data);
+    }
     if (start)
-        std::fprintf(stderr, "[Artlet][Vulkan] cache %s size=%zu time_us=%lld status=%d\n",
+        std::fprintf(stderr, "[Artlet][Vulkan] cache %s size=%zu time_us=%lld status=%d snapshot=%d\n",
                      data ? "export" : "query", status == VK_SUCCESS || status == VK_INCOMPLETE ? *size : 0,
-                     static_cast<long long>((pal::host_monotonic_ns() - start) / 1000), status);
+                     static_cast<long long>((pal::host_monotonic_ns() - start) / 1000), status, snapshot);
     return status;
 }
 
@@ -459,7 +464,7 @@ VkResult vkMergePipelineCaches(VkDevice device, VkPipelineCache dst, uint32_t co
                                const VkPipelineCache* src) {
     if (auto state = device_for(device)) {
         state->pipelines.forget(dst);
-        for (uint32_t i = 0; i < count; ++i) state->pipelines.forget(src[i]);
+        for (uint32_t i = 0; i < count; ++i) state->pipelines.forget(src[i], true);
     }
     return driver().vkMergePipelineCaches(device, dst, count, src);
 }
