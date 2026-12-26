@@ -180,8 +180,11 @@ unadvertised.
   match the GPU and driver UUID. Artlet copies the input before returning
   and uses a live driver cache while loading a second cache. The driver
   merges the latter into the live cache under exclusive access. Export,
-  explicit merge and teardown wait for completion. A cold import can increase
-  peak memory and cause additional compilation on first use. Check
+  explicit merge and teardown wait for completion. If the background import
+  or merge fails, pipeline creation can still use the live cache. Subsequent
+  exports and explicit merges involving that cache report an error until
+  the guest destroys it. A cold import can increase peak memory and cause
+  additional compilation on first use. Check
   `ARTLET_TRACE_VULKAN=1` for import, merge and export timings.
 - `ARTLET_VULKAN_ASYNC_CACHE=snapshot` uses the same background import.
   When a guest queries the cache during import, Artlet keeps the original

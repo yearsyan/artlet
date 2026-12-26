@@ -316,8 +316,12 @@ std::shared_ptr<Surface> surface_for(VkSurfaceKHR handle) {
 std::shared_ptr<Chain> chain_for(VkSwapchainKHR handle) {
     return objects().get(objects().chains, handle);
 }
-std::shared_ptr<Device> device_for(VkDevice handle) {
-    return objects().get(objects().devices, handle);
+std::shared_ptr<Device> device_for(VkDevice handle, bool require_running = false) {
+    auto& registry = objects();
+    std::lock_guard lock(registry.mutex);
+    if (require_running && registry.stopping) return nullptr;
+    auto it = registry.devices.find(handle);
+    return it == registry.devices.end() ? nullptr : it->second;
 }
 std::shared_ptr<Queue> queue_for(VkQueue handle) {
     return objects().get(objects().queues, handle);
@@ -422,16 +426,15 @@ VkResult vkCreatePipelineCache(VkDevice device, const VkPipelineCacheCreateInfo*
                                const VkAllocationCallbacks*, VkPipelineCache* out) {
     const auto start = trace_vulkan() ? pal::host_monotonic_ns() : 0;
     bool staged = false;
+    // Devices registered after the shutdown snapshot must not start work.
+    const auto state = device_for(device, true);
 #if defined(__APPLE__)
-    if (info->initialDataSize) {
-        if (auto state = device_for(device))
-            staged = state->pipelines.start_import(state->gpu, device, *info, out);
-    }
+    if (state && info->initialDataSize)
+        staged = state->pipelines.start_import(state->gpu, device, *info, out);
 #endif
     auto result = staged ? VK_SUCCESS : driver().vkCreatePipelineCache(device, info, nullptr, out);
-    if (result == VK_SUCCESS && !info->flags && !info->pNext && !info->initialDataSize) {
-        if (auto state = device_for(device)) state->pipelines.track(*out);
-    }
+    if (state && result == VK_SUCCESS && !info->flags && !info->pNext && !info->initialDataSize)
+        state->pipelines.track(*out);
     if (trace_vulkan())
         std::fprintf(stderr, "[Artlet][Vulkan] guest pipeline cache initial=%zu time_us=%lld status=%d async=%d\n",
                      info->initialDataSize, static_cast<long long>((pal::host_monotonic_ns() - start) / 1000),
@@ -447,11 +450,12 @@ void vkDestroyPipelineCache(VkDevice device, VkPipelineCache cache, const VkAllo
 VkResult vkGetPipelineCacheData(VkDevice device, VkPipelineCache cache, size_t* size, void* data) {
     const auto start = trace_vulkan() ? pal::host_monotonic_ns() : 0;
     auto state = device_for(device);
-    VkResult status;
+    VkResult status = VK_SUCCESS;
     const bool snapshot = state && state->pipelines.read_snapshot(cache, size, data, status);
     if (!snapshot) {
-        if (state) state->pipelines.forget(cache);
-        status = driver().vkGetPipelineCacheData(device, cache, size, data);
+        if (state) status = state->pipelines.forget(cache);
+        if (status == VK_SUCCESS)
+            status = driver().vkGetPipelineCacheData(device, cache, size, data);
     }
     if (start)
         std::fprintf(stderr, "[Artlet][Vulkan] cache %s size=%zu time_us=%lld status=%d snapshot=%d\n",
@@ -462,10 +466,8 @@ VkResult vkGetPipelineCacheData(VkDevice device, VkPipelineCache cache, size_t* 
 
 VkResult vkMergePipelineCaches(VkDevice device, VkPipelineCache dst, uint32_t count,
                                const VkPipelineCache* src) {
-    if (auto state = device_for(device)) {
-        state->pipelines.forget(dst);
-        for (uint32_t i = 0; i < count; ++i) state->pipelines.forget(src[i], true);
-    }
+    if (auto state = device_for(device))
+        return state->pipelines.merge(device, dst, count, src);
     return driver().vkMergePipelineCaches(device, dst, count, src);
 }
 
