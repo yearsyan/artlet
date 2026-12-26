@@ -1,6 +1,7 @@
 #pragma once
 
 #include "platform/guest_session.hpp"
+#include "platform/pal.hpp"
 
 #include <atomic>
 #include <climits>
@@ -308,7 +309,8 @@ public:
         it->second->publish_pending(it->second->pending.load(std::memory_order_relaxed) | (1ull << (sig-1)));
         it->second->cv.notify_one();
         if (std::getenv("ARTLET_TRACE_SIGNALS"))
-            std::fprintf(stderr, "[signal] queue %x to %lx tid=%d\n", sig, thread, it->second->tid);
+            std::fprintf(stderr, "[signal] queue %x to %lx tid=%d end_ns=%lld\n", sig, thread,
+                         it->second->tid, static_cast<long long>(pal::host_monotonic_ns()));
         return 0;
     }
 
@@ -429,7 +431,8 @@ public:
         arm64_sigaction(sig,nullptr,&action);
         if (action.handler <= 1) return false;
         if (std::getenv("ARTLET_TRACE_SIGNALS"))
-            std::fprintf(stderr, "[signal] deliver %x on %lx\n",sig,id);
+            std::fprintf(stderr, "[signal] deliver %x on %lx tid=%d end_ns=%lld\n", sig, id,
+                         tid, static_cast<long long>(pal::host_monotonic_ns()));
         const auto previous = mask;
         mask |= action.mask;
         if (!(action.flags & 0x40000000)) mask |= bit; // SA_NODEFER
@@ -452,6 +455,38 @@ public:
 
     uint64_t pending_signals() const {
         return pending.load(std::memory_order_acquire);
+    }
+
+    // The sender publishes under the same mutex used to enter the wait. Run
+    // guest handlers on this thread, outside the registry lock. A handler can
+    // itself suspend until another guest signal arrives.
+    int sleep(clockid_t clock, bool absolute, timespec request, timespec* remaining) {
+        constexpr int64_t billion = 1'000'000'000;
+        auto now = [clock]() -> __int128 {
+            timespec ts{};
+            clock_gettime(clock, &ts);
+            return __int128(ts.tv_sec) * billion + ts.tv_nsec;
+        };
+        const auto end = __int128(request.tv_sec) * billion + request.tv_nsec +
+                         (absolute ? 0 : now());
+        // Recheck adjustable clocks and keep distant deadlines representable
+        // in both chrono and the host's timed wait.
+        const int64_t limit = clock == CLOCK_REALTIME ? billion : 3600 * billion;
+        for (;;) {
+            std::unique_lock lock(registry().mu);
+            const auto left = end - now();
+            if (left <= 0) return 0;
+            const auto interval = std::chrono::nanoseconds(left > limit ? limit : int64_t(left));
+            if (!cv.wait_for(lock, interval, [&] { return dispatch && (pending.load() & ~mask); }))
+                continue;
+            lock.unlock();
+            const auto unslept = end - now();
+            if (unslept <= 0) return 0;
+            if (!poll()) continue;
+            if (remaining && !absolute)
+                *remaining = {time_t(unslept / billion), long(unslept % billion)};
+            return EINTR;
+        }
     }
 
     int wait_signals(uint64_t wanted, int* sig_out, const struct timespec* rel_timeout = nullptr,
@@ -485,6 +520,53 @@ public:
                 return EAGAIN;
             }
         }
+    }
+};
+
+// Linux clock IDs and TIMER_ABSTIME differ from their Darwin equivalents.
+// Keep the positive clock_nanosleep error convention until the ABI boundary.
+inline int arm64_clock_nanosleep(int clock, int flags, const timespec* request, timespec* remaining) {
+    clockid_t id;
+    switch (clock) {
+        case 0: id = (flags & 1) ? CLOCK_REALTIME : CLOCK_MONOTONIC; break;
+        case 1: id = CLOCK_MONOTONIC; break;
+#ifdef __APPLE__
+        case 7: id = CLOCK_MONOTONIC; break;
+        default: return EINVAL;
+#else
+        case 7: id = CLOCK_BOOTTIME; break;
+        default: return ::clock_nanosleep(clock, flags, request, remaining);
+#endif
+    }
+    if (flags & ~1) return EINVAL;
+    timespec req{}, rem{};
+    if (!request || !session::copy_from_guest(&req, request, sizeof(req))) return EFAULT;
+    if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1'000'000'000) return EINVAL;
+    const int rc = Arm64Signals::current().sleep(id, flags & 1, req, &rem);
+    if (rc == EINTR && !(flags & 1) && remaining &&
+        !session::copy_to_guest(remaining, &rem, sizeof(rem))) return EFAULT;
+    return rc;
+}
+
+template<auto SetErrno>
+struct Arm64Sleep {
+    static int result(int rc) {
+        if (!rc) return 0;
+        SetErrno(rc);
+        return -1;
+    }
+    static int nanosleep(const timespec* request, timespec* remaining) {
+        return result(arm64_clock_nanosleep(1, 0, request, remaining));
+    }
+    static int usleep(unsigned usec) {
+        timespec req{time_t(usec / 1'000'000), long(usec % 1'000'000) * 1000};
+        return result(Arm64Signals::current().sleep(CLOCK_MONOTONIC, false, req, nullptr));
+    }
+    static unsigned sleep(unsigned seconds) {
+        timespec rem{};
+        const int rc = Arm64Signals::current().sleep(CLOCK_MONOTONIC, false, {seconds, 0}, &rem);
+        if (rc) SetErrno(rc);
+        return unsigned(rem.tv_sec);
     }
 };
 

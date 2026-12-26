@@ -268,6 +268,11 @@ void install_platform(Rewriter& engine, Imports& imports) {
     register_arm64_log(add);
     register_arm64_libm(add);
     register_arm64_sigset_ops<[](int code) { guest_errno = code; }>(add);
+    using Sleep = Arm64Sleep<[](int code) { guest_errno = code; }>;
+    add("nanosleep", reinterpret_cast<void*>(Sleep::nanosleep));
+    add("usleep", reinterpret_cast<void*>(Sleep::usleep));
+    add("sleep", reinterpret_cast<void*>(Sleep::sleep));
+    add("clock_nanosleep", reinterpret_cast<void*>(arm64_clock_nanosleep));
     auto data = [&](const char* name, void* p) { imports[name] = uintptr_t(p); };
     register_arm64_libm_globals(data);
     struct RewriterLibmCtx {
@@ -389,7 +394,7 @@ void install_platform(Rewriter& engine, Imports& imports) {
         "atanf", "atof", "atol", "atoll", "difftime", "flock", "frexp",
         "isalnum", "isalpha", "isspace", "ldexp", "log10", "log10f",
         "pthread_equal", "setenv", "strcasecmp", "strcoll",
-        "strsep", "strxfrm", "tolower", "unsetenv", "usleep",
+        "strsep", "strxfrm", "tolower", "unsetenv",
         "wcschr", "strpbrk", "strtok",
         "frexpf", "ldexpf",
         "fnmatch", "sinhf", "putchar", "wcscoll", "wcsxfrm", "wctob", "clearerr",
@@ -399,12 +404,12 @@ void install_platform(Rewriter& engine, Imports& imports) {
         "strndup", "strnlen", "strrchr", "strspn", "strstr", "strtod", "strtof", "strtok_r",
         "strtol", "strtoll", "strtoul", "strtoull", "wcslen", "wmemchr", "wmemcpy", "wmemmove",
         "wmemset", "getenv", "time", "gmtime_r",
-        "nanosleep", "strftime", "getrusage",
+        "strftime", "getrusage",
         "acos", "acosf", "acosh", "asin", "asinf", "asinh", "atan", "atan2", "atan2f", "atanh",
         "cbrt", "cbrtf", "ceil", "ceilf", "cos", "cosf", "cosh", "erff", "exp", "exp2", "exp2f", "expf",
         "fabs", "fabsf", "floor", "floorf", "fmod", "fmodf", "hypot", "hypotf", "ilogbf", "log", "log2",
         "log2f", "logf", "modff", "nextafterf", "pow", "powf", "remainder", "round", "roundf", "scalbnf",
-        "sin", "sinf", "sinh", "sqrtf", "tan", "tanf", "tanh", "tanhf", "trunc", "truncf", "fdopen", "rand", "srand", "sleep", "iscntrl", "isdigit", "islower", "isprint", "ispunct", "isupper",
+        "sin", "sinf", "sinh", "sqrtf", "tan", "tanf", "tanh", "tanhf", "trunc", "truncf", "fdopen", "rand", "srand", "iscntrl", "isdigit", "islower", "isprint", "ispunct", "isupper",
         "isxdigit", "strncasecmp", "strtold", "toupper", "wcstod", "wcstof", "wcstol",
         "wcstoll", "wcstoul", "wcstoull", "wmemcmp", "localeconv", "wcsnrtombs", "mbsnrtowcs",
         "freelocale", "uselocale", "strtold_l",

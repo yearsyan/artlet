@@ -1185,13 +1185,10 @@ struct Rewriter::Impl {
             case 99: // __NR_set_robust_list
                 if (!args) return uint64_t(-EFAULT);
                 return args[1] == 24 ? 0 : uint64_t(-EINVAL);
-            case 101: { // __NR_nanosleep
-                if (!args || !args[0]) return uint64_t(-EFAULT);
-                const auto* req = reinterpret_cast<const timespec*>(args[0]);
-                auto* rem = reinterpret_cast<timespec*>(args[1]);
-                const int rc = nanosleep(req, rem);
-                return rc < 0 ? uint64_t(-darwin_to_linux_errno(errno)) : 0;
-            }
+            case 101: // __NR_nanosleep
+                if (!args) return uint64_t(-EFAULT);
+                return uint64_t(-arm64_clock_nanosleep(1, 0, reinterpret_cast<const timespec*>(args[0]),
+                                                       reinterpret_cast<timespec*>(args[1])));
             case 113: case 114: { // __NR_clock_gettime / __NR_clock_getres
                 if (!args) return uint64_t(-EFAULT);
                 const auto id = host_clock(static_cast<int>(args[0]));
@@ -1202,39 +1199,11 @@ struct Rewriter::Impl {
                 const int rc = nr == 113 ? clock_gettime(*id, ts) : clock_getres(*id, ts ? ts : &ignored);
                 return rc < 0 ? uint64_t(-darwin_to_linux_errno(errno)) : 0;
             }
-            case 115: { // __NR_clock_nanosleep
-                if (!args || !args[2]) return uint64_t(-EFAULT);
-                clockid_t id = CLOCK_REALTIME;
-                switch (static_cast<int>(args[0])) {
-                    case 0: break;
-                    case 1: case 7: id = CLOCK_MONOTONIC; break;
-                    default: return uint64_t(-EINVAL);
-                }
-                const int flags = static_cast<int>(args[1]);
-                if (flags & ~1) return uint64_t(-EINVAL);
-                const auto* req = reinterpret_cast<const timespec*>(args[2]);
-                auto* rem = reinterpret_cast<timespec*>(args[3]);
-                if (req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L) {
-                    return uint64_t(-EINVAL);
-                }
-                timespec rel = *req;
-                if (flags & 1) {  // TIMER_ABSTIME
-                    timespec now{};
-                    clock_gettime(id, &now);
-                    if (req->tv_sec < now.tv_sec ||
-                        (req->tv_sec == now.tv_sec && req->tv_nsec <= now.tv_nsec)) {
-                        return 0;
-                    }
-                    rel.tv_sec = req->tv_sec - now.tv_sec;
-                    rel.tv_nsec = req->tv_nsec - now.tv_nsec;
-                    if (rel.tv_nsec < 0) {
-                        --rel.tv_sec;
-                        rel.tv_nsec += 1000000000L;
-                    }
-                }
-                const int rc = nanosleep(&rel, (flags & 1) ? nullptr : rem);
-                return rc < 0 ? uint64_t(-darwin_to_linux_errno(errno)) : 0;
-            }
+            case 115: // __NR_clock_nanosleep
+                if (!args) return uint64_t(-EFAULT);
+                return uint64_t(-arm64_clock_nanosleep(int(args[0]), int(args[1]),
+                                                       reinterpret_cast<const timespec*>(args[2]),
+                                                       reinterpret_cast<timespec*>(args[3])));
             case 130: case 131: { // __NR_tkill / __NR_tgkill
                 if (!args) return uint64_t(-EFAULT);
                 const unsigned sig = static_cast<unsigned>(nr == 130 ? args[1] : args[2]);

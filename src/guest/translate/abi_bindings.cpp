@@ -1248,7 +1248,7 @@ void AArch64AbiRegistry::register_all() {
         add_c("fgetc", &wrap_getc);
         add_c("putchar", &::putchar);
         add_c("setvbuf", +[](FILE* f, char* b, int m, size_t n) { return ::setvbuf(host_file(f), b, m, n); });
-        add_c("clock_nanosleep", &::clock_nanosleep);
+        add_c("clock_nanosleep", &arm64_clock_nanosleep);
         add_c("fnmatch", &::fnmatch);
         add_c("getpeername", &::getpeername);
         add_c("getsockname", &::getsockname);
@@ -2421,9 +2421,10 @@ void AArch64AbiRegistry::register_all() {
         add_c("clock_gettime", &::clock_gettime);
         add_c("gettimeofday", &::gettimeofday);
         add_c("time", &::time);
-        add_c("nanosleep", &::nanosleep);
-        add_c("usleep", &::usleep);
-        add_c("sleep", &::sleep);
+        using Sleep = Arm64Sleep<[](int code) { errno = code; }>;
+        add_c("nanosleep", &Sleep::nanosleep);
+        add_c("usleep", &Sleep::usleep);
+        add_c("sleep", &Sleep::sleep);
         add_c("getenv", &std::getenv);
 
         // ---- pthread (AArch64 translated thread entrypoints, once, keys, sync primitives) ----
