@@ -34,7 +34,6 @@ import dev.artlet.window.HostContext;
 import dev.artlet.window.HostHardwareRenderer;
 import dev.artlet.window.HostViewRoot;
 import dev.artlet.window.HostVsyncScheduler;
-import dev.artlet.window.HostWindowManager;
 
 import java.io.File;
 import java.lang.ref.WeakReference;
@@ -300,14 +299,13 @@ public final class ArtletBootstrap {
             Thread.currentThread().setContextClassLoader(appClassLoader);
 
             NativeBridge.markStartup("classloader_ready");
-            HostWindowManager appWindowManager = new HostWindowManager(deviceState);
             int appThemeResId = manifest.effectiveThemeResId();
             if (appThemeResId == 0) {
                 appThemeResId = android.R.style.Theme_Material_Light_NoActionBar;
             }
 
             HostContext appContext = new HostContext(
-                    deviceState, appResources, appClassLoader, sMainLooper, appWindowManager, appThemeResId);
+                    deviceState, appResources, appClassLoader, sMainLooper, null, appThemeResId);
             // Mirror ActivityThread.handleBindApplication. No per-app overrides or
             // statsd logging, so the platform evaluates its own target SDK gates.
             long[] empty = new long[0];

@@ -103,6 +103,7 @@ public final class HostContext extends ContextWrapper {
     private final Looper mMainLooper;
     private final Executor mMainExecutor;
     private final HostWindowManager mWindowManager;
+    private final WindowManager mWindowService;
     private android.os.IBinder mWindowContextToken;
     private final Display mDisplay;
     private LayoutInflater mLayoutInflater;
@@ -243,9 +244,10 @@ public final class HostContext extends ContextWrapper {
         mClassLoader = classLoader != null ? classLoader : HostContext.class.getClassLoader();
         mMainLooper = mainLooper;
         mMainExecutor = new Handler(mainLooper)::post;
-        mWindowManager = windowManager;
+        mWindowManager = windowManager != null ? windowManager : new HostWindowManager(state);
         mDisplay = state.applicationOnly ? null : createHostDisplay(state, resources);
         mWindowManager.setDefaultDisplay(mDisplay);
+        mWindowService = windowManager != null ? windowManager : applicationWindowManager();
         mAppContext = this;
 
         mPackageManager = sharedPackageManager != null
@@ -268,6 +270,19 @@ public final class HostContext extends ContextWrapper {
         mTheme.applyStyle(mThemeResId, true);
     }
 
+    // Application has no HostViewRoot. Give it the platform manager, which
+    // owns the real WindowManagerGlobal reference used by framework and JNI
+    // clients. Activity and dialog overlays still go to their host root.
+    private WindowManager applicationWindowManager() {
+        try {
+            return Class.forName("android.view.WindowManagerImpl").asSubclass(WindowManager.class)
+                    .getConstructor(Context.class).newInstance(this);
+        } catch (ReflectiveOperationException | LinkageError e) {
+            System.err.println("[Artlet][HostContext] WindowManagerImpl unavailable: " + e);
+            return mWindowManager;
+        }
+    }
+
     private HostContext(HostContext source,
                         File storageRoot,
                         boolean deviceProtectedStorage,
@@ -287,6 +302,7 @@ public final class HostContext extends ContextWrapper {
         mMainLooper = source.mMainLooper;
         mMainExecutor = source.mMainExecutor;
         mWindowManager = source.mWindowManager;
+        mWindowService = source.mWindowService;
         mDisplay = source.mDisplay;
         mAppContext = isolateAppContext ? this : source.mAppContext;
         mPackageManager = source.mPackageManager;
@@ -855,7 +871,7 @@ public final class HostContext extends ContextWrapper {
             return mLayoutInflater;
         }
         if (Context.WINDOW_SERVICE.equals(name)) {
-            return mWindowManager;
+            return mWindowContextToken != null ? mWindowManager : mWindowService;
         }
         if (Context.ACTIVITY_SERVICE.equals(name)) {
             if (mActivityManager == null) {
