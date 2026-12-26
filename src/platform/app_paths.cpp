@@ -511,7 +511,7 @@ std::string resolve(int base, const char* name, Intent intent, bool preserve_inp
     if (path.find("/..") == path.npos || !app_mount(path)) path = clean(path);
     if (intent != Intent::Mutate &&
         (path == "/dev/null" || path == "/dev/zero" ||
-         (intent == Intent::Read && (path == "/dev/random" || path == "/dev/urandom"))))
+         path == "/dev/random" || path == "/dev/urandom"))
         return path;
     if (intent == Intent::Read &&
         (under(path, "/dev/null") || under(path, "/dev/zero") ||
@@ -779,6 +779,12 @@ int open_host(int base, const char* name, int flags, mode_t mode) {
     auto path = resolve(base, name, write ? Intent::Write : Intent::Read, false,
                         keep ? AT_SYMLINK_NOFOLLOW : 0);
     if (path.empty()) return -1;
+#if defined(__APPLE__)
+    // Darwin rejects writes to /dev/urandom, while Android/Linux accept entropy
+    // injection on both character devices. Route writable opens to the Darwin
+    // entropy device that permits writes.
+    if (write && path == "/dev/urandom") path = "/dev/random";
+#endif
     return open_checked(path, flags, mode);
 }
 
