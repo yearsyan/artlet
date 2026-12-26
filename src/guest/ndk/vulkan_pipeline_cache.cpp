@@ -1,9 +1,11 @@
 #include "guest/ndk/vulkan_pipeline_cache.hpp"
 #include "guest/ndk/vulkan_extensions.hpp"
 #include "platform/app_paths.hpp"
+#include "platform/pal.hpp"
 #include "platform/private_files.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <zlib.h>
@@ -19,6 +21,14 @@ struct Header {
     uint32_t checksum;
 };
 using Bytes = std::unique_ptr<uint8_t[]>;
+
+bool compatible(const void* data, const VkPhysicalDeviceProperties& gpu) {
+    VkPipelineCacheHeaderVersionOne vk{};
+    std::memcpy(&vk, data, sizeof(vk));
+    return vk.headerSize == sizeof(vk) && vk.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+           vk.vendorID == gpu.vendorID && vk.deviceID == gpu.deviceID &&
+           !std::memcmp(vk.pipelineCacheUUID, gpu.pipelineCacheUUID, VK_UUID_SIZE);
+}
 
 Bytes read_cache(const char* filename, const VkPhysicalDeviceProperties& gpu, size_t& size) {
     const int dir = vfs::paths::open_pipeline_cache_dir(false);
@@ -38,11 +48,7 @@ Bytes read_cache(const char* filename, const VkPhysicalDeviceProperties& gpu, si
     const bool complete = bytes && ::read(fd, bytes.get(), n) == ssize_t(n);
     ::close(fd);
     if (!complete || crc32(0, bytes.get(), uInt(n)) != header.checksum) return {};
-    VkPipelineCacheHeaderVersionOne vk{};
-    std::memcpy(&vk, bytes.get(), sizeof(vk));
-    if (vk.headerSize != sizeof(vk) || vk.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
-        vk.vendorID != gpu.vendorID || vk.deviceID != gpu.deviceID ||
-        std::memcmp(vk.pipelineCacheUUID, gpu.pipelineCacheUUID, VK_UUID_SIZE)) return {};
+    if (!compatible(bytes.get(), gpu)) return {};
     size = n;
     return bytes;
 }
@@ -69,12 +75,87 @@ void save_cache(VkDevice device, VkPipelineCache cache, uint32_t version, const 
 
 }  // namespace
 
+bool PipelineCache::start_import(VkPhysicalDevice gpu, VkDevice device,
+                                 const VkPipelineCacheCreateInfo& info, VkPipelineCache* out) {
+    // MoltenVK compiles each cached MSL library while reading the archive.
+    // Limit the extra copy to one per device and never retain guest pointers.
+    const char* option = std::getenv("ARTLET_VULKAN_ASYNC_CACHE");
+    if (!option || std::strcmp(option, "1") || info.sType != VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO ||
+        info.flags || info.pNext || !info.pInitialData ||
+        info.initialDataSize <= max_bytes || info.initialDataSize > (512u << 20)) return false;
+    VkPhysicalDeviceProperties props{};
+    driver().vkGetPhysicalDeviceProperties(gpu, &props);
+    if (!compatible(info.pInitialData, props)) return false;
+
+    std::lock_guard lock(mutex_);
+    if (importing_) return false;
+    Bytes bytes(new (std::nothrow) uint8_t[info.initialDataSize]);
+    if (!bytes) return false;
+    std::memcpy(bytes.get(), info.pInitialData, info.initialDataSize);
+    VkPipelineCacheCreateInfo empty{};
+    empty.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    VkPipelineCache dst{};
+    if (driver().vkCreatePipelineCache(device, &empty, nullptr, &dst) != VK_SUCCESS) return false;
+    try {
+        import_ = std::async(std::launch::async,
+            [this, device, dst, size = info.initialDataSize, data = std::move(bytes)]() mutable {
+                const auto start = pal::host_monotonic_ns();
+                VkPipelineCacheCreateInfo initial{};
+                initial.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+                initial.initialDataSize = size;
+                initial.pInitialData = data.get();
+                VkPipelineCache src{};
+                auto status = driver().vkCreatePipelineCache(device, &initial, nullptr, &src);
+                data.reset();
+                const auto ready = pal::host_monotonic_ns();
+                if (status == VK_SUCCESS) {
+                    // Only the merge needs exclusive access to the live cache.
+                    // Other threads can create real pipelines throughout import.
+                    {
+                        std::unique_lock merge(import_access_);
+                        status = driver().vkMergePipelineCaches(device, dst, 1, &src);
+                    }
+                    driver().vkDestroyPipelineCache(device, src, nullptr);
+                }
+                if (trace_vulkan() || status != VK_SUCCESS)
+                    std::fprintf(stderr, "[Artlet][Vulkan] async cache initial=%zu import_us=%lld "
+                                 "merge_cleanup_us=%lld status=%d\n", size,
+                                 static_cast<long long>((ready - start) / 1000),
+                                 static_cast<long long>((pal::host_monotonic_ns() - ready) / 1000), status);
+            }).share();
+    } catch (const std::exception&) {
+        driver().vkDestroyPipelineCache(device, dst, nullptr);
+        return false;
+    }
+    importing_ = dst;
+    *out = dst;
+    return true;
+}
+
+void PipelineCache::finish_import(VkPipelineCache cache) {
+    std::shared_future<void> pending;
+    {
+        std::lock_guard lock(mutex_);
+        if (!importing_ || (cache && importing_ != cache)) return;
+        cache = importing_;
+        pending = import_;
+    }
+    // Never hold the device cache mutex while waiting for the compiler.
+    pending.wait();
+    std::lock_guard lock(mutex_);
+    if (importing_ == cache) {
+        importing_ = VK_NULL_HANDLE;
+        import_ = {};
+    }
+}
+
 void PipelineCache::track(VkPipelineCache cache) {
     std::lock_guard lock(mutex_);
     if (!transient_) transient_ = cache;
 }
 
 void PipelineCache::forget(VkPipelineCache cache) {
+    finish_import(cache);
     std::lock_guard lock(mutex_);
     if (transient_ != cache) return;
     transient_ = VK_NULL_HANDLE;
@@ -82,6 +163,8 @@ void PipelineCache::forget(VkPipelineCache cache) {
 }
 
 void PipelineCache::release(VkDevice device, VkPipelineCache cache) {
+    if (!cache) return;
+    finish_import(cache);
     std::lock_guard lock(mutex_);
     if (transient_ != cache) return;
     if (populated_) save_cache(device, cache, version_, transient_file);
@@ -89,8 +172,10 @@ void PipelineCache::release(VkDevice device, VkPipelineCache cache) {
     populated_ = false;
 }
 
-VkPipelineCache PipelineCache::get(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache guest) {
+VkPipelineCache PipelineCache::get(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache guest,
+                                   std::shared_lock<std::shared_mutex>& use) {
     std::lock_guard lock(mutex_);
+    if (guest && guest == importing_) use = std::shared_lock(import_access_);
     if (guest && (guest != transient_ || populated_)) return guest;
     if (!guest) {
         dirty_ = true;
@@ -132,6 +217,7 @@ VkPipelineCache PipelineCache::get(VkPhysicalDevice gpu, VkDevice device, VkPipe
 }
 
 void PipelineCache::flush(VkDevice device, bool destroy) {
+    finish_import(VK_NULL_HANDLE);
     std::lock_guard lock(mutex_);
     if (populated_) save_cache(device, transient_, version_, transient_file);
     transient_ = VK_NULL_HANDLE;

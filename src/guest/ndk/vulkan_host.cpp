@@ -2,12 +2,26 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <string_view>
 #include <vector>
 
 namespace artlet::guest::vk {
 namespace {
+
+#if defined(__APPLE__) && defined(VK_EXT_layer_settings)
+bool supports_layer_settings() {
+    const auto enumerate = driver().vkEnumerateInstanceExtensionProperties;
+    uint32_t count = 0;
+    if (enumerate(nullptr, &count, nullptr) != VK_SUCCESS || !count) return false;
+    std::vector<VkExtensionProperties> extensions(count);
+    if (enumerate(nullptr, &count, extensions.data()) != VK_SUCCESS) return false;
+    return std::any_of(extensions.begin(), extensions.begin() + count, [](const auto& ext) {
+        return std::string_view(ext.extensionName) == VK_EXT_LAYER_SETTINGS_EXTENSION_NAME;
+    });
+}
+#endif
 
 Driver load_driver() {
 #if defined(__APPLE__)
@@ -78,6 +92,37 @@ VkResult create_host_instance(VkApplicationInfo app, VkInstance* out) {
     VkInstanceCreateInfo host{};
     host.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     host.pApplicationInfo = &app;
+#if defined(__APPLE__) && defined(VK_EXT_layer_settings)
+    // Only configure our own ICD instance. ANGLE may use MoltenVK too.
+    // Keep explicit driver settings and the original path for older ICDs.
+    static const bool configurable = supports_layer_settings();
+    constexpr const char* extension = VK_EXT_LAYER_SETTINGS_EXTENSION_NAME;
+    constexpr VkBool32 concurrent = VK_TRUE;
+    constexpr uint32_t lz4 = 3;  // Compress retained MSL for cache export.
+    VkLayerSettingEXT settings[2]{};
+    VkLayerSettingsCreateInfoEXT options{};
+    options.sType = VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT;
+    options.pSettings = settings;
+    if (configurable) {
+        constexpr auto compile = "MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION";
+        constexpr auto compress = "MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM";
+        if (!std::getenv(compile))
+            settings[options.settingCount++] = {
+                "MoltenVK", compile, VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &concurrent};
+        if (!std::getenv(compress))
+            settings[options.settingCount++] = {
+                "MoltenVK", compress, VK_LAYER_SETTING_TYPE_UINT32_EXT, 1, &lz4};
+        if (options.settingCount) {
+            host.enabledExtensionCount = 1;
+            host.ppEnabledExtensionNames = &extension;
+            host.pNext = &options;
+            if (const auto* trace = std::getenv("ARTLET_TRACE_VULKAN"); trace && std::string_view(trace) == "1")
+                for (uint32_t i = 0; i < options.settingCount; ++i)
+                    std::fprintf(stderr, "[Artlet][Vulkan] %s=%u\n", settings[i].pSettingName,
+                                 *static_cast<const uint32_t*>(settings[i].pValues));
+        }
+    }
+#endif
     return driver().vkCreateInstance(&host, nullptr, out);
 }
 
