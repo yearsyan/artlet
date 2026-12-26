@@ -34,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -767,6 +768,10 @@ struct alignas(128) ReaderSlot {
     std::atomic<bool> alive{true};
     uint64_t seen_code_gen = 0;  // Owned exclusively by this thread
     uint32_t depth = 0;          // Owned exclusively by this thread
+    // Capstone mutates its handle and instruction buffer. Allocate them only
+    // for threads that miss the shared branch index.
+    std::unique_ptr<Decoder> decoder;
+    Code scratch;
 };
 
 struct ThreadSlotCache {
@@ -803,7 +808,10 @@ std::atomic<uint64_t> g_next_engine_id{1};
 struct Rewriter::Impl {
     Rewriter& owner;
     const uint64_t engine_id;
-    mutable std::mutex mu;  // Code-cache writer mutex (compilation, arena, ranges, retirement)
+    // Pin the guest instruction bytes through publication. Writers take
+    // ranges_mu before mu, even for an invalidation that removes no blocks.
+    mutable std::shared_mutex ranges_mu;
+    mutable std::mutex mu;  // Arena, block publication, linking and retirement
     std::map<uintptr_t, uintptr_t> ranges;
     // Live host block intervals [start, end) inside arena, maintained under mu for stale-edge checks.
     std::map<uintptr_t, uintptr_t> live_host_blocks;
@@ -893,8 +901,6 @@ struct Rewriter::Impl {
 
     ImportTable imports;
     Arena arena;
-    Decoder decoder;
-    Code scratch;  // Scratch storage. Serialized by mu.
     Statistics counters{};
     struct Callback {
         Rewriter* engine;
@@ -1094,50 +1100,54 @@ struct Rewriter::Impl {
             ensure_icache_sync(slot);
             return hit->entry;
         }
+        if (!slot.decoder) slot.decoder = std::make_unique<Decoder>();
+        std::shared_lock pin(ranges_mu);
+        const auto bytes = available(pc);
+        if ((pc & 3) || bytes < 4) {
+            char addr[64];
+            std::snprintf(addr, sizeof(addr), "0x%llx", uint64_t(pc));
+            error = std::string("AArch64 branch target outside registered executable guest segments: ") + addr;
+            return nullptr;
+        }
+        auto& scratch = slot.scratch;
+        scratch.clear();
+        const bool trace_startup = startup::enabled();
+        const auto begin = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+        size_t guest_bytes = 0;
+        if (!slot.decoder->translate(pc, bytes, scratch, error, uintptr_t(targets), &guest_bytes,
+                                     g_thread_slot)) return nullptr;
+        const auto decoded = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
         uint32_t* entry = nullptr;
         {
             std::lock_guard lock(mu);
             if (pending.load(std::memory_order_relaxed)) collect_locked();
-            auto it = blocks.find(pc);
-            if (it != blocks.end()) {
+            // Another reader may have won the race. Publish at most once,
+            // including the arena allocation and instruction-cache flush.
+            if (Block* hit = find_published(pc)) {
                 slot.hits.fetch_add(1, std::memory_order_relaxed);
-                entry = it->second->entry;
+                entry = hit->entry;
             } else {
-                const auto bytes = available(pc);
-                if ((pc & 3) || bytes < 4) {
-                    char addr[64];
-                    std::snprintf(addr, sizeof(addr), "0x%llx", uint64_t(pc));
-                    error = std::string("AArch64 branch target outside registered executable guest segments: ") + addr;
-                    return nullptr;
-                }
-                scratch.clear();
-                const bool trace_startup = startup::enabled();
-                const auto begin = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
-                size_t guest_bytes = 0;
-                if (!decoder.translate(pc, bytes, scratch, error, uintptr_t(targets), &guest_bytes,
-                                       g_thread_slot)) return nullptr;
-                const auto decoded = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+                // Keep publication timing comparable with serialized lookup.
+                // Time spent waiting to enter the writer is not arena work.
+                const auto publishing = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
                 entry = arena.publish(scratch, error);
-                if (entry) {
-                    const size_t host_bytes = scratch.size() * sizeof(uint32_t);
-                    auto& head = bucket(pc);
-                    auto& node = blocks[pc];
-                    node.reset(new Block{pc, entry, head.load(std::memory_order_relaxed),
-                                         host_bytes, guest_bytes});
-                    if (guest_bytes > max_block_guest_bytes) {
-                        max_block_guest_bytes = guest_bytes;
-                    }
-                    const auto host_start = reinterpret_cast<uintptr_t>(entry);
-                    live_host_blocks[host_start] = host_start + host_bytes;
-                    // Publish new instruction generation before exposing the block to readers.
-                    code_gen.fetch_add(1, std::memory_order_release);
-                    head.store(node.get(), std::memory_order_release);
-                    if (trace_startup) {
-                        startup::record_block(pc, decoded - begin, clock_gettime_nsec_np(CLOCK_MONOTONIC) - decoded);
-                    }
-                    static const bool trace = std::getenv("ARTLET_TRACE_BLOCKS") != nullptr;
-                    if (trace) std::fprintf(stderr, "[block] %p %llx %zu\n", static_cast<void*>(entry), uint64_t(pc), scratch.size());
+                if (!entry) return nullptr;
+                const size_t host_bytes = scratch.size() * sizeof(uint32_t);
+                auto& head = bucket(pc);
+                auto& node = blocks[pc];
+                node.reset(new Block{pc, entry, head.load(std::memory_order_relaxed),
+                                     host_bytes, guest_bytes});
+                max_block_guest_bytes = std::max(max_block_guest_bytes, guest_bytes);
+                const auto host_start = reinterpret_cast<uintptr_t>(entry);
+                live_host_blocks[host_start] = host_start + host_bytes;
+                // Publish new instruction generation before exposing the block to readers.
+                code_gen.fetch_add(1, std::memory_order_release);
+                head.store(node.get(), std::memory_order_release);
+                if (trace_startup) {
+                    startup::record_block(pc, decoded - begin, clock_gettime_nsec_np(CLOCK_MONOTONIC) - publishing);
                 }
+                static const bool trace = std::getenv("ARTLET_TRACE_BLOCKS") != nullptr;
+                if (trace) std::fprintf(stderr, "[block] %p %llx %zu\n", static_cast<void*>(entry), uint64_t(pc), scratch.size());
             }
         }
         if (entry) ensure_icache_sync(slot);
@@ -1394,6 +1404,7 @@ struct Rewriter::Impl {
                 // Strip AArch64 TBI top byte and invalidate the 64-byte CTR_EL0.IminLine cache line.
                 const uintptr_t line = translate::strip_a64_tbi(va) & ~uintptr_t(63);
                 if (line <= UINTPTR_MAX - 64) {
+                    std::lock_guard pin(ranges_mu);
                     std::lock_guard lock(mu);
                     retire_blocks_locked(line, line + 64);
                 }
@@ -1724,7 +1735,7 @@ bool Rewriter::add_code(std::span<const std::byte> code, std::string& error) {
 }
 
 bool Rewriter::add_code_batch(std::span<const std::span<const std::byte>> code, std::string& error) {
-    std::lock_guard lock(impl_->mu);
+    std::lock_guard lock(impl_->ranges_mu);
     for (size_t i = 0; i < code.size(); ++i) {
         const auto start = reinterpret_cast<uintptr_t>(code[i].data());
         const auto end = start + code[i].size();
@@ -1745,6 +1756,7 @@ bool Rewriter::add_code_batch(std::span<const std::span<const std::byte>> code, 
 
 void Rewriter::remove_code(uintptr_t start, uintptr_t end) {
     if (start >= end) return;
+    std::lock_guard pin(impl_->ranges_mu);
     std::lock_guard lock(impl_->mu);
     auto& ranges = impl_->ranges;
     auto it = ranges.lower_bound(start);
@@ -1768,12 +1780,13 @@ void Rewriter::remove_code(uintptr_t start, uintptr_t end) {
 
 void Rewriter::invalidate_code(uintptr_t start, uintptr_t end) {
     if (start >= end) return;
+    std::lock_guard pin(impl_->ranges_mu);
     std::lock_guard lock(impl_->mu);
     impl_->retire_blocks_locked(start, end);
 }
 
 bool Rewriter::contains(uintptr_t pc) const {
-    std::lock_guard lock(impl_->mu);
+    std::shared_lock lock(impl_->ranges_mu);
     return impl_->available(pc) >= 4;
 }
 
