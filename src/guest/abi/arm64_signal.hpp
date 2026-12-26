@@ -35,8 +35,8 @@ struct Arm64Condition {
     pthread_cond_t cv;
     clockid_t clock = CLOCK_REALTIME;
     std::mutex gate;
-    // Track broadcasts and pending single-waiter signals under `gate` so a
-    // notify arriving while a waiter exits a 20ms timeout slice cannot be lost.
+    // An inbox wake can broadcast to several waiters. Distinguish a real
+    // guest notification from a wake intended for another thread.
     uint64_t broadcasts = 0;
     size_t pending_signals = 0;
     size_t waiters = 0;
@@ -173,6 +173,9 @@ class Arm64Signals {
     std::atomic<uint64_t> pending{};
     std::atomic<uint64_t>* dispatch_hint = nullptr;
     std::condition_variable cv;
+    std::mutex wait_mu;
+    std::mutex* wait_gate = nullptr;
+    pthread_cond_t* wait_condition = nullptr;
     uint64_t mask = 0;
     using Dispatch = void (*)(void*, uintptr_t, unsigned, const void*, uint64_t);
     Dispatch dispatch = nullptr;
@@ -200,6 +203,16 @@ class Arm64Signals {
             if (bits) dispatch_hint->fetch_add(1, std::memory_order_release);
             else dispatch_hint->fetch_sub(1, std::memory_order_release);
         }
+    }
+
+    // Called with the registry locked. Pin the wait site until the wake has
+    // finished and synchronize with the last pending check before the wait.
+    void wake() {
+        cv.notify_one();
+        std::lock_guard pin(wait_mu);
+        if (!wait_gate || !(pending.load() & ~mask)) return;
+        std::lock_guard guard(*wait_gate);
+        pthread_cond_broadcast(wait_condition);
     }
 
     bool consume(unsigned sig, void* out) {
@@ -238,6 +251,27 @@ public:
         thread_local Arm64Signals inbox;
         return inbox;
     }
+
+    // Register before taking the wait gate and unregister after dropping it.
+    // No guest code (including nested signal handlers) runs in this scope.
+    class ConditionWait {
+        Arm64Signals& inbox = current();
+    public:
+        ConditionWait(std::mutex& gate, pthread_cond_t* condition) {
+            std::lock_guard lock(inbox.wait_mu);
+            inbox.wait_gate = &gate;
+            inbox.wait_condition = condition;
+        }
+        ConditionWait(const ConditionWait&) = delete;
+        ~ConditionWait() {
+            std::lock_guard lock(inbox.wait_mu);
+            inbox.wait_gate = nullptr;
+            inbox.wait_condition = nullptr;
+        }
+        bool interrupted() const {
+            return inbox.dispatch && (inbox.pending.load(std::memory_order_acquire) & ~inbox.mask);
+        }
+    };
     void attach(void* ctx, Dispatch fn, std::atomic<uint64_t>* hint = nullptr) {
         context = ctx;
         dispatch = fn;
@@ -274,7 +308,7 @@ public:
             }
             inbox->timers.push_back({info, last_overrun});
             inbox->publish_pending(inbox->pending.load(std::memory_order_relaxed) | (1ull << (info.signo - 1)));
-            inbox->cv.notify_one();
+            inbox->wake();
             return;
         }
     }
@@ -307,7 +341,7 @@ public:
         if (!action.handler) return ENOTSUP;
         it->second->ordinary |= 1ull << (sig - 1);
         it->second->publish_pending(it->second->pending.load(std::memory_order_relaxed) | (1ull << (sig-1)));
-        it->second->cv.notify_one();
+        it->second->wake();
         if (std::getenv("ARTLET_TRACE_SIGNALS"))
             std::fprintf(stderr, "[signal] queue %x to %lx tid=%d end_ns=%lld\n", sig, thread,
                          it->second->tid, static_cast<long long>(pal::host_monotonic_ns()));
@@ -353,7 +387,7 @@ public:
     }
 
     static int wait(Arm64Condition* condition, pthread_mutex_t* mutex) {
-        return wait_slices(condition, mutex, CLOCK_MONOTONIC, nullptr);
+        return wait_condition_impl(condition, mutex, CLOCK_MONOTONIC, nullptr);
     }
 
     static int timed_wait(Arm64Condition* condition, pthread_mutex_t* mutex, clockid_t clock,
@@ -361,39 +395,54 @@ public:
         if (!timeout || (clock != CLOCK_MONOTONIC && clock != CLOCK_REALTIME)) return EINVAL;
         const auto deadline = *timeout;
         if (deadline.tv_nsec < 0 || deadline.tv_nsec >= 1000000000L) return EINVAL;
-        return wait_slices(condition, mutex, clock, &deadline);
+        return wait_condition_impl(condition, mutex, clock, &deadline);
     }
 
 private:
     // A signal may wake a pthread condition waiter spuriously. Leave the
     // mutex unlocked while executing guest code, then return with it held.
-    // Keep the original absolute deadline across slices, including when a
-    // guest uses a far-future timeout in place of an indefinite wait.
-    static int wait_slices(Arm64Condition* condition, pthread_mutex_t* mutex, clockid_t clock,
-                           const timespec* deadline) {
-        auto& signals = current();
-        std::unique_lock lock(condition->gate);
-        int rc = pthread_mutex_unlock(mutex);
-        if (rc) return rc;
+    static int wait_condition_impl(Arm64Condition* condition, pthread_mutex_t* mutex, clockid_t clock,
+                                   const timespec* deadline) {
+        int rc;
+        {
+            ConditionWait site(condition->gate, &condition->cv);
+            std::unique_lock lock(condition->gate);
+            if (int error = pthread_mutex_unlock(mutex)) return error;
+            rc = wait_for_notification(condition, site, clock, deadline);
+        }
+        current().poll();
+        const int acquired = lock_mutex(mutex);
+        return acquired ? acquired : rc;
+    }
+
+    static int wait_for_notification(Arm64Condition* condition, const ConditionWait& site,
+                                     clockid_t clock, const timespec* deadline) {
+        int rc = 0;
         const uint64_t start_broadcasts = condition->broadcasts;
         ++condition->waiters;
-        for (;;) {
-            timespec now{};
-            clock_gettime(clock, &now);
-            timespec tick{now.tv_sec, now.tv_nsec + 20000000L};
-            if (tick.tv_nsec >= 1000000000L) { ++tick.tv_sec; tick.tv_nsec -= 1000000000L; }
-            const bool last = deadline && (deadline->tv_sec < tick.tv_sec ||
-                (deadline->tv_sec == tick.tv_sec && deadline->tv_nsec <= tick.tv_nsec));
-            if (last) tick = *deadline;
+        auto gate = condition->gate.native_handle();
+        while (!site.interrupted()) {
+            if (!deadline) {
+                rc = pthread_cond_wait(&condition->cv, gate);
+            } else {
 #ifdef __APPLE__
-            // Even an expired deadline must release and reacquire the mutex.
-            timespec relative{};
-            if (tick.tv_sec > now.tv_sec || (tick.tv_sec == now.tv_sec && tick.tv_nsec > now.tv_nsec))
-                relative.tv_nsec = (tick.tv_sec - now.tv_sec) * 1000000000L + tick.tv_nsec - now.tv_nsec;
-            rc = pthread_cond_timedwait_relative_np(&condition->cv, condition->gate.native_handle(), &relative);
+                timespec now{}, relative{};
+                clock_gettime(clock, &now);
+                // Bound distant absolute deadlines, including realtime clock changes.
+                const time_t limit = clock == CLOCK_REALTIME ? 1 : 3600;
+                if (deadline->tv_sec > now.tv_sec + limit) {
+                    relative.tv_sec = limit;
+                } else if (deadline->tv_sec > now.tv_sec ||
+                           (deadline->tv_sec == now.tv_sec && deadline->tv_nsec > now.tv_nsec)) {
+                    relative = {deadline->tv_sec - now.tv_sec, deadline->tv_nsec - now.tv_nsec};
+                    if (relative.tv_nsec < 0) { --relative.tv_sec; relative.tv_nsec += 1000000000L; }
+                }
+                rc = pthread_cond_timedwait_relative_np(&condition->cv, gate, &relative);
+                if (rc == ETIMEDOUT && deadline->tv_sec > now.tv_sec + limit) rc = 0;
 #else
-            rc = pthread_cond_clockwait(&condition->cv, condition->gate.native_handle(), clock, &tick);
+                rc = pthread_cond_clockwait(&condition->cv, gate, clock, deadline);
 #endif
+            }
             if (condition->broadcasts != start_broadcasts) {
                 rc = 0;
                 break;
@@ -403,20 +452,13 @@ private:
                 rc = 0;
                 break;
             }
-            if (rc != ETIMEDOUT || last) break;
-            if (signals.pending.load() & ~signals.mask) {
-                rc = 0;
-                break;
-            }
+            if (rc != 0) break;
         }
         --condition->waiters;
         if (condition->pending_signals > condition->waiters) {
             condition->pending_signals = condition->waiters;
         }
-        lock.unlock();
-        signals.poll();
-        const int acquired = lock_mutex(mutex);
-        return acquired ? acquired : rc;
+        return rc;
     }
 
 public:

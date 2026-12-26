@@ -365,7 +365,7 @@ static_assert(offsetof(BionicThread, tid) == 16 && offsetof(BionicThread, cached
 thread_local BionicThread guest_thread{};
 
 // Android's process-private WAIT / WAKE and their bitset variants. Test and enqueue under
-// the same address-sharded lock. A timeout slice is also a safe point for guest signals.
+// the same address-sharded lock. A targeted signal wakes the receiving waiter.
 int64_t futex(const uint64_t* args) {
     struct Waiter {
         uint32_t mask;
@@ -375,7 +375,7 @@ int64_t futex(const uint64_t* args) {
     constexpr size_t kFutexShards = 128;
     struct alignas(64) FutexShard {
         std::mutex mu;
-        std::unordered_map<uint64_t, std::list<Waiter>> queues;
+        std::unordered_map<uint64_t, std::list<Waiter*>> queues;
     };
     // Guest waiters can still be waking during host exit handlers. Their mutexes
     // and condition variables must remain valid for the lifetime of the process.
@@ -395,59 +395,56 @@ int64_t futex(const uint64_t* args) {
     h ^= h >> 33;
     FutexShard& shard = shards[h & (kFutexShards - 1)];
 
-    std::unique_lock lock(shard.mu);
     switch (op) {
         case 0: case 9: {
-            if (__atomic_load_n(reinterpret_cast<uint32_t*>(addr), __ATOMIC_SEQ_CST) != uint32_t(args[2]))
-                return -11;
-            using namespace std::chrono;
-            auto deadline = steady_clock::time_point::max();
-            if (args[3]) {
-                auto ts = *reinterpret_cast<const timespec*>(args[3]);
-                if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) return -EINVAL;
-                // WAIT_BITSET takes an absolute Linux clock time. Darwin's
-                // steady_clock epoch need not equal CLOCK_MONOTONIC.
-                auto now = steady_clock::now();
-                timespec base{};
-                if (op == 9) clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &base);
-                __int128 delta = (__int128(ts.tv_sec) - base.tv_sec) * 1000000000 +
-                                 ts.tv_nsec - base.tv_nsec;
-                if (delta <= 0) return -110;
-                if (delta < duration_cast<nanoseconds>(deadline - now).count())
-                    deadline = now + nanoseconds(int64_t(delta));
+            Waiter waiter{mask, {}};
+            {
+                Arm64Signals::ConditionWait site(shard.mu, waiter.cv.native_handle());
+                std::unique_lock lock(shard.mu);
+                if (__atomic_load_n(reinterpret_cast<uint32_t*>(addr), __ATOMIC_SEQ_CST) != uint32_t(args[2]))
+                    return -11;
+                using namespace std::chrono;
+                auto deadline = steady_clock::time_point::max();
+                if (args[3]) {
+                    auto ts = *reinterpret_cast<const timespec*>(args[3]);
+                    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) return -EINVAL;
+                    // WAIT_BITSET takes an absolute Linux clock time. Darwin's
+                    // steady_clock epoch need not equal CLOCK_MONOTONIC.
+                    auto now = steady_clock::now();
+                    timespec base{};
+                    if (op == 9) clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &base);
+                    __int128 delta = (__int128(ts.tv_sec) - base.tv_sec) * 1000000000 +
+                                     ts.tv_nsec - base.tv_nsec;
+                    if (delta <= 0) return -110;
+                    if (delta < duration_cast<nanoseconds>(deadline - now).count())
+                        deadline = now + nanoseconds(int64_t(delta));
+                }
+                auto& queue = shard.queues[addr];
+                auto it = queue.insert(queue.end(), &waiter);
+                auto ready = [&] { return waiter.ready || site.interrupted(); };
+                if (deadline == steady_clock::time_point::max())
+                    waiter.cv.wait(lock, ready);
+                else
+                    waiter.cv.wait_until(lock, deadline, ready);
+                // Rehashing does not invalidate references to mapped lists.
+                queue.erase(it);
+                if (queue.empty()) shard.queues.erase(addr);
+                if (waiter.ready) return 0;
+                if (!site.interrupted()) return -110;
             }
-            auto& queue = shard.queues[addr];
-            auto it = queue.emplace(queue.end());
-            it->mask = mask;
-            int status = 0;
-            while (!it->ready) {
-                auto now = steady_clock::now();
-                if (now >= deadline) { status = -110; break; }
-                it->cv.wait_until(lock, std::min(deadline, now + milliseconds(20)));
-                if (it->ready) break;
-                lock.unlock();
-                bool interrupted = Arm64Signals::current().poll();
-                lock.lock();
-                if (interrupted && !it->ready) { status = -EINTR; break; }
-            }
-            // Re-lookup map entry after unlock/relock in case rehashing occurred.
-            auto qit = shard.queues.find(addr);
-            if (qit != shard.queues.end()) {
-                qit->second.erase(it);
-                if (qit->second.empty()) shard.queues.erase(qit);
-            }
-            return status;
+            return Arm64Signals::current().poll() ? -EINTR : 0;
         }
         case 1: case 10: {
+            std::lock_guard lock(shard.mu);
             auto qit = shard.queues.find(addr);
             if (qit == shard.queues.end()) return 0;
             int count = 0;
-            for (auto& waiter : qit->second) {
+            for (auto* waiter : qit->second) {
                 if (count >= int(args[2])) break;
-                if (waiter.ready || !(waiter.mask & mask)) continue;
+                if (waiter->ready || !(waiter->mask & mask)) continue;
                 ++count;
-                waiter.ready = true;
-                waiter.cv.notify_one();
+                waiter->ready = true;
+                waiter->cv.notify_one();
             }
             return count;
         }

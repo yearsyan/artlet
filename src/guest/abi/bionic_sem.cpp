@@ -82,8 +82,9 @@ int futex_wait_clock_abs(std::atomic<uint32_t>* addr, uint32_t expected,
         }
     }
     {
+        Arm64Signals::ConditionWait site(queue.mutex, queue.changed.native_handle());
         std::unique_lock lock(queue.mutex);
-        if (addr->load(std::memory_order_acquire) == expected)
+        if (addr->load(std::memory_order_acquire) == expected && !site.interrupted())
             queue.changed.wait_for(lock, slice);
     }
     Arm64Signals::current().poll();
