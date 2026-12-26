@@ -161,6 +161,7 @@ public:
     void set_enabled(bool enabled);
     void shutdown();
     bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
+    void trace_gap(const char* phase, int64_t start_ns, int64_t end_ns) const;
 
     // Clears all sample rings and starts a fresh measurement window. Returns new generation.
     uint64_t reset();

@@ -451,6 +451,7 @@ int HostVsyncEngine::init(bool controlled) {
     const uint32_t div = compute_cadence_divisor_locked(init_num, init_den);
     timeline_.reset(init_num, init_den, div);
     child_update_ns_.store(0, std::memory_order_relaxed);
+    last_display_pulse_ns_ = 0;
     published_interval_ns_ = 0;
 
     timer_fd_ = pal::create_frame_timer();
@@ -632,6 +633,7 @@ void HostVsyncEngine::set_paused(bool paused) {
     std::lock_guard<std::mutex> lock(mu_);
     if (paused_ == paused) return;
     paused_ = paused;
+    last_display_pulse_ns_ = 0;
     if (paused_) {
         disarm_os_timer_locked();
         timeline_.cancel_arm();
@@ -652,6 +654,8 @@ void HostVsyncEngine::signal_external_display_pulse(const DisplayTimingSample& s
     const uint32_t div = compute_cadence_divisor_locked(sample.refresh_num, sample.refresh_den);
     int64_t rearm_ns = 0;
     const int64_t now_ns = pal::host_monotonic_ns();
+    FrameTelemetry::instance().trace_gap("display-link", last_display_pulse_ns_, now_ns);
+    last_display_pulse_ns_ = now_ns;
     bool need_rearm =
         timeline_.reconfigure_rate(sample.refresh_num, sample.refresh_den, div, now_ns, &rearm_ns);
     if (timeline_.apply_display_sample(sample, now_ns, &rearm_ns)) {

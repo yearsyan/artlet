@@ -230,6 +230,7 @@ private:
     uint32_t compute_cadence_divisor_locked(uint32_t num, uint32_t den) const;
     void publish_display_config_locked();
     int64_t published_interval_ns_ = 0;
+    int64_t last_display_pulse_ns_ = 0;
 
     mutable std::mutex mu_;
     std::atomic<bool> initialized_{false};

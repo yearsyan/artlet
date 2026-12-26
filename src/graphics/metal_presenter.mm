@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include "graphics/frame_telemetry.hpp"
 #include "graphics/metal_presenter.hpp"
 #include "graphics/resize_transition.hpp"
+#include "platform/pal.hpp"
 
 namespace artlet::gfx {
 namespace {
@@ -228,6 +230,15 @@ public:
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     }
 
+    id<CAMetalDrawable> next_drawable() {
+        auto& telemetry = FrameTelemetry::instance();
+        if (!telemetry.enabled()) return [layer nextDrawable];
+        const auto start = pal::host_monotonic_ns();
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        telemetry.trace_gap("nextDrawable", start, pal::host_monotonic_ns());
+        return drawable;
+    }
+
     bool finalize_and_capture(id<MTLCommandBuffer> commands,
                               id<CAMetalDrawable> drawable,
                               const std::shared_ptr<const MetalFrame>& lease,
@@ -291,7 +302,7 @@ public:
                 !SDL_GetRenderLogicalPresentationRect(renderer, &area) || area.w <= 0 || area.h <= 0) {
                 return false;
             }
-            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            id<CAMetalDrawable> drawable = next_drawable();
             if (!drawable) return false;
             id<MTLCommandBuffer> commands = [queue commandBuffer];
             if (!commands) return false;
@@ -499,7 +510,7 @@ public:
                             SDL_Surface** capture) override {
         @autoreleasepool {
             if (!has_resize_snapshot() || !frost_pipeline) return false;
-            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            id<CAMetalDrawable> drawable = next_drawable();
             if (!drawable) return false;
             const uint32_t dw = static_cast<uint32_t>(drawable.texture.width);
             const uint32_t dh = static_cast<uint32_t>(drawable.texture.height);

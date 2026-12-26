@@ -710,6 +710,7 @@ const char* Loader::peek_last_error() const {
 }
 
 std::string Loader::telemetry_json() {
+    startup::snapshot("telemetry");
     auto& rt = runtime();
     std::lock_guard lock(rt.mu);
     const auto stats = rt.engine.stats();

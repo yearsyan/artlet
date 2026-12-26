@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
@@ -415,11 +416,21 @@ void FrameTelemetry::record_sdl_wakeup(SdlWakeReason reason) {
     }
 }
 
+void FrameTelemetry::trace_gap(const char* phase, int64_t start_ns, int64_t end_ns) const {
+    if (start_ns <= 0 || end_ns - start_ns < 50'000'000 || !enabled()) return;
+    std::fprintf(stderr, "[Artlet][Frame] %s gap_us=%lld end_ns=%lld\n", phase,
+                 static_cast<long long>((end_ns - start_ns) / 1000), static_cast<long long>(end_ns));
+}
+
 void FrameTelemetry::record_sdl_present(const SdlPresentSample& in_sample) {
     if (!enabled()) return;
     std::lock_guard<std::mutex> lock(mu_);
 
     SdlPresentSample sample = in_sample;
+    if (sdl_ring_.count) {
+        const auto& prev = sdl_ring_.at_chronological(sdl_ring_.count - 1);
+        trace_gap("sdl-present", prev.present_return_ns, sample.present_return_ns);
+    }
     if (sample.frame_id > 0 && frame_ring_.count > 0) {
         const size_t lookback = std::min<size_t>(frame_ring_.count, 64);
         for (size_t k = 0; k < lookback; ++k) {
