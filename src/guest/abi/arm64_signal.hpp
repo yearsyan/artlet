@@ -125,8 +125,10 @@ inline int arm64_sigaction(unsigned sig, const Arm64Action* action, Arm64Action*
     return 0;
 }
 
+inline constexpr uint64_t arm64_sa_restart = 0x10000000;
+
 inline uint64_t arm64_signal(unsigned sig, uint64_t handler) {
-    const Arm64Action action{0x10000000, handler, 0, 0}; // SA_RESTART
+    const Arm64Action action{arm64_sa_restart, handler, 0, 0};
     Arm64Action old{};
     return arm64_sigaction(sig, &action, &old) ? UINT64_MAX : old.handler;
 }
@@ -168,10 +170,13 @@ class Arm64Signals {
     std::mutex wait_mu;
     std::mutex* wait_gate = nullptr;
     pthread_cond_t* wait_condition = nullptr;
+    uint64_t wait_signals_mask = 0;
     uint64_t mask = 0;
     using Dispatch = void (*)(void*, uintptr_t, unsigned, const void*, uint64_t);
     Dispatch dispatch = nullptr;
     void* context = nullptr;
+    inline static thread_local bool torn_down = false;
+    inline static thread_local Arm64Signals* late_inbox = nullptr;
 
     Arm64Signals() {
         auto& r = registry();
@@ -202,7 +207,7 @@ class Arm64Signals {
     void wake() {
         cv.notify_one();
         std::lock_guard pin(wait_mu);
-        if (!wait_gate || !(pending.load() & ~mask)) return;
+        if (!wait_gate || !(pending.load(std::memory_order_relaxed) & wait_signals_mask)) return;
         std::lock_guard guard(*wait_gate);
         pthread_cond_broadcast(wait_condition);
     }
@@ -234,15 +239,34 @@ class Arm64Signals {
 
 public:
     ~Arm64Signals() {
+        torn_down = true;
         auto& r = registry();
         std::lock_guard guard(r.mu);
         publish_pending(0);
         r.threads.erase(id);
     }
     static Arm64Signals& current() {
+        if (late_inbox) return *late_inbox;
         thread_local Arm64Signals inbox;
         return inbox;
     }
+
+    // A guest pthread key destructor can re-enter the translator after C++
+    // TLS teardown. Keep an inbox for the outermost such call, including
+    // nested signal handlers, and unregister it when the call unwinds.
+    class GuestEntry {
+        std::unique_ptr<Arm64Signals> temporary;
+    public:
+        GuestEntry() {
+            if (torn_down && !late_inbox) {
+                temporary.reset(new Arm64Signals);
+                late_inbox = temporary.get();
+            }
+        }
+        ~GuestEntry() {
+            if (temporary) late_inbox = nullptr;
+        }
+    };
 
     // Register before taking the wait gate and unregister after dropping it.
     // No guest code (including nested signal handlers) runs in this scope.
@@ -253,6 +277,9 @@ public:
             std::lock_guard lock(inbox.wait_mu);
             inbox.wait_gate = &gate;
             inbox.wait_condition = condition;
+            // The sender only reads the published wait state. The live
+            // signal mask belongs to the thread running the handler.
+            inbox.wait_signals_mask = inbox.dispatch ? ~inbox.mask : 0;
         }
         ConditionWait(const ConditionWait&) = delete;
         ~ConditionWait() {
@@ -261,7 +288,7 @@ public:
             inbox.wait_condition = nullptr;
         }
         bool interrupted() const {
-            return inbox.dispatch && (inbox.pending.load(std::memory_order_acquire) & ~inbox.mask);
+            return inbox.pending.load(std::memory_order_acquire) & inbox.wait_signals_mask;
         }
     };
     void attach(void* ctx, Dispatch fn, std::atomic<uint64_t>* hint = nullptr) {
@@ -429,7 +456,12 @@ private:
                     if (relative.tv_nsec < 0) { --relative.tv_sec; relative.tv_nsec += 1000000000L; }
                 }
                 rc = pthread_cond_timedwait_relative_np(&condition->cv, gate, &relative);
-                if (rc == ETIMEDOUT && deadline->tv_sec > now.tv_sec + limit) continue;
+                if (rc == ETIMEDOUT && deadline->tv_sec > now.tv_sec + limit) {
+                    // A notifier can take the gate between expiry of this
+                    // internal slice and our reacquire. Do not sleep through it.
+                    if (condition->notifications != start) return 0;
+                    continue;
+                }
 #else
                 rc = pthread_cond_clockwait(&condition->cv, gate, clock, deadline);
 #endif
@@ -441,8 +473,7 @@ private:
         return 0;
     }
 
-public:
-    bool poll() {
+    bool dispatch_one(bool restartable) {
         auto ready = pending.load(std::memory_order_acquire) & ~mask;
         if (!ready || !dispatch) return false;
         unsigned sig = std::countr_zero(ready) + 1;
@@ -462,8 +493,15 @@ public:
         dispatch(context, action.handler, sig, (action.flags & 4) ? &info : nullptr, previous);
         errno = saved;
         mask = previous;
-        return true;
+        return !restartable || !(action.flags & arm64_sa_restart);
     }
+
+public:
+    bool poll() { return dispatch_one(false); }
+
+    // Linux uses ERESTARTSYS for untimed futex waits. Timed waits use
+    // ERESTART_RESTARTBLOCK and report EINTR after a caught signal.
+    bool interrupt_futex(bool timed) { return dispatch_one(!timed); }
 
     void suspend(uint64_t temporary) {
         auto previous = mask;

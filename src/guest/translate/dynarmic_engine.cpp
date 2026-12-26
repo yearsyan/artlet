@@ -581,6 +581,7 @@ void GuestThreadContext::restore_registers(const A64Registers& r) {
 }
 
 void GuestThreadContext::invoke_guest(uint64_t guest_pc, Aapcs64CallFrame& frame) {
+    Arm64Signals::GuestEntry signal_entry;
     Arm64Signals::current().attach(this, [](void* ctx, uintptr_t handler, unsigned sig,
                                             const void* info, uint64_t mask) {
         auto* thread = static_cast<GuestThreadContext*>(ctx);

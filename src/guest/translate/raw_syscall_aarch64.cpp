@@ -529,7 +529,7 @@ void handle_aarch64_raw_syscall(GuestThreadContext& ctx) {
                     ret = linux_ret(::syscall(SYS_futex, reinterpret_cast<void*>(strip_a64_tbi(a0)),
                                               flags, uint32_t(a2), &tick, nullptr, bits));
                     if (ret != -ETIMEDOUT || last) break;
-                    if (Arm64Signals::current().poll()) {
+                    if (Arm64Signals::current().interrupt_futex(a3 != 0)) {
                         ret = -EINTR;
                         break;
                     }

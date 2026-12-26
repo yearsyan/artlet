@@ -1313,7 +1313,10 @@ void AArch64AbiRegistry::register_all() {
                     }
                     rc = timed(sem, &until);
                     if (!rc || errno != ETIMEDOUT) break;
-                    Arm64Signals::current().poll();
+                    if (Arm64Signals::current().interrupt_futex(false)) {
+                        errno = EINTR;
+                        break;
+                    }
                 }
                 ctx.set_reg(0, rc);
             });

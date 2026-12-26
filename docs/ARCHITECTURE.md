@@ -104,7 +104,9 @@ Artlet executes unmodified Android `.so` libraries in-process through an Android
 Both ARM64 backends queue guest signals in per-thread inboxes. A signal can
 wake a translated sleep or pthread condition wait. The Darwin rewriter also
 registers private futex and semaphore waits. The recipient releases the wait
-gate before running a guest handler. Relative sleeps report the time left at
+gate before running a guest handler. An untimed futex wait rechecks the
+guest word after a handler with `SA_RESTART`. A caught signal interrupts a
+timed futex wait with `EINTR`. Relative sleeps report the time left at
 interruption, excluding any time spent in the handler. Host `poll` calls still
 check for guest signals in slices of up to 20 ms.
 

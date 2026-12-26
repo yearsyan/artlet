@@ -87,7 +87,10 @@ int futex_wait_clock_abs(std::atomic<uint32_t>* addr, uint32_t expected,
         if (addr->load(std::memory_order_acquire) == expected && !site.interrupted())
             queue.changed.wait_for(lock, slice);
     }
-    Arm64Signals::current().poll();
+    if (Arm64Signals::current().interrupt_futex(deadline != nullptr)) {
+        errno = EINTR;
+        return -1;
+    }
     return 0;
 }
 

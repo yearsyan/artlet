@@ -397,42 +397,57 @@ int64_t futex(const uint64_t* args) {
 
     switch (op) {
         case 0: case 9: {
+            using namespace std::chrono;
+            const uint32_t expected = uint32_t(args[2]);
+            const bool timed = args[3] != 0;
+            const auto now = [realtime]() {
+                timespec ts{};
+                clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &ts);
+                return __int128(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+            };
+            __int128 deadline = 0;
+            if (timed) {
+                timespec ts{};
+                if (!session::copy_from_guest(&ts, reinterpret_cast<const void*>(args[3]), sizeof(ts)))
+                    return -EFAULT;
+                if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1'000'000'000) return -EINVAL;
+                deadline = __int128(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+                if (op == 0) deadline += now();  // Only FUTEX_WAIT is relative.
+            }
             Waiter waiter{mask, {}};
-            {
+            do {
                 Arm64Signals::ConditionWait site(shard.mu, waiter.cv.native_handle());
                 std::unique_lock lock(shard.mu);
-                if (__atomic_load_n(reinterpret_cast<uint32_t*>(addr), __ATOMIC_SEQ_CST) != uint32_t(args[2]))
+                if (__atomic_load_n(reinterpret_cast<uint32_t*>(addr), __ATOMIC_SEQ_CST) != expected)
                     return -11;
-                using namespace std::chrono;
-                auto deadline = steady_clock::time_point::max();
-                if (args[3]) {
-                    auto ts = *reinterpret_cast<const timespec*>(args[3]);
-                    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) return -EINVAL;
-                    // WAIT_BITSET takes an absolute Linux clock time. Darwin's
-                    // steady_clock epoch need not equal CLOCK_MONOTONIC.
-                    auto now = steady_clock::now();
-                    timespec base{};
-                    if (op == 9) clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &base);
-                    __int128 delta = (__int128(ts.tv_sec) - base.tv_sec) * 1000000000 +
-                                     ts.tv_nsec - base.tv_nsec;
-                    if (delta <= 0) return -110;
-                    if (delta < duration_cast<nanoseconds>(deadline - now).count())
-                        deadline = now + nanoseconds(int64_t(delta));
-                }
                 auto& queue = shard.queues[addr];
                 auto it = queue.insert(queue.end(), &waiter);
                 auto ready = [&] { return waiter.ready || site.interrupted(); };
-                if (deadline == steady_clock::time_point::max())
+                bool expired = false;
+                if (!timed) {
                     waiter.cv.wait(lock, ready);
-                else
-                    waiter.cv.wait_until(lock, deadline, ready);
+                } else {
+                    // Stay queued across clock rechecks. A cancelled timer or
+                    // a restarted wait must never extend the original deadline.
+                    const int64_t limit = (realtime ? 1LL : 3600LL) * 1'000'000'000;
+                    while (!ready()) {
+                        const auto left = deadline - now();
+                        if (left <= 0) {
+                            expired = true;
+                            break;
+                        }
+                        waiter.cv.wait_for(lock, nanoseconds(left > limit ? limit : int64_t(left)));
+                    }
+                }
                 // Rehashing does not invalidate references to mapped lists.
                 queue.erase(it);
                 if (queue.empty()) shard.queues.erase(addr);
                 if (waiter.ready) return 0;
-                if (!site.interrupted()) return -110;
-            }
-            return Arm64Signals::current().poll() ? -EINTR : 0;
+                if (expired) return -110;
+                // Unpublish the stack waiter and release the shard before
+                // running a handler, which can itself wait on this address.
+            } while (!Arm64Signals::current().interrupt_futex(timed));
+            return -EINTR;
         }
         case 1: case 10: {
             std::lock_guard lock(shard.mu);
@@ -1773,6 +1788,7 @@ bool Rewriter::invoke(uintptr_t pc, const Arguments& args, Result* result, std::
         error = "invalid AArch64 argument frame";
         return false;
     }
+    Arm64Signals::GuestEntry signal_entry;
     // A TLS destructor or other callback can itself be an imported
     // function pointer. Import tokens have no corresponding ELF code.
     if (const Import* fn = impl_->imports.find(pc)) {
