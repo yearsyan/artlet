@@ -7,6 +7,7 @@
 #include "guest/translate/aapcs64.hpp"
 #include "guest/abi/arm64_signal.hpp"
 #include "guest/abi/guest_process.hpp"
+#include "platform/pal.hpp"
 #include "platform/startup_trace.hpp"
 #include "guest/abi/bionic_system.hpp"
 
@@ -1112,11 +1113,11 @@ struct Rewriter::Impl {
         auto& scratch = slot.scratch;
         scratch.clear();
         const bool trace_startup = startup::enabled();
-        const auto begin = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+        const auto begin = trace_startup ? pal::host_monotonic_ns() : 0;
         size_t guest_bytes = 0;
         if (!slot.decoder->translate(pc, bytes, scratch, error, uintptr_t(targets), &guest_bytes,
                                      g_thread_slot)) return nullptr;
-        const auto decoded = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+        const auto decoded = trace_startup ? pal::host_monotonic_ns() : 0;
         uint32_t* entry = nullptr;
         {
             std::lock_guard lock(mu);
@@ -1129,7 +1130,7 @@ struct Rewriter::Impl {
             } else {
                 // Keep publication timing comparable with serialized lookup.
                 // Time spent waiting to enter the writer is not arena work.
-                const auto publishing = trace_startup ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+                const auto publishing = trace_startup ? pal::host_monotonic_ns() : 0;
                 entry = arena.publish(scratch, error);
                 if (!entry) return nullptr;
                 const size_t host_bytes = scratch.size() * sizeof(uint32_t);
@@ -1144,7 +1145,7 @@ struct Rewriter::Impl {
                 code_gen.fetch_add(1, std::memory_order_release);
                 head.store(node.get(), std::memory_order_release);
                 if (trace_startup) {
-                    startup::record_block(pc, decoded - begin, clock_gettime_nsec_np(CLOCK_MONOTONIC) - publishing);
+                    startup::record_block(pc, decoded - begin, pal::host_monotonic_ns() - publishing);
                 }
                 static const bool trace = std::getenv("ARTLET_TRACE_BLOCKS") != nullptr;
                 if (trace) std::fprintf(stderr, "[block] %p %llx %zu\n", static_cast<void*>(entry), uint64_t(pc), scratch.size());
