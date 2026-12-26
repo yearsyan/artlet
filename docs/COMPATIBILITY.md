@@ -168,6 +168,21 @@ unadvertised.
   `vk_require_astc=true`. Artlet leaves the driver setting unchanged.
 - Apple Silicon loads `libMoltenVK.dylib` directly. The Homebrew installation
   (`brew install molten-vk`) is supported. The loader and driver are optional for GLES apps.
+  With `VK_EXT_layer_settings`, Artlet requests concurrent Metal compilation and
+  LZ4 compression of retained MSL for its own instances. Explicit
+  `MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION` and
+  `MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM` values take precedence.
+  A serialized MoltenVK cache can require Metal library compilation on import.
+  Pipeline creation remains synchronous.
+- Guest cache imports are synchronous by default. On macOS,
+  `ARTLET_VULKAN_ASYNC_CACHE=1` allows one ordinary cache per device larger
+  than 32 MiB and up to 512 MiB to import in the background. The header must
+  match the GPU and driver UUID. Artlet copies the input before returning
+  and uses a live driver cache while loading a second cache. The driver
+  merges the latter into the live cache under exclusive access. Export,
+  explicit merge and teardown wait for completion. A cold import can increase
+  peak memory and cause additional compilation on first use. Check
+  `ARTLET_TRACE_VULKAN=1` for import, merge and export timings.
 - `--renderer` selects the Android UI renderer. `ARTLET_ANGLE_BACKEND` selects the
   macOS guest GLES backend. Neither setting forces an APK to use Vulkan.
 - FIFO swapchains support 2–4 single-layer RGBA8 or BGRA8 images. The GPU
