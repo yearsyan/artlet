@@ -60,6 +60,8 @@ struct HostSurfaceRegistry::ChildSurfaceEntry {
     uint64_t owner_id = 0;
     int32_t default_width = 1;
     int32_t default_height = 1;
+    int32_t user_width = 0;
+    int32_t user_height = 0;
     int32_t hal_format = 0x22;
     int32_t dataspace = 0;
     uint64_t usage = 0x800;
@@ -561,6 +563,25 @@ bool HostSurfaceRegistry::get_consumer_size(const void* native_window,
     if (it == child_surfaces_.end() || !it->second) return false;
     if (out_w) *out_w = it->second->default_width;
     if (out_h) *out_h = it->second->default_height;
+    return true;
+}
+
+void HostSurfaceRegistry::set_user_dimensions(uint64_t surface_id, int32_t width, int32_t height) {
+    std::lock_guard lock(mu_);
+    auto it = child_surfaces_.find(surface_id);
+    if (it == child_surfaces_.end() || !it->second) return;
+    it->second->user_width = width;
+    it->second->user_height = height;
+}
+
+bool HostSurfaceRegistry::get_default_buffer_size(uint64_t surface_id,
+                                                  int32_t& width, int32_t& height) const {
+    std::lock_guard lock(mu_);
+    auto it = child_surfaces_.find(surface_id);
+    if (it == child_surfaces_.end() || !it->second) return false;
+    const auto& entry = *it->second;
+    width = entry.user_width ? entry.user_width : entry.default_width;
+    height = entry.user_height ? entry.user_height : entry.default_height;
     return true;
 }
 

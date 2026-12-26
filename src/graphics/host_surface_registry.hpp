@@ -176,6 +176,9 @@ public:
     bool replace_producer(uint64_t id, const void* expected, const void* next);
     // BufferQueue consumer size, independent of the producer's requested buffers.
     bool get_consumer_size(const void* native_window, int32_t* out_w, int32_t* out_h) const;
+    // NATIVE_WINDOW_DEFAULT_WIDTH/HEIGHT include a user override until reset to 0x0.
+    void set_user_dimensions(uint64_t surface_id, int32_t width, int32_t height);
+    bool get_default_buffer_size(uint64_t surface_id, int32_t& width, int32_t& height) const;
     bool get_surface_size(uint64_t surface_id, int32_t* out_w, int32_t* out_h) const;
     bool is_surface_valid(uint64_t surface_id) const;
     void* create_java_surface(void* jni_env, uint64_t surface_id) const;

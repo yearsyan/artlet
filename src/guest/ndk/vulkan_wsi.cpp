@@ -41,7 +41,7 @@ struct Surface {
         auto& registry = gfx::HostSurfaceRegistry::instance();
         int32_t w = 0, h = 0;
         if (!registry.is_surface_valid(id) ||
-            (!registry.get_consumer_size(window, &w, &h) &&
+            (!registry.get_default_buffer_size(id, w, h) &&
              !registry.get_surface_size(id, &w, &h)) ||
             w <= 0 || h <= 0)
             return false;
@@ -724,11 +724,13 @@ VkResult vkCreateSwapchainKHR(VkDevice device,
                  props.deviceName, extent.width, extent.height, info->minImageCount,
                  static_cast<unsigned long long>(surface->id));
     if (trace_vulkan()) {
-        int32_t width = 0, height = 0;
-        gfx::HostSurfaceRegistry::instance().get_surface_size(surface->id, &width, &height);
-        std::fprintf(stderr, "[Artlet][Vulkan] window=%dx%d consumer=%ux%u swapchain=%ux%u\n",
-                     width, height, caps.currentExtent.width, caps.currentExtent.height,
-                     extent.width, extent.height);
+        auto& registry = gfx::HostSurfaceRegistry::instance();
+        int32_t width = 0, height = 0, cw = 0, ch = 0;
+        registry.get_surface_size(surface->id, &width, &height);
+        registry.get_consumer_size(surface->window, &cw, &ch);
+        std::fprintf(stderr, "[Artlet][Vulkan] window=%dx%d consumer=%dx%d swapchain=%ux%u "
+                     "currentExtent=%ux%u\n", width, height, cw, ch, extent.width, extent.height,
+                     caps.currentExtent.width, caps.currentExtent.height);
     }
     return VK_SUCCESS;
 }
