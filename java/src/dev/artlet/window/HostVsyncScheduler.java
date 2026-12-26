@@ -51,6 +51,7 @@ public final class HostVsyncScheduler {
     private static volatile long sClockOffsetNs = 0L;
 
     private static FileDescriptor sWakeFdObj;
+    private static FileDescriptor sVulkanWakeFd;
     private static MessageQueue sWakeQueue;
 
     // Active pulse metadata exposed to HostViewRoot & HostHardwareRenderer for the current frame.
@@ -278,6 +279,7 @@ public final class HostVsyncScheduler {
 
     public static void shutdown() {
         FileDescriptor wakeFd;
+        FileDescriptor vulkanWakeFd;
         MessageQueue wakeQueue;
         boolean wasNative;
         Handler asyncH;
@@ -291,6 +293,8 @@ public final class HostVsyncScheduler {
             }
             sReceivers.clear();
             wakeFd = sWakeFdObj;
+            vulkanWakeFd = sVulkanWakeFd;
+            sVulkanWakeFd = null;
             wakeQueue = sWakeQueue;
             sWakeFdObj = null;
             sWakeQueue = null;
@@ -304,6 +308,16 @@ public final class HostVsyncScheduler {
             asyncH.removeCallbacksAndMessages(FALLBACK_MSG_TOKEN);
         }
         // Remove the FD listener from MessageQueue BEFORE closing the native FD in C++.
+        if (wakeQueue != null && vulkanWakeFd != null) {
+            try {
+                wakeQueue.removeOnFileDescriptorEventListener(vulkanWakeFd);
+            } catch (RuntimeException ignored) {
+                // The Looper may already have quit.
+            } finally {
+                clearRawFd(vulkanWakeFd);
+                NativeBridge.nativeVulkanWakeFd(false);
+            }
+        }
         if (wakeQueue != null && wakeFd != null) {
             try {
                 wakeQueue.removeOnFileDescriptorEventListener(wakeFd);
@@ -677,6 +691,7 @@ public final class HostVsyncScheduler {
                 sWakeFdObj = fdObj;
                 sWakeQueue = queue;
                 sNativeEngineAttached = true;
+                if (!controlled && !sShutdown) attachVulkanWakeFd(queue);
                 if (!sShutdown && !sControlledClock && !sPaused && hasAnyPendingLocked()) {
                     armTimerLocked();
                 }
@@ -688,6 +703,28 @@ public final class HostVsyncScheduler {
             } catch (Throwable ignored) {
                 // Best-effort cleanup.
             }
+        }
+    }
+
+    private static void attachVulkanWakeFd(MessageQueue queue) {
+        int fd = -1;
+        FileDescriptor wake = null;
+        try {
+            fd = NativeBridge.nativeVulkanWakeFd(true);
+            if (fd < 0) return;
+            wake = wrapRawFd(fd);
+            queue.addOnFileDescriptorEventListener(wake,
+                    MessageQueue.OnFileDescriptorEventListener.EVENT_INPUT, (f, events) -> {
+                        if (sShutdown) return 0;
+                        long root = NativeBridge.nativeConsumeVulkanFrame();
+                        if (root >= 0) HostViewRoot.onVulkanFrame(root);
+                        return MessageQueue.OnFileDescriptorEventListener.EVENT_INPUT;
+                    });
+            sVulkanWakeFd = wake;
+        } catch (Exception | LinkageError e) {
+            // Older CLIs and Loopers without FD support use the JNI callback.
+            if (wake != null) clearRawFd(wake);
+            if (fd >= 0) NativeBridge.nativeVulkanWakeFd(false);
         }
     }
 

@@ -191,9 +191,11 @@ bool HostSurfaceRegistry::has_hwui_ops() const {
     return hwui_ops_.create_host_surface != nullptr;
 }
 
-void HostSurfaceRegistry::set_scene_invalidation_hook(SceneInvalidationHook hook, void* userdata) {
+void HostSurfaceRegistry::set_scene_invalidation_hook(SceneInvalidationHook hook, void* userdata,
+                                                      SceneInvalidationHook vulkan_hook) {
     std::lock_guard<std::mutex> lock(mu_);
     scene_hook_ = hook;
+    vulkan_hook_ = vulkan_hook;
     scene_hook_userdata_ = userdata;
 }
 
@@ -396,7 +398,8 @@ bool HostSurfaceRegistry::publish_snapshot(uint64_t surface_id, std::shared_ptr<
                     root_sc_id = find_root_sc_locked(bit->second->sc_id);
                 }
             }
-            scene_hook = scene_hook_;
+            scene_hook = producer == BufferProducer::Vulkan && snap->hardware_buffer && vulkan_hook_
+                             ? vulkan_hook_ : scene_hook_;
             scene_ud = scene_hook_userdata_;
         }
     }
@@ -1734,6 +1737,7 @@ void HostSurfaceRegistry::reset_for_teardown() {
         surface_controls_.clear();
         native_ptr_to_surface_id_.clear();
         scene_hook_ = nullptr;
+        vulkan_hook_ = nullptr;
         scene_hook_userdata_ = nullptr;
     }
     for (uint64_t sid : surface_ids) {

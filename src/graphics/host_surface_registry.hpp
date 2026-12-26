@@ -155,7 +155,8 @@ public:
     void clear_hwui_ops();
     bool has_hwui_ops() const;
 
-    void set_scene_invalidation_hook(SceneInvalidationHook hook, void* userdata);
+    void set_scene_invalidation_hook(SceneInvalidationHook hook, void* userdata,
+                                     SceneInvalidationHook vulkan_hook = nullptr);
     void notify_scene_invalidated(uint64_t root_sc_id, uint64_t surface_id);
 
     // ---- Low-level Child Surface (backed by real ArtletHostSurface / ANativeWindow) ----
@@ -309,6 +310,7 @@ private:
     std::unordered_map<uint64_t, const void*> producers_;
     HwuiSurfaceOps hwui_ops_{};
     SceneInvalidationHook scene_hook_ = nullptr;
+    SceneInvalidationHook vulkan_hook_ = nullptr;
     void* scene_hook_userdata_ = nullptr;
 
     uint64_t next_sc_id_ = 100;

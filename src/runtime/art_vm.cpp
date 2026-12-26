@@ -598,6 +598,20 @@ bool ArtRuntimeBackend::init_vm_and_host_runtime(const std::filesystem::path& fr
         }
     }
 
+#if defined(__APPLE__)
+    // SemiSpace stops all mutators on allocation failure. Give the stock
+    // Darwin heap more allocation headroom between copies without changing
+    // its maximum, collector, initial commitment or custom pack policies.
+    const auto& args = manifest_.extra_vm_args;
+    if (std::find(args.begin(), args.end(), "-Xgc:SS") != args.end() &&
+        std::find(args.begin(), args.end(), "-Xmx256m") != args.end() &&
+        std::none_of(args.begin(), args.end(), [](std::string_view arg) {
+            return arg.starts_with("-XX:Heap") || arg.starts_with("-XX:ForegroundHeapGrowthMultiplier");
+        })) {
+        opt_strings.emplace_back("-XX:HeapMinFree=48m");
+        opt_strings.emplace_back("-XX:HeapMaxFree=64m");
+    }
+#endif
     const char* trace_art = std::getenv("ARTLET_TRACE_ART_STARTUP");
     if (startup::enabled() && trace_art && std::string_view(trace_art) == "1") {
         opt_strings.emplace_back("-verbose:startup");
