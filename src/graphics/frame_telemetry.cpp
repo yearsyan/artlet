@@ -243,6 +243,17 @@ void FrameTelemetry::set_sdl_info(const std::string& video_driver,
 void FrameTelemetry::record_vsync(const VsyncSample& sample) {
     if (!enabled()) return;
     std::lock_guard<std::mutex> lock(mu_);
+    // A late traversal can join a pulse already sent to the render Looper.
+    // Preserve the original dispatch time and count the display pulse once.
+    if (sample.vsync_id && vsync_ring_.count) {
+        auto& last = vsync_ring_.at_chronological(vsync_ring_.count - 1);
+        if (last.vsync_id == sample.vsync_id && last.generation == sample.generation &&
+            last.scheduled_ns == sample.scheduled_ns) {
+            last.receiver_count += sample.receiver_count;
+            ++vsync_late_latches_total_;
+            return;
+        }
+    }
     vsync_ring_.push(sample);
     if (!(sample.flags & kVsyncFlagPumpedSync) && sample.scheduled_ns > 0 &&
         sample.request_ns >= sample.scheduled_ns) {

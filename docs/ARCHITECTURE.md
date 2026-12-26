@@ -151,6 +151,14 @@ pulse must have been delivered in real time, and at least half
 of a period must have elapsed since that wake. The original display
 timestamps and deadlines stay on the same refresh grid.
 
+On macOS, a Vulkan buffer can wake the main Looper through a file
+descriptor without entering Java on the presentation thread. A render
+Looper may already have received the current pulse when the buffer
+arrives. A traversal requested by this wake can join that pulse within
+the first quarter of the period if its receiver last ran on the preceding
+real-time pulse. The receiver still goes through Choreographer. Telemetry
+counts one display pulse and includes both receivers.
+
 Ordinary requests target the next future pulse. Idle gaps, synchronous
 pumps, pause and refresh rate changes do not trigger catch-up delivery.
 
