@@ -2,6 +2,7 @@
 #include "agent/ui_selector.hpp"
 #include "platform/app_paths.hpp"
 #include "platform/documents.hpp"
+#include "runtime/camera/camera_ingest.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1691,6 +1692,10 @@ RpcResponse ControlServer::dispatch(const json::Value& req) {
         res["reloaded"] = true;
         res["summary"] = summary;
         return {make_ok(id, json::Value(std::move(res))), -1};
+    }
+
+    if (method == "camera_status") {
+        return {make_ok(id, runtime::art::camera::CameraIngestService::instance().status_json()), -1};
     }
 
     if (method == "resize") {

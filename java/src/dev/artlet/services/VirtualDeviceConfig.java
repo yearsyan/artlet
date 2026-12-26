@@ -386,6 +386,11 @@ public final class VirtualDeviceConfig {
                     front ? 270 : 90, 30);
         }
 
+        static CameraEntry defaultSlot(int numericId, boolean front, boolean defaultEnabled) {
+            return new CameraEntry(numericId, front, defaultEnabled, false, 1280,
+                    defaultEnabled ? 720 : 960, front ? 270 : 90, 30);
+        }
+
         public boolean geometryEquals(CameraEntry other) {
             return other != null
                     && this.enabled == other.enabled
@@ -411,6 +416,13 @@ public final class VirtualDeviceConfig {
             return new CamerasConfig(
                     CameraEntry.disabled(0, false),
                     CameraEntry.disabled(1, true),
+                    0L);
+        }
+
+        static CamerasConfig defaultForMask(int defaultMask) {
+            return new CamerasConfig(
+                    CameraEntry.defaultSlot(0, false, (defaultMask & 1) != 0),
+                    CameraEntry.defaultSlot(1, true, (defaultMask & 2) != 0),
                     0L);
         }
 
@@ -462,6 +474,10 @@ public final class VirtualDeviceConfig {
         }
 
         static Snapshot defaults() {
+            return defaultsWithCameras(CamerasConfig.emptyDefault());
+        }
+
+        static Snapshot defaultsWithCameras(CamerasConfig cameras) {
             return new Snapshot(
                     "",
                     new DeviceIdentity("", "", "", "", "", "", ""),
@@ -469,7 +485,7 @@ public final class VirtualDeviceConfig {
                     WifiConfig.emptyDefault(),
                     LocationConfig.emptyDefault(),
                     BluetoothConfig.emptyDefault(),
-                    CamerasConfig.emptyDefault(),
+                    cameras != null ? cameras : CamerasConfig.emptyDefault(),
                     new JSONObject());
         }
     }
@@ -603,9 +619,10 @@ public final class VirtualDeviceConfig {
     }
 
     private static Snapshot loadFromDisk(File dataDir, boolean strictCamera) {
+        final int defaultCamMask = parseDefaultCameraMask();
         File file = resolveConfigFile(dataDir);
         if (file == null || !file.isFile()) {
-            return Snapshot.defaults();
+            return Snapshot.defaultsWithCameras(CamerasConfig.defaultForMask(defaultCamMask));
         }
         try {
             String raw = readUtf8(file);
@@ -621,34 +638,46 @@ public final class VirtualDeviceConfig {
             WifiConfig wifi = parseWifi(root.optJSONObject("wifi"));
             LocationConfig loc = parseLocation(root.optJSONObject("location"));
             BluetoothConfig bt = parseBluetooth(root.optJSONObject("bluetooth"));
-            CamerasConfig cams = parseCameras(root.optJSONObject("cameras"), strictCamera);
+            CamerasConfig cams = parseCameras(root.optJSONObject("cameras"), defaultCamMask, strictCamera);
             return new Snapshot(file.getAbsolutePath(), dev, disp, wifi, loc, bt, cams, root);
         } catch (Throwable t) {
             if (strictCamera) {
                 throw new IllegalStateException("Failed to parse " + file + ": " + t.getMessage(), t);
             }
             System.err.println("[Artlet][DeviceConfig] Failed to parse " + file + ": " + t);
-            return Snapshot.defaults();
+            return Snapshot.defaultsWithCameras(CamerasConfig.defaultForMask(defaultCamMask));
         }
     }
 
-    private static CamerasConfig parseCameras(JSONObject obj, boolean strict) {
+    private static int parseDefaultCameraMask() {
+        String raw = System.getenv("ARTLET_CAMERA_DEFAULT_SLOTS");
+        if (raw == null) return 0;
+        String s = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("back".equals(s)) return 1;
+        if ("front".equals(s)) return 2;
+        if ("both".equals(s)) return 3;
+        return 0;
+    }
+
+    private static CamerasConfig parseCameras(JSONObject obj, int defaultMask, boolean strict) {
         if (obj == null) {
-            return CamerasConfig.emptyDefault();
+            return CamerasConfig.defaultForMask(defaultMask);
         }
-        CameraEntry back = parseCameraEntry(obj.optJSONObject("back"), 0, false, strict);
-        CameraEntry front = parseCameraEntry(obj.optJSONObject("front"), 1, true, strict);
+        CameraEntry back = parseCameraEntry(obj.optJSONObject("back"), 0, false, (defaultMask & 1) != 0, strict);
+        CameraEntry front = parseCameraEntry(obj.optJSONObject("front"), 1, true, (defaultMask & 2) != 0, strict);
         return new CamerasConfig(back, front, sCameraGeneration.incrementAndGet());
     }
 
-    private static CameraEntry parseCameraEntry(JSONObject obj, int numericId, boolean front, boolean strict) {
+    private static CameraEntry parseCameraEntry(JSONObject obj, int numericId, boolean front,
+                                                boolean defaultEnabled, boolean strict) {
         if (obj == null) {
-            return CameraEntry.disabled(numericId, front);
+            return CameraEntry.defaultSlot(numericId, front, defaultEnabled);
         }
-        boolean enabled = obj.optBoolean("enabled", false);
+        boolean enabled = obj.has("enabled") ? obj.optBoolean("enabled", false) : defaultEnabled;
         int defaultOri = front ? 270 : 90;
+        int defaultH = defaultEnabled ? 720 : 960;
         int width = obj.optInt("width", 1280);
-        int height = obj.optInt("height", 960);
+        int height = obj.optInt("height", defaultH);
         int orientation = obj.optInt("orientation", defaultOri);
         int fps = obj.optInt("fps", 30);
 
@@ -658,7 +687,7 @@ public final class VirtualDeviceConfig {
         }
         if (height < 480 || height > 2160 || (height & 1) != 0) {
             if (strict) throw new IllegalArgumentException("camera height out of range: " + height);
-            height = 960;
+            height = defaultH;
         }
         if (orientation != 0 && orientation != 90 && orientation != 180 && orientation != 270) {
             if (strict) throw new IllegalArgumentException("camera orientation invalid: " + orientation);

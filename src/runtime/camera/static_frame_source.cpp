@@ -1,4 +1,5 @@
 #include "runtime/camera/camera_frame_source.hpp"
+#include "runtime/camera/live_frame_source.hpp"
 
 #include "agent/json.hpp"
 
@@ -174,21 +175,27 @@ bool read_confined_image_file(const std::filesystem::path& base_dir,
     return true;
 }
 
+CameraSlotConfig make_default_slot_config(int32_t camera_id, bool default_enabled) {
+    CameraSlotConfig cfg;
+    cfg.camera_id = camera_id;
+    cfg.enabled = default_enabled;
+    cfg.has_image = false;
+    cfg.width = 1280;
+    cfg.height = default_enabled ? 720 : 960;
+    cfg.orientation = (camera_id == 0) ? 90 : 270;
+    cfg.fps = 30;
+    cfg.image_fingerprint = 0;
+    return cfg;
+}
+
 bool parse_camera_slot(const json::Value* obj,
                        int32_t camera_id,
+                       bool default_enabled,
                        const std::filesystem::path& config_dir,
                        CameraSlotConfig* out_cfg,
                        std::vector<uint8_t>* out_bytes,
                        std::string* error) {
-    CameraSlotConfig cfg;
-    cfg.camera_id = camera_id;
-    cfg.enabled = false;
-    cfg.has_image = false;
-    cfg.width = 1280;
-    cfg.height = 960;
-    cfg.orientation = (camera_id == 0) ? 90 : 270;
-    cfg.fps = 30;
-    cfg.image_fingerprint = 0;
+    CameraSlotConfig cfg = make_default_slot_config(camera_id, default_enabled);
 
     if (!obj || obj->is_null()) {
         *out_cfg = cfg;
@@ -200,7 +207,7 @@ bool parse_camera_slot(const json::Value* obj,
         return false;
     }
 
-    cfg.enabled = obj->has("enabled") ? obj->get("enabled").as_bool(false) : false;
+    cfg.enabled = obj->has("enabled") ? obj->get("enabled").as_bool(false) : default_enabled;
 
     if (obj->has("width") && !obj->get("width").is_null()) {
         const int64_t w = obj->get("width").as_int(-1);
@@ -375,40 +382,135 @@ void CameraSourceRegistry::set_data_dir(const std::filesystem::path& data_dir) {
     data_dir_ = data_dir;
 }
 
+void CameraSourceRegistry::set_default_enabled_slots(uint32_t slot_mask) {
+    std::lock_guard<std::mutex> lock(mu_);
+    default_slots_mask_ = slot_mask & 0x3u;
+}
+
+uint32_t CameraSourceRegistry::default_enabled_slots() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return default_slots_mask_;
+}
+
+void CameraSourceRegistry::set_live_transform(CameraFitMode fit, CameraRotationMode rotation) {
+    std::lock_guard<std::mutex> lock(mu_);
+    live_fit_ = fit;
+    live_rotation_ = rotation;
+}
+
+CameraFitMode CameraSourceRegistry::live_fit_mode() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return live_fit_;
+}
+
+CameraRotationMode CameraSourceRegistry::live_rotation_mode() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return live_rotation_;
+}
+
+void CameraSourceRegistry::set_live_slot(int32_t camera_id,
+                                         std::shared_ptr<LiveCameraSlot> live_slot) {
+    if (camera_id < 0 || camera_id > 1) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    live_slots_[camera_id] = std::move(live_slot);
+    rebuild_effective_source_locked(camera_id);
+}
+
+void CameraSourceRegistry::set_config_change_callback(ConfigChangeCallback cb) {
+    std::lock_guard<std::mutex> dispatch_lock(cb_dispatch_mu_);
+    bool enabled_now[2] = {false, false};
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        config_change_cb_ = std::move(cb);
+        enabled_now[0] = slots_[0].config.enabled;
+        enabled_now[1] = slots_[1].config.enabled;
+    }
+    if (config_change_cb_) {
+        config_change_cb_(0, enabled_now[0]);
+        config_change_cb_(1, enabled_now[1]);
+    }
+}
+
+void CameraSourceRegistry::rebuild_effective_source_locked(int32_t camera_id) {
+    if (camera_id < 0 || camera_id > 1) return;
+    auto& slot = slots_[camera_id];
+    if (live_slots_[camera_id]) {
+        slot.effective_source =
+            std::make_shared<LiveCameraFrameSource>(live_slots_[camera_id], slot.fallback);
+    } else {
+        slot.effective_source = slot.fallback;
+    }
+}
+
 bool CameraSourceRegistry::reload(std::string* error) {
     const uint64_t gen = stage_reload(error);
-    if (gen == 0) return false;
+    std::lock_guard<std::mutex> dispatch_lock(cb_dispatch_mu_);
+    ConfigChangeCallback cb;
+    bool enabled_now[2] = {false, false};
+    if (gen == 0) {
+        // Non-strict startup fallback: keep native camera slots aligned with
+        // VirtualDeviceConfig.loadFromDisk(..., false) when config JSON is malformed.
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (int i = 0; i < 2; ++i) {
+                const bool def_en = (default_slots_mask_ & (1u << i)) != 0;
+                slots_[i] = SlotState{};
+                slots_[i].config = make_default_slot_config(i, def_en);
+                if (def_en) {
+                    slots_[i].fallback = std::make_shared<StaticFrameSource>(
+                        make_synthetic_camera_frame(i, slots_[i].config.width, slots_[i].config.height));
+                }
+                rebuild_effective_source_locked(i);
+                enabled_now[i] = slots_[i].config.enabled;
+            }
+            cb = config_change_cb_;
+        }
+        if (cb) {
+            cb(0, enabled_now[0]);
+            cb(1, enabled_now[1]);
+        }
+        return false;
+    }
     // Startup reload before Java BitmapFactory decoding runs: commit config metadata
     // with synthetic fallback until HostCameraService stages/decodes configured images.
-    std::lock_guard<std::mutex> lock(mu_);
-    if (staged_gen_ != gen) return false;
-    for (int i = 0; i < 2; ++i) {
-        if (staged_[i].config.enabled && !staged_[i].source) {
-            staged_[i].source = std::make_shared<StaticFrameSource>(
-                make_synthetic_camera_frame(i, staged_[i].config.width, staged_[i].config.height));
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (staged_gen_ != gen) return false;
+        for (int i = 0; i < 2; ++i) {
+            if (staged_[i].config.enabled && !staged_[i].fallback) {
+                staged_[i].fallback = std::make_shared<StaticFrameSource>(
+                    make_synthetic_camera_frame(i, staged_[i].config.width, staged_[i].config.height));
+            }
+            slots_[i] = std::move(staged_[i]);
+            slots_[i].encoded_bytes.clear();
+            slots_[i].encoded_bytes.shrink_to_fit();
+            rebuild_effective_source_locked(i);
+            enabled_now[i] = slots_[i].config.enabled;
+            staged_[i] = SlotState{};
         }
-        slots_[i] = std::move(staged_[i]);
-        slots_[i].encoded_bytes.clear();
-        slots_[i].encoded_bytes.shrink_to_fit();
-        staged_[i] = SlotState{};
+        staged_gen_ = 0;
+        cb = config_change_cb_;
     }
-    staged_gen_ = 0;
+    if (cb) {
+        cb(0, enabled_now[0]);
+        cb(1, enabled_now[1]);
+    }
     return true;
 }
 
 uint64_t CameraSourceRegistry::stage_reload(std::string* error) {
     std::filesystem::path data_dir;
+    uint32_t default_mask = 0;
     {
         std::lock_guard<std::mutex> lock(mu_);
         data_dir = data_dir_;
+        default_mask = default_slots_mask_;
     }
 
     const std::filesystem::path cfg_path = resolve_host_config_path(data_dir);
     SlotState next[2];
-    next[0].config.camera_id = 0;
-    next[0].config.orientation = 90;
-    next[1].config.camera_id = 1;
-    next[1].config.orientation = 270;
+    next[0].config = make_default_slot_config(0, (default_mask & 1u) != 0);
+    next[1].config = make_default_slot_config(1, (default_mask & 2u) != 0);
 
     std::error_code ec;
     if (!cfg_path.empty() && std::filesystem::is_regular_file(cfg_path, ec)) {
@@ -433,10 +535,12 @@ uint64_t CameraSourceRegistry::stage_reload(std::string* error) {
             const std::filesystem::path cfg_dir = cfg_path.parent_path();
             const json::Value* back_obj = cams.has("back") ? &cams.get("back") : nullptr;
             const json::Value* front_obj = cams.has("front") ? &cams.get("front") : nullptr;
-            if (!parse_camera_slot(back_obj, 0, cfg_dir, &next[0].config, &next[0].encoded_bytes, error)) {
+            if (!parse_camera_slot(back_obj, 0, (default_mask & 1u) != 0, cfg_dir,
+                                   &next[0].config, &next[0].encoded_bytes, error)) {
                 return 0;
             }
-            if (!parse_camera_slot(front_obj, 1, cfg_dir, &next[1].config, &next[1].encoded_bytes, error)) {
+            if (!parse_camera_slot(front_obj, 1, (default_mask & 2u) != 0, cfg_dir,
+                                   &next[1].config, &next[1].encoded_bytes, error)) {
                 return 0;
             }
         }
@@ -451,22 +555,22 @@ uint64_t CameraSourceRegistry::stage_reload(std::string* error) {
             slots_[i].config.image_fingerprint == next[i].config.image_fingerprint &&
             slots_[i].config.width == next[i].config.width &&
             slots_[i].config.height == next[i].config.height &&
-            slots_[i].source != nullptr &&
-            (!next[i].config.has_image || slots_[i].source_is_decoded);
+            slots_[i].fallback != nullptr &&
+            (!next[i].config.has_image || slots_[i].fallback_is_decoded);
 
         if (reuse_existing) {
-            next[i].source = slots_[i].source;
-            next[i].source_is_decoded = slots_[i].source_is_decoded;
+            next[i].fallback = slots_[i].fallback;
+            next[i].fallback_is_decoded = slots_[i].fallback_is_decoded;
             // Already decoded for this exact fingerprint; no re-decode required.
             next[i].encoded_bytes.clear();
         } else if (next[i].config.enabled && !next[i].config.has_image) {
-            next[i].source = std::make_shared<StaticFrameSource>(
+            next[i].fallback = std::make_shared<StaticFrameSource>(
                 make_synthetic_camera_frame(i, next[i].config.width, next[i].config.height));
-            next[i].source_is_decoded = false;
+            next[i].fallback_is_decoded = false;
             next[i].encoded_bytes.clear();
         } else {
-            next[i].source.reset();
-            next[i].source_is_decoded = false;
+            next[i].fallback.reset();
+            next[i].fallback_is_decoded = false;
         }
         staged_[i] = std::move(next[i]);
     }
@@ -479,7 +583,7 @@ std::vector<uint8_t> CameraSourceRegistry::read_staged_image_bytes(uint64_t gene
     if (generation == 0 || camera_id < 0 || camera_id > 1) return {};
     std::lock_guard<std::mutex> lock(mu_);
     if (staged_gen_ != generation) return {};
-    if (!staged_[camera_id].config.enabled || staged_[camera_id].source != nullptr) return {};
+    if (!staged_[camera_id].config.enabled || staged_[camera_id].fallback != nullptr) return {};
     return staged_[camera_id].encoded_bytes;
 }
 
@@ -505,8 +609,8 @@ bool CameraSourceRegistry::set_staged_decoded_rgba(uint64_t generation,
 
     std::lock_guard<std::mutex> lock(mu_);
     if (staged_gen_ != generation) return false;
-    staged_[camera_id].source = std::make_shared<StaticFrameSource>(std::move(frame));
-    staged_[camera_id].source_is_decoded = true;
+    staged_[camera_id].fallback = std::make_shared<StaticFrameSource>(std::move(frame));
+    staged_[camera_id].fallback_is_decoded = true;
     staged_[camera_id].encoded_bytes.clear();
     staged_[camera_id].encoded_bytes.shrink_to_fit();
     return true;
@@ -517,27 +621,39 @@ bool CameraSourceRegistry::commit_staged_reload(uint64_t generation, std::string
         if (error) *error = "invalid camera reload generation";
         return false;
     }
-    std::lock_guard<std::mutex> lock(mu_);
-    if (staged_gen_ != generation) {
-        if (error) *error = "stale camera reload generation";
-        return false;
-    }
-    for (int i = 0; i < 2; ++i) {
-        if (staged_[i].config.enabled && staged_[i].config.has_image && !staged_[i].source) {
-            if (error) {
-                *error = std::string(i == 0 ? "back" : "front") +
-                         " camera static image was not decoded";
-            }
+    std::lock_guard<std::mutex> dispatch_lock(cb_dispatch_mu_);
+    ConfigChangeCallback cb;
+    bool enabled_now[2] = {false, false};
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (staged_gen_ != generation) {
+            if (error) *error = "stale camera reload generation";
             return false;
         }
+        for (int i = 0; i < 2; ++i) {
+            if (staged_[i].config.enabled && staged_[i].config.has_image && !staged_[i].fallback) {
+                if (error) {
+                    *error = std::string(i == 0 ? "back" : "front") +
+                             " camera static image was not decoded";
+                }
+                return false;
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            staged_[i].encoded_bytes.clear();
+            staged_[i].encoded_bytes.shrink_to_fit();
+            slots_[i] = std::move(staged_[i]);
+            rebuild_effective_source_locked(i);
+            enabled_now[i] = slots_[i].config.enabled;
+            staged_[i] = SlotState{};
+        }
+        staged_gen_ = 0;
+        cb = config_change_cb_;
     }
-    for (int i = 0; i < 2; ++i) {
-        staged_[i].encoded_bytes.clear();
-        staged_[i].encoded_bytes.shrink_to_fit();
-        slots_[i] = std::move(staged_[i]);
-        staged_[i] = SlotState{};
+    if (cb) {
+        cb(0, enabled_now[0]);
+        cb(1, enabled_now[1]);
     }
-    staged_gen_ = 0;
     return true;
 }
 
@@ -555,12 +671,19 @@ void CameraSourceRegistry::set_session_open(int32_t camera_id, bool open) {
     if (camera_id < 0 || camera_id > 1) return;
     std::lock_guard<std::mutex> lock(mu_);
     session_open_[camera_id] = open;
+    ++session_gen_[camera_id];
 }
 
 bool CameraSourceRegistry::is_session_open(int32_t camera_id) const {
     if (camera_id < 0 || camera_id > 1) return false;
     std::lock_guard<std::mutex> lock(mu_);
     return session_open_[camera_id];
+}
+
+uint64_t CameraSourceRegistry::session_generation(int32_t camera_id) const {
+    if (camera_id < 0 || camera_id > 1) return 0;
+    std::lock_guard<std::mutex> lock(mu_);
+    return session_gen_[camera_id];
 }
 
 CameraSlotConfig CameraSourceRegistry::slot_config(int32_t camera_id) const {
@@ -573,7 +696,8 @@ void CameraSourceRegistry::set_source(int32_t camera_id,
                                       std::shared_ptr<CameraFrameSource> source) {
     if (camera_id < 0 || camera_id > 1) return;
     std::lock_guard<std::mutex> lock(mu_);
-    slots_[camera_id].source = std::move(source);
+    slots_[camera_id].fallback = std::move(source);
+    rebuild_effective_source_locked(camera_id);
 }
 
 std::shared_ptr<const CameraFrame> CameraSourceRegistry::acquire_frame(int32_t camera_id,
@@ -583,7 +707,7 @@ std::shared_ptr<const CameraFrame> CameraSourceRegistry::acquire_frame(int32_t c
     CameraSlotConfig cfg;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        src = slots_[camera_id].source;
+        src = slots_[camera_id].effective_source;
         cfg = slots_[camera_id].config;
     }
     if (src) {
@@ -596,15 +720,30 @@ std::shared_ptr<const CameraFrame> CameraSourceRegistry::acquire_frame(int32_t c
 }
 
 void CameraSourceRegistry::reset() {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (int i = 0; i < 2; ++i) {
-        slots_[i] = SlotState{};
-        slots_[i].config.camera_id = i;
-        slots_[i].config.orientation = (i == 0) ? 90 : 270;
-        staged_[i] = SlotState{};
-        session_open_[i] = false;
+    std::lock_guard<std::mutex> dispatch_lock(cb_dispatch_mu_);
+    ConfigChangeCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (int i = 0; i < 2; ++i) {
+            slots_[i] = SlotState{};
+            slots_[i].config.camera_id = i;
+            slots_[i].config.orientation = (i == 0) ? 90 : 270;
+            staged_[i] = SlotState{};
+            live_slots_[i].reset();
+            session_open_[i] = false;
+            ++session_gen_[i];
+        }
+        default_slots_mask_ = 0;
+        live_fit_ = CameraFitMode::Cover;
+        live_rotation_ = CameraRotationMode::Auto;
+        staged_gen_ = 0;
+        cb = std::move(config_change_cb_);
+        config_change_cb_ = nullptr;
     }
-    staged_gen_ = 0;
+    if (cb) {
+        cb(0, false);
+        cb(1, false);
+    }
 }
 
 }  // namespace artlet::runtime::art::camera

@@ -55,6 +55,7 @@ protected:
 public:
     NativeDecoder(bool hevc, const char* name) : name_(name), hevc_(hevc) {}
     ~NativeDecoder() override;
+    const char* name() const override { return name_; }
     bool configure(Bytes config);
     bool decode(Bytes data, int64_t pts, PixelFormat output, std::vector<Picture>& frames) final;
 };

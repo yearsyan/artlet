@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -9,15 +10,31 @@
 
 namespace artlet::runtime::art::camera {
 
+class LiveCameraSlot;
+
+enum class CameraFitMode : uint8_t {
+    Cover = 0,
+    Contain = 1,
+};
+
+enum class CameraRotationMode : int16_t {
+    Auto = -1,
+    Deg0 = 0,
+    Deg90 = 90,
+    Deg180 = 180,
+    Deg270 = 270,
+};
+
 struct CameraFrame {
     int32_t width = 0;
     int32_t height = 0;
     int32_t stride_bytes = 0;
+    bool is_live = false;
     std::vector<uint8_t> rgba;  // Tightly packed RGBA8888, top-left origin.
 };
 
-// Decoupled frame source abstraction so host webcam capture can plug in later
-// without modifying Camera2 protocol handling or frame routing.
+// Decoupled frame source abstraction so host webcam capture or live ingest can
+// plug in without modifying Camera2 protocol handling or frame routing.
 class CameraFrameSource {
 public:
     virtual ~CameraFrameSource() = default;
@@ -55,9 +72,28 @@ std::shared_ptr<const CameraFrame> make_synthetic_camera_frame(int32_t camera_id
 // O_NOFOLLOW descriptor traversal and never exposed inside guest VFS mounts.
 class CameraSourceRegistry {
 public:
+    using ConfigChangeCallback = std::function<void(int32_t camera_id, bool enabled)>;
+
     static CameraSourceRegistry& instance();
 
     void set_data_dir(const std::filesystem::path& data_dir);
+
+    // Bitmask of slots (bit 0 = back, bit 1 = front) that default to enabled 1280x720@30
+    // when not explicitly configured in device-env.json (used by --camera-rtmp).
+    void set_default_enabled_slots(uint32_t slot_mask);
+    uint32_t default_enabled_slots() const;
+
+    // Configures how live frames are rotated and aspect-fitted into sensor/target buffers.
+    void set_live_transform(CameraFitMode fit, CameraRotationMode rotation);
+    CameraFitMode live_fit_mode() const;
+    CameraRotationMode live_rotation_mode() const;
+
+    // Attaches or detaches a live frame slot without losing the underlying static/synthetic
+    // fallback source across `ctl device reload`.
+    void set_live_slot(int32_t camera_id, std::shared_ptr<LiveCameraSlot> live_slot);
+
+    // Registers an optional observer notified when camera slot enablement changes on reload/reset.
+    void set_config_change_callback(ConfigChangeCallback cb);
 
     // Parses host device config and updates both camera slots (startup convenience;
     // for transactional Java+native reloads with static image decoding use stage/commit).
@@ -78,9 +114,11 @@ public:
     // Session authorization state toggled by HostCameraService after CAMERA permission checks.
     void set_session_open(int32_t camera_id, bool open);
     bool is_session_open(int32_t camera_id) const;
+    uint64_t session_generation(int32_t camera_id) const;
 
     CameraSlotConfig slot_config(int32_t camera_id) const;
 
+    // Sets the fallback source for a camera slot (wrapped automatically when a live slot is attached).
     void set_source(int32_t camera_id, std::shared_ptr<CameraFrameSource> source);
 
     std::shared_ptr<const CameraFrame> acquire_frame(int32_t camera_id, int64_t timestamp_ns) const;
@@ -89,18 +127,27 @@ public:
 
 private:
     CameraSourceRegistry();
+    void rebuild_effective_source_locked(int32_t camera_id);
 
     struct SlotState {
         CameraSlotConfig config;
         std::vector<uint8_t> encoded_bytes;
-        std::shared_ptr<CameraFrameSource> source;
-        bool source_is_decoded = false;
+        std::shared_ptr<CameraFrameSource> fallback;
+        std::shared_ptr<CameraFrameSource> effective_source;
+        bool fallback_is_decoded = false;
     };
 
+    mutable std::mutex cb_dispatch_mu_;
     mutable std::mutex mu_;
     std::filesystem::path data_dir_;
+    uint32_t default_slots_mask_ = 0;
+    CameraFitMode live_fit_ = CameraFitMode::Cover;
+    CameraRotationMode live_rotation_ = CameraRotationMode::Auto;
     SlotState slots_[2];
+    std::shared_ptr<LiveCameraSlot> live_slots_[2];
     bool session_open_[2] = {false, false};
+    uint64_t session_gen_[2] = {1, 1};
+    ConfigChangeCallback config_change_cb_;
     uint64_t next_stage_gen_ = 1;
     uint64_t staged_gen_ = 0;
     SlotState staged_[2];

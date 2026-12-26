@@ -41,6 +41,11 @@ curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/instal
 # Launch an APK in a desktop window (add --headless for CI or headless hosts)
 artlet --apk app.apk --data-dir ./run1
 
+# Optional: feed live H.264 video from OBS or FFmpeg into the virtual back camera
+artlet --apk app.apk --camera-rtmp back
+# OBS Custom RTMP -> Server: rtmp://127.0.0.1:1935/live, Stream Key: back
+artlet ctl camera status
+
 # Inspect and control the running instance from another terminal
 artlet ctl --data-dir ./run1 status
 artlet ctl --data-dir ./run1 tree --compact
