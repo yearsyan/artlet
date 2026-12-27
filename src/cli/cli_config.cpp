@@ -449,6 +449,10 @@ bool parse_run_args(int argc,
     if (auto v = env("ARTLET_DEVICE_CONFIG")) opts.device_config = *v;
     if (auto v = env("ARTLET_AUDIO")) opts.audio_choice = *v;
     if (auto v = env("ARTLET_HW_VIDEO")) opts.hw_video_choice = *v;
+    if (auto v = env("ARTLET_CAMERA_RTMP")) opts.camera_rtmp_choice = to_lower_ascii(*v);
+    if (auto v = env("ARTLET_CAMERA_PORT")) opts.camera_port_choice = to_lower_ascii(*v);
+    if (auto v = env("ARTLET_CAMERA_FIT")) opts.camera_fit_choice = to_lower_ascii(*v);
+    if (auto v = env("ARTLET_CAMERA_ROTATION")) opts.camera_rotation_choice = to_lower_ascii(*v);
     if (auto v = env("ARTLET_HEADLESS")) {
         bool b = false;
         if (!parse_bool_flag(*v, &b)) {
@@ -679,6 +683,26 @@ bool parse_run_args(int argc,
             if (!take_val(opts.hw_video_choice, "--hw-video") || opts.hw_video_choice.empty()) {
                 return fail("--hw-video requires a value (e.g. 1, 0, auto, off).");
             }
+        } else if (arg == "--camera-rtmp") {
+            if (!take_val(tmp, "--camera-rtmp") || tmp.empty()) {
+                return fail("--camera-rtmp requires a value (off, back, front, or both).");
+            }
+            opts.camera_rtmp_choice = to_lower_ascii(tmp);
+        } else if (arg == "--camera-port") {
+            if (!take_val(tmp, "--camera-port") || tmp.empty()) {
+                return fail("--camera-port requires a value (auto or 1..65535).");
+            }
+            opts.camera_port_choice = to_lower_ascii(tmp);
+        } else if (arg == "--camera-fit") {
+            if (!take_val(tmp, "--camera-fit") || tmp.empty()) {
+                return fail("--camera-fit requires cover or contain.");
+            }
+            opts.camera_fit_choice = to_lower_ascii(tmp);
+        } else if (arg == "--camera-rotation") {
+            if (!take_val(tmp, "--camera-rotation") || tmp.empty()) {
+                return fail("--camera-rotation requires auto, 0, 90, 180, or 270.");
+            }
+            opts.camera_rotation_choice = to_lower_ascii(tmp);
         } else if (arg == "--virtual-status-bar") {
             opts.virtual_status_bar = true;
         } else if (arg == "--virtual-nav-bar") {
@@ -735,6 +759,28 @@ bool parse_run_args(int argc,
         opts.window_mode_choice != "freeform" && opts.window_mode_choice != "fixed") {
         return fail("invalid --window-mode value '" + opts.window_mode_choice +
                     "' (expected freeform or fixed).");
+    }
+    if (opts.camera_rtmp_choice != "off" && opts.camera_rtmp_choice != "back" &&
+        opts.camera_rtmp_choice != "front" && opts.camera_rtmp_choice != "both") {
+        return fail("invalid --camera-rtmp value '" + opts.camera_rtmp_choice +
+                    "' (expected off, back, front, or both).");
+    }
+    if (opts.camera_port_choice != "auto") {
+        uint32_t parsed_cam_port = 0;
+        if (!parse_uint32(opts.camera_port_choice, &parsed_cam_port, 1u, 65535u)) {
+            return fail("invalid --camera-port value '" + opts.camera_port_choice +
+                        "' (expected auto or 1..65535).");
+        }
+    }
+    if (opts.camera_fit_choice != "cover" && opts.camera_fit_choice != "contain") {
+        return fail("invalid --camera-fit value '" + opts.camera_fit_choice +
+                    "' (expected cover or contain).");
+    }
+    if (opts.camera_rotation_choice != "auto" && opts.camera_rotation_choice != "0" &&
+        opts.camera_rotation_choice != "90" && opts.camera_rotation_choice != "180" &&
+        opts.camera_rotation_choice != "270") {
+        return fail("invalid --camera-rotation value '" + opts.camera_rotation_choice +
+                    "' (expected auto, 0, 90, 180, or 270).");
     }
 
     // Resolve data_dir: CLI > --ephemeral > ARTLET_DATA_DIR > per-APK default.
@@ -846,6 +892,10 @@ void print_usage(std::ostream& out) {
         << "  --webview-plugins <dir>      Trusted webview-<id> plugin directory (env ARTLET_WEBVIEW_PLUGINS)\n"
         << "  --audio <auto|off|...>       Host audio output mode (env ARTLET_AUDIO)\n"
         << "  --hw-video <1|0|auto|off>    Hardware video codec toggle (env ARTLET_HW_VIDEO)\n"
+        << "  --camera-rtmp <off|back|front|both>  Loopback RTMP/H.264 live camera ingest (default: off, env ARTLET_CAMERA_RTMP)\n"
+        << "  --camera-port <auto|port>    Loopback RTMP camera listen port (default: 1935, env ARTLET_CAMERA_PORT)\n"
+        << "  --camera-fit <cover|contain> Live camera aspect fit mode (default: cover, env ARTLET_CAMERA_FIT)\n"
+        << "  --camera-rotation <auto|0|90|180|270>  Live camera input rotation (default: auto, env ARTLET_CAMERA_ROTATION)\n"
         << "  --adb-port <off|auto|port>   Lazy loopback ADB device endpoint (default: off, env ARTLET_ADB_PORT)\n"
         << "\n"
         << "Runtime & Diagnostics:\n"
@@ -884,6 +934,7 @@ void print_usage(std::ostream& out) {
         << "  advance-clock <ms>           Advance virtual clock and pump VSYNC ticks\n"
         << "  network <offline|online|latency <ms>|status>  Control simulated network state\n"
         << "  device reload                Reload virtual device profile\n"
+        << "  camera status                Show live camera RTMP ingest status\n"
         << "  wait-idle [mode]             Wait until idle (main|frame|ui|test|stable)\n"
         << "  wait-for [<selector>] [--gone] [--activity <name>] [--change] [--timeout-ms <ms>] [--include-tree]\n"
         << "                               Wait until a UI node, Activity, or frame/tree change matches\n"
@@ -1010,6 +1061,8 @@ int run_doctor(int argc, char** argv, const BuildInfo& info) {
         "ARTLET_EGL_PRESENT",      "ARTLET_DISABLE_DMABUF",   "ARTLET_VULKAN_ASYNC_CACHE",
         "ARTLET_RESIZE_BLUR",      "ARTLET_FRAMEWORK_JAR",    "ARTLET_FRAMEWORK_DEX",
         "ARTLET_MAX_MEMORY",       "ARTLET_DEBUG_INFO",       "ARTLET_COMPAT_4K_PAGES",
+        "ARTLET_CAMERA_RTMP",      "ARTLET_CAMERA_PORT",      "ARTLET_CAMERA_FIT",
+        "ARTLET_CAMERA_ROTATION",
     };
     bool any_env = false;
     for (const char* name : kKnownEnvs) {

@@ -55,6 +55,7 @@ class Decoder {
 public:
     static std::unique_ptr<Decoder> open(bool hevc, std::span<const uint8_t> config);
     virtual ~Decoder() = default;
+    virtual const char* name() const = 0;
     // Each packet is one Annex B or length-prefixed access unit. An empty packet drains delayed frames.
     virtual bool decode(std::span<const uint8_t> data, int64_t pts_us, PixelFormat output,
                         std::vector<Picture>& frames) = 0;

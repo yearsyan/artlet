@@ -71,6 +71,10 @@ struct RunCliOptions {
     std::string device_config;
     std::string audio_choice;
     std::string hw_video_choice;
+    std::string camera_rtmp_choice = "off";
+    std::string camera_port_choice = "1935";
+    std::string camera_fit_choice = "cover";
+    std::string camera_rotation_choice = "auto";
     uint32_t refresh_hz_override = 0;
     uint32_t max_fps_cap = 0;
     bool headless = false;

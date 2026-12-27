@@ -109,6 +109,8 @@ add_library(artlet_core STATIC
     src/adb/h264_ipcm.cpp
     src/adb/scrcpy_bridge.cpp
     src/media/video_codec.cpp
+    src/media/ingest/amf0.cpp
+    src/media/ingest/rtmp_session.cpp
     src/runtime/backend.cpp
     src/runtime/runtime_pack.cpp
     src/runtime/art_backend.cpp
@@ -124,7 +126,9 @@ add_library(artlet_core STATIC
     src/runtime/camera/camera_metadata_jni.cpp
     src/runtime/camera/camera_surface_jni.cpp
     src/runtime/camera/static_frame_source.cpp
+    src/runtime/camera/live_frame_source.cpp
     src/runtime/camera/camera_frame_router.cpp
+    src/runtime/camera/camera_ingest.cpp
     src/runtime/media/image_reader_queue.cpp
     src/runtime/media/image_reader_jni.cpp
     src/runtime/hardware_buffer_jni.cpp

@@ -38,6 +38,8 @@
 #include "platform/pal.hpp"
 #include "platform/startup_trace.hpp"
 #include "runtime/art_backend.hpp"
+#include "runtime/camera/camera_frame_source.hpp"
+#include "runtime/camera/camera_ingest.hpp"
 #if defined(__APPLE__)
 #include "cli/prepare_macos.hpp"
 #include <algorithm>
@@ -1000,6 +1002,13 @@ int run_ctl(int argc, char** argv) {
             std::cerr << "Error: device expects `reload`.\n";
             return 2;
         }
+    } else if (cmd == "camera") {
+        if (pos.size() == 2 && pos[1] == "status") {
+            rpc_method = "camera_status";
+        } else {
+            std::cerr << "Error: camera expects `status`.\n";
+            return 2;
+        }
     } else if (cmd == "wait-idle") {
         rpc_method = "wait_idle";
         std::string mode = "ui";
@@ -1301,6 +1310,64 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    uint32_t camera_rtmp_mask = 0;
+    if (cli_opts.camera_rtmp_choice == "back") {
+        camera_rtmp_mask = 1u;
+    } else if (cli_opts.camera_rtmp_choice == "front") {
+        camera_rtmp_mask = 2u;
+    } else if (cli_opts.camera_rtmp_choice == "both") {
+        camera_rtmp_mask = 3u;
+    }
+
+    artlet::runtime::art::camera::CameraIngestConfig camera_ingest_cfg;
+    camera_ingest_cfg.rtmp_slots_mask = camera_rtmp_mask;
+    if (cli_opts.camera_port_choice == "auto") {
+        camera_ingest_cfg.port = 0;
+    } else {
+        uint32_t parsed_cam_port = 1935;
+        (void)artlet::cli::parse_uint32(cli_opts.camera_port_choice, &parsed_cam_port, 1u, 65535u);
+        camera_ingest_cfg.port = static_cast<uint16_t>(parsed_cam_port);
+    }
+    camera_ingest_cfg.fit = (cli_opts.camera_fit_choice == "contain")
+                                ? artlet::runtime::art::camera::CameraFitMode::Contain
+                                : artlet::runtime::art::camera::CameraFitMode::Cover;
+    if (cli_opts.camera_rotation_choice == "0") {
+        camera_ingest_cfg.rotation = artlet::runtime::art::camera::CameraRotationMode::Deg0;
+    } else if (cli_opts.camera_rotation_choice == "90") {
+        camera_ingest_cfg.rotation = artlet::runtime::art::camera::CameraRotationMode::Deg90;
+    } else if (cli_opts.camera_rotation_choice == "180") {
+        camera_ingest_cfg.rotation = artlet::runtime::art::camera::CameraRotationMode::Deg180;
+    } else if (cli_opts.camera_rotation_choice == "270") {
+        camera_ingest_cfg.rotation = artlet::runtime::art::camera::CameraRotationMode::Deg270;
+    } else {
+        camera_ingest_cfg.rotation = artlet::runtime::art::camera::CameraRotationMode::Auto;
+    }
+
+    struct ScopedCameraIngestStop {
+        ~ScopedCameraIngestStop() {
+            artlet::runtime::art::camera::CameraIngestService::instance().stop();
+        }
+    } camera_ingest_guard;
+
+    if (camera_rtmp_mask != 0) {
+        ::setenv("ARTLET_CAMERA_DEFAULT_SLOTS", cli_opts.camera_rtmp_choice.c_str(), 1);
+        auto& cam_reg = artlet::runtime::art::camera::CameraSourceRegistry::instance();
+        cam_reg.set_default_enabled_slots(camera_rtmp_mask);
+        cam_reg.set_data_dir(data_dir);
+        std::string cam_cfg_err;
+        (void)cam_reg.reload(&cam_cfg_err);
+        if (!artlet::runtime::art::camera::CameraIngestService::instance().start(
+                camera_ingest_cfg, &err)) {
+            cleanup_ephemeral_dir(ephemeral_cleanup_dir);
+            std::cerr << "Error starting RTMP camera ingest: " << err << "\n";
+            return 1;
+        }
+    } else {
+        ::unsetenv("ARTLET_CAMERA_DEFAULT_SLOTS");
+        artlet::runtime::art::camera::CameraSourceRegistry::instance().set_live_transform(
+            camera_ingest_cfg.fit, camera_ingest_cfg.rotation);
+    }
+
     artlet::runtime::RendererMode renderer_mode = artlet::runtime::RendererMode::Auto;
     if (renderer_choice == "cpu") {
         renderer_mode = artlet::runtime::RendererMode::Cpu;
@@ -1431,6 +1498,7 @@ int main(int argc, char** argv) {
             });
     }
     auto finish_backend = [&](int code) {
+        artlet::runtime::art::camera::CameraIngestService::instance().stop();
         memory_watchdog.disarm_trim();
         return stop_backend(*backend, code, ephemeral_cleanup_dir);
     };
@@ -1507,6 +1575,17 @@ int main(int argc, char** argv) {
               << ", socket=" << sock_path.string();
     if (adb_server) {
         std::cout << ", adb=127.0.0.1:" << adb_server->bound_port();
+    }
+    if (auto& cam_ingest = artlet::runtime::art::camera::CameraIngestService::instance();
+        cam_ingest.is_configured()) {
+        if (cam_ingest.is_listening()) {
+            const uint32_t mask = cam_ingest.rtmp_slots_mask();
+            const char* keys = (mask == 3u) ? "back,front" : (mask == 1u ? "back" : "front");
+            std::cout << ", camera_rtmp=rtmp://127.0.0.1:" << cam_ingest.bound_port()
+                      << "/live[" << keys << "]";
+        } else if (cam_ingest.is_decoder_unavailable()) {
+            std::cout << ", camera_rtmp=decoder_unavailable";
+        }
     }
     std::cout << ")\n" << std::flush;
 

@@ -94,7 +94,11 @@ Explicit CLI or environment paths are **fail-fast**: Artlet does not silently fa
 | `--webview` | `auto \| none \| system \| <id>` | `auto` | `ARTLET_WEBVIEW` | `auto` selects an installed [Android WebView](WEBVIEW.md). `system` requests it explicitly. `none` uses the no-op provider. Other IDs select custom Java plugins. |
 | `--webview-plugins` | `<dir>` | `<exe_dir>/plugins` | `ARTLET_WEBVIEW_PLUGINS` | Directory containing trusted `webview-<id>` plugins. Must exist if specified explicitly. |
 | `--audio` | `auto \| sdl \| off` | `auto` | `ARTLET_AUDIO` | Host audio backend. `auto` enables SDL3 audio for windowed runs and disables it in `--headless`; `sdl` enables SDL3 audio even in `--headless`; `off` (or any other value) uses a nominal-rate silent clock. |
-| `--hw-video` | `1 \| 0` | `1` (probed) | `ARTLET_HW_VIDEO` | Set to `0` to disable hardware AVC/HEVC codecs (VideoToolbox / NVENC+NVDEC / oneVPL) in `MediaCodec` and `scrcpy`. Any other value leaves hardware probing enabled. See [MEDIA.md](MEDIA.md). |
+| `--hw-video` | `1 \| 0` | `1` (probed) | `ARTLET_HW_VIDEO` | Set to `0` to disable hardware AVC/HEVC codecs (VideoToolbox / NVENC+NVDEC / oneVPL) in `MediaCodec`, `scrcpy`, and live camera ingest. Any other value leaves hardware probing enabled. See [MEDIA.md](MEDIA.md). |
+| `--camera-rtmp` | `off \| back \| front \| both` | `off` | `ARTLET_CAMERA_RTMP` | Enable the in-process loopback-only (`127.0.0.1`) publish-only RTMP/H.264 live camera receiver for the selected Camera2 slot(s). Stream URL: `rtmp://127.0.0.1:<port>/live` with stream key `back` or `front`. Synthesizes default `1280x720@30` camera metadata for enabled slots when omitted from `--device-config`, and falls back to static/synthetic frames when disconnected or stalled (>750 ms). Requires hardware AVC decoding. |
+| `--camera-port` | `auto \| 1..65535` | `1935` | `ARTLET_CAMERA_PORT` | Loopback TCP port for `--camera-rtmp` (`auto` binds an ephemeral port on `127.0.0.1` and prints it in the startup line). |
+| `--camera-fit` | `cover \| contain` | `cover` | `ARTLET_CAMERA_FIT` | Aspect-ratio fit mode for live camera frames (`cover` center-crops; `contain` letterboxes/pillarboxes with black bars). |
+| `--camera-rotation` | `auto \| 0 \| 90 \| 180 \| 270` | `auto` | `ARTLET_CAMERA_ROTATION` | Clockwise rotation applied to incoming live camera frames. `auto` delivers upright frames directly to preview surfaces (`SurfaceView`/`SurfaceTexture`) and applies sensor-orientation compensation (`(360 - orientation) % 360`) for `ImageReader`/JPEG targets so portrait Android apps see upright previews, analysis frames, and JPEGs. |
 | `--adb-port` | `off \| none \| auto \| 1..65535` | `off` | `ARTLET_ADB_PORT` | Start an in-process loopback ADB device endpoint on `127.0.0.1:<port>` (`auto` binds an ephemeral port and prints it in the startup line). Enabling ADB also activates in-process logcat capture. |
 
 ### 3.4 Runtime & Diagnostics
@@ -144,6 +148,7 @@ Explicit CLI or environment paths are **fail-fast**: Artlet does not silently fa
 | `network` | `network <offline \| online \| latency <0..30000> \| status>` | Toggle simulated connectivity, inject artificial network/DNS latency in ms, or query current network state. |
 | `picker` | `picker set <path1> [path2...]`<br>`picker <cancel \| clear>` | Pre-populate, cancel, or clear the queued document/file picker response used when an APK launches a system document picker intent. |
 | `device reload` | `device reload` | Hot-reload the virtual device profile JSON (`--device-config` or `<data-dir>/device-env.json`) and notify active Location, Wi-Fi, and Bluetooth listeners. |
+| `camera status` | `camera status` | Query the loopback RTMP live camera ingest status (listening port, active publisher, state, codec, hardware decoder backend, resolution, FPS, frame age, queue/drop counters). |
 | `wait-idle` | `wait-idle [mode] [--timeout-ms <1..600000>] [--after-input <seq>]` | Block until the app reaches the requested idle barrier (`main`, `frame`, `ui`, `test`, or `stable`; default `ui`, default timeout `2000` ms). `--timeout` is an alias for `--timeout-ms`. |
 | `wait-for` | `wait-for [<selector>] [--gone] [--activity <substr>] [--change] [--since-tree-version <v>] [--since-frame <id>] [--timeout-ms <ms>] [--interval-ms <ms>] [--include-tree] [--compact] [--interactive]` | Wait non-blockingly until a UI selector appears (or disappears with `--gone`), the foreground Activity matches `<substr>`, or the tree/frame advances. Exits `0` if matched, `1` on timeout (`matched: false`). |
 | `snapshot` | `snapshot <out.png> [--unmerged] [--compact] [--interactive] [--annotate] [--max-dim <128..4096>] [--scale <0.1..1.0>]` | Atomically capture the current UI tree and RGBA framebuffer, write `<out.png>`, and print snapshot metadata + tree JSON to stdout. See [§4.5](#45-snapshots--set-of-mark). |
@@ -283,6 +288,10 @@ Every variable below is inspected by `artlet doctor` and overridden by its corre
 | `ARTLET_WEBVIEW_PLUGINS` | `--webview-plugins` | Existing directory path | `<exe_dir>/plugins` |
 | `ARTLET_AUDIO` | `--audio` | `auto \| sdl \| off` | `auto` |
 | `ARTLET_HW_VIDEO` | `--hw-video` | `0` disables hardware codecs; any other value enables probing | enabled |
+| `ARTLET_CAMERA_RTMP` | `--camera-rtmp` | `off \| back \| front \| both` | `off` |
+| `ARTLET_CAMERA_PORT` | `--camera-port` | `auto \| 1..65535` | `1935` |
+| `ARTLET_CAMERA_FIT` | `--camera-fit` | `cover \| contain` | `cover` |
+| `ARTLET_CAMERA_ROTATION` | `--camera-rotation` | `auto \| 0 \| 90 \| 180 \| 270` | `auto` |
 | `ARTLET_ADB_PORT` | `--adb-port` | `off \| none \| auto \| 1..65535` | `off` |
 | `ARTLET_HEADLESS` | `--headless` | `(bool)` | `0` |
 | `ARTLET_VSYNC_DIAG` | `--vsync-diag` | `(bool)` | `0` |
@@ -394,6 +403,21 @@ artlet ctl --data-dir /tmp/run1 tap --ref 3 --wait-idle
 artlet ctl --data-dir /tmp/run1 text --hint "Search" --clear --ime-action search "artlet"
 artlet ctl --data-dir /tmp/run1 wait-for --text-contains "Results" --timeout-ms 5000 --include-tree --compact
 artlet ctl --data-dir /tmp/run1 stop
+```
+
+### Live Virtual Camera Input via RTMP (OBS / FFmpeg)
+
+```bash
+# Start Artlet with loopback RTMP/H.264 ingest on the back camera (rtmp://127.0.0.1:1935/live, key: back)
+artlet app.apk --camera-rtmp back
+
+# Push a test stream with FFmpeg (or configure OBS Custom RTMP to Server: rtmp://127.0.0.1:1935/live, Stream Key: back)
+ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 \
+  -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -g 30 \
+  -f flv rtmp://127.0.0.1:1935/live/back
+
+# Inspect live stream state, decoder backend, resolution, FPS, and frame age
+artlet ctl camera status
 ```
 
 ### Deterministic Clock & Network Fault Testing

@@ -325,6 +325,11 @@ void ArtRuntimeBackend::configure_vm_environment() {
     webview_plugins_ = webview_engine_ == "none" ? std::filesystem::path{}
             : cli::resolve_webview_plugins(webview_plugins_.string(), pal::executable_dir()).path;
     ::unsetenv("ARTLET_WEBVIEW_PLUGINS");
+    // Keep host RTMP ingest configuration out of guest-readable environment variables.
+    ::unsetenv("ARTLET_CAMERA_RTMP");
+    ::unsetenv("ARTLET_CAMERA_PORT");
+    ::unsetenv("ARTLET_CAMERA_FIT");
+    ::unsetenv("ARTLET_CAMERA_ROTATION");
 
     // Configure environment pointers expected by ART / ICU / tzdata before dlopen.
     if (!manifest_.root_dir.empty()) {

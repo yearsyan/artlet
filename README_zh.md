@@ -41,6 +41,11 @@ curl -fsSL https://raw.githubusercontent.com/yearsyan/artlet/main/scripts/instal
 # 启动桌面窗口运行 APK（CI 或无界面环境可加 --headless）
 artlet --apk app.apk --data-dir ./run1
 
+# 可选：通过本机 RTMP/H.264 将 OBS 或 FFmpeg 实时画面推送到虚拟后置摄像头
+artlet --apk app.apk --camera-rtmp back
+# OBS 自定义推流 -> 服务器: rtmp://127.0.0.1:1935/live，推流码: back
+artlet ctl camera status
+
 # 在另一个终端查询状态、读取精简 UI 树、生成标注截图并触发条件等待与交互
 artlet ctl --data-dir ./run1 status
 artlet ctl --data-dir ./run1 tree --compact
