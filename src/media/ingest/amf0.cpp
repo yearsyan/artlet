@@ -75,7 +75,7 @@ struct Reader {
 
 bool decode_one(Reader& r, int depth, Value* out);
 
-bool decode_object_entries(Reader& r, int depth, std::vector<std::pair<std::string, Value>>* out) {
+bool decode_object_entries(Reader& r, int depth, std::vector<Property>* out) {
     if (depth >= kMaxDepth) return false;
     while (true) {
         uint16_t key_len = 0;
@@ -89,14 +89,14 @@ bool decode_object_entries(Reader& r, int depth, std::vector<std::pair<std::stri
             // AMF0 allows an empty property name followed by a regular value marker.
             Value val;
             if (!decode_one(r, depth + 1, &val)) return false;
-            out->emplace_back(std::string{}, std::move(val));
+            out->push_back(Property{std::string{}, std::move(val)});
             continue;
         }
         std::string key;
         if (!r.read_string(key_len, &key)) return false;
         Value val;
         if (!decode_one(r, depth + 1, &val)) return false;
-        out->emplace_back(std::move(key), std::move(val));
+        out->push_back(Property{std::move(key), std::move(val)});
     }
 }
 
@@ -216,6 +216,13 @@ void write_string_body(std::string_view s, std::vector<uint8_t>* out) {
 
 }  // namespace
 
+Value::Value() = default;
+Value::~Value() = default;
+Value::Value(const Value&) = default;
+Value::Value(Value&&) noexcept = default;
+Value& Value::operator=(const Value&) = default;
+Value& Value::operator=(Value&&) noexcept = default;
+
 Value Value::make_null() {
     Value v;
     v.type = Type::Null;
@@ -243,7 +250,7 @@ Value Value::make_string(std::string s) {
     return v;
 }
 
-Value Value::make_object(std::vector<std::pair<std::string, Value>> entries) {
+Value Value::make_object(std::vector<Property> entries) {
     Value v;
     v.type = Type::Object;
     v.object_val = std::move(entries);
@@ -252,8 +259,8 @@ Value Value::make_object(std::vector<std::pair<std::string, Value>> entries) {
 
 const Value* Value::find_property(std::string_view key) const {
     if (type != Type::Object) return nullptr;
-    for (const auto& kv : object_val) {
-        if (kv.first == key) return &kv.second;
+    for (const auto& prop : object_val) {
+        if (prop.key == key) return &prop.value;
     }
     return nullptr;
 }
@@ -296,9 +303,9 @@ void encode_value(const Value& value, std::vector<uint8_t>* out) {
             break;
         case Value::Type::Object:
             out->push_back(kMarkerObject);
-            for (const auto& [k, v] : value.object_val) {
-                write_string_body(k, out);
-                encode_value(v, out);
+            for (const auto& prop : value.object_val) {
+                write_string_body(prop.key, out);
+                encode_value(prop.value, out);
             }
             out->push_back(0x00);
             out->push_back(0x00);

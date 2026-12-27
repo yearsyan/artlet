@@ -10,6 +10,8 @@
 
 namespace artlet::media::ingest::amf0 {
 
+struct Property;
+
 struct Value {
     enum class Type : uint8_t {
         Null = 0,
@@ -21,24 +23,36 @@ struct Value {
         Array,
     };
 
+    Value();
+    ~Value();
+    Value(const Value&);
+    Value(Value&&) noexcept;
+    Value& operator=(const Value&);
+    Value& operator=(Value&&) noexcept;
+
     Type type = Type::Null;
     double number_val = 0.0;
     bool bool_val = false;
     std::string string_val;
-    std::vector<std::pair<std::string, Value>> object_val;
+    std::vector<Property> object_val;
     std::vector<Value> array_val;
 
     static Value make_null();
     static Value make_number(double v);
     static Value make_bool(bool v);
     static Value make_string(std::string v);
-    static Value make_object(std::vector<std::pair<std::string, Value>> entries);
+    static Value make_object(std::vector<Property> entries);
 
     bool is_string() const { return type == Type::String; }
     bool is_number() const { return type == Type::Number; }
     bool is_object() const { return type == Type::Object; }
 
     const Value* find_property(std::string_view key) const;
+};
+
+struct Property {
+    std::string key;
+    Value value;
 };
 
 // Strict bounded AMF0 decoder (max 64 KiB input, max depth 8, max 256 values).
