@@ -1,5 +1,6 @@
 #include "shell/builtins.hpp"
 #include "platform/file_policy.hpp"
+#include "platform/system_properties.hpp"
 #include "shell/virtual_shell.hpp"
 
 #include <sys/stat.h>
@@ -460,11 +461,20 @@ bool VirtualShellEngine::is_app_public_property(std::string_view key) {
         "ro.board.",
         "ro.arch",
         "ro.boot.hardware",
+        "ro.boot.verifiedbootstate",
+        "ro.boot.flash.locked",
+        "ro.boot.vbmeta.",
+        "ro.boot.veritymode",
+        "ro.boot.warranty_bit",
+        "ro.secure",
+        "ro.debuggable",
+        "ro.oem_unlock_supported",
         "ro.dalvik.",
         "dalvik.vm.",
         "persist.sys.timezone",
         "persist.sys.locale",
         "sys.boot_completed",
+        "sys.oem_unlock_allowed",
         "dev.bootcomplete",
     };
     for (auto p : kAllowedPrefixes) {
@@ -491,17 +501,26 @@ std::unordered_map<std::string, std::string> VirtualShellEngine::build_base_prop
         {"ro.build.version.sdk", "37"},
         {"ro.build.version.release", "17"},
         {"ro.build.version.codename", "REL"},
-        {"ro.build.type", "userdebug"},
+        {"ro.build.type", "user"},
         {"ro.build.tags", "release-keys"},
-        {"ro.build.fingerprint", "artlet/artlet/artlet:17/BP2A/artlet:userdebug/release-keys"},
+        {"ro.build.fingerprint", "artlet/artlet/artlet:17/BP2A/artlet:user/release-keys"},
         {"ro.product.name", "artlet"},
         {"ro.product.device", "artlet"},
         {"ro.product.model", "Artlet"},
         {"ro.product.brand", "Artlet"},
         {"ro.product.manufacturer", "Artlet"},
         {"ro.hardware", "artlet"},
+        {"ro.boot.verifiedbootstate", "green"},
+        {"ro.boot.flash.locked", "1"},
+        {"ro.boot.vbmeta.device_state", "locked"},
+        {"ro.boot.veritymode", "enforcing"},
+        {"ro.boot.warranty_bit", "0"},
+        {"ro.secure", "1"},
+        {"ro.debuggable", "0"},
+        {"ro.oem_unlock_supported", "0"},
         {"ro.sf.lcd_density", std::to_string(dpi)},
         {"sys.boot_completed", "1"},
+        {"sys.oem_unlock_allowed", "0"},
         {"dev.bootcomplete", "1"},
         {"init.svc.adbd", "running"},
         {"persist.sys.timezone", "UTC"},
@@ -515,6 +534,10 @@ std::unordered_map<std::string, std::string> VirtualShellEngine::build_base_prop
         {"ro.product.cpu.abilist64", "x86_64,arm64-v8a"},
 #endif
     };
+
+    for (auto& [k, v] : artlet::platform::list_system_properties()) {
+        props[std::move(k)] = std::move(v);
+    }
 
     std::lock_guard<std::mutex> lock(state_mu_);
     for (const auto& [k, v] : prop_overrides_) {
