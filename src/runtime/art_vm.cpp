@@ -219,8 +219,8 @@ void apply_device_identity_overrides(const std::filesystem::path& data_dir,
             + get_prop("ro.build.version.release", "17") + "/"
             + get_prop("ro.build.id", "ARTLET") + "/"
             + get_prop("ro.build.version.incremental", "1") + ":"
-            + get_prop("ro.build.type", "userdebug") + "/"
-            + get_prop("ro.build.tags", "test-keys");
+            + get_prop("ro.build.type", "user") + "/"
+            + get_prop("ro.build.tags", "release-keys");
         set_prop("ro.build.fingerprint", fp);
     }
 
@@ -272,9 +272,9 @@ bool seed_android_system_properties(JNIEnv* env,
         {"ro.build.version.incremental", "artlet"},
         {"ro.build.id", "ARTLET"},
         {"ro.build.display.id", "ARTLET"},
-        {"ro.build.type", "userdebug"},
-        {"ro.build.tags", "test-keys"},
-        {"ro.build.fingerprint", "artlet/artlet_" + arch + "/generic_" + arch + ":17/ARTLET/1:userdebug/test-keys"},
+        {"ro.build.type", "user"},
+        {"ro.build.tags", "release-keys"},
+        {"ro.build.fingerprint", "artlet/artlet_" + arch + "/generic_" + arch + ":17/ARTLET/1:user/release-keys"},
         {"ro.product.brand", "Artlet"},
         {"ro.product.manufacturer", "Artlet"},
         {"ro.product.model", "Artlet Host"},
