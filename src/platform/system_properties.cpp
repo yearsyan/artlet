@@ -48,4 +48,15 @@ int get_system_property(const char* key, char* out, size_t cap) {
     return static_cast<int>(n);
 }
 
+std::vector<std::pair<std::string, std::string>> list_system_properties() {
+    auto& s = store();
+    std::lock_guard<std::mutex> lock(s.mu);
+    std::vector<std::pair<std::string, std::string>> out;
+    out.reserve(s.values.size());
+    for (const auto& [k, v] : s.values) {
+        out.emplace_back(k, v);
+    }
+    return out;
+}
+
 }  // namespace artlet::platform
